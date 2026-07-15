@@ -5,6 +5,8 @@ import { useEditorStore } from "@/stores/editorStore";
 import { useExplorerStore } from "@/stores/explorerStore";
 import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useRecentFilesStore } from "@/stores/recentFilesStore";
+import { usePermissionSaveStore } from "@/stores/permissionSaveStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 import { DEFAULT_SETTINGS, useSettingsStore } from "@/stores/settingsStore";
 import { useTabStore } from "@/stores/tabStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -42,6 +44,8 @@ export function resetStores(tabs: Tab[] = [makeTab({ id: "tab-1" })]): void {
   useSettingsStore.setState(DEFAULT_SETTINGS);
   useEditorStore.setState({ metaByDocId: {} });
   useCloseTabStore.setState({ pendingTabId: null, pendingTabIds: [] });
+  usePermissionSaveStore.setState({ request: null });
+  useRuntimeStore.setState({ elevatedTargetPath: null });
   useFileChangeStore.setState({ pendingTabIds: [] });
   editorInstances.clear();
   pendingInitialDocs.clear();

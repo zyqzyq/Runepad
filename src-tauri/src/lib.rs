@@ -3,8 +3,12 @@ mod menu;
 mod utils;
 
 use commands::dir_ops::read_dir;
-use commands::menu_ops::set_app_menu_locale;
+use commands::elevated_ops::{
+    elevated_request_from_args, get_elevated_launch, initialize_elevated_mode,
+    launch_elevated_editor, ElevatedModeState,
+};
 use commands::file_ops::{get_file_metadata, read_file, write_file};
+use commands::menu_ops::set_app_menu_locale;
 use commands::session_ops::{
     clear_session, flush_session_cache, load_session, load_session_preview, save_session,
     SessionCache,
@@ -24,8 +28,18 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+    let elevated_request = elevated_request_from_args();
+    let is_elevated = elevated_request.is_some();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(ElevatedModeState::default())
+        .manage(WatchState::default())
+        .manage(SessionCache::default());
+    let builder = if is_elevated {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let files = launch_files_from_args(
                 args.into_iter().map(OsString::from),
                 Some(std::path::Path::new(&cwd)),
@@ -39,13 +53,18 @@ pub fn run() {
             }
             let _ = app.emit(OPEN_FILES_EVENT, files);
         }))
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
-        .manage(WatchState::default())
-        .manage(SessionCache::default())
-        .setup(|app| {
+    };
+    let setup_request = elevated_request.clone();
+    builder
+        .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
-                restore_main_window_before_show(app.handle(), &window);
+                if let Some(request_path) = setup_request.as_deref() {
+                    initialize_elevated_mode(app.handle(), request_path)
+                        .map_err(std::io::Error::other)?;
+                    let _ = window.set_title("Runepad (Administrator)");
+                } else {
+                    restore_main_window_before_show(app.handle(), &window);
+                }
                 reveal_main_window(&window);
             }
             Ok(())
@@ -79,6 +98,8 @@ pub fn run() {
             read_file,
             get_file_metadata,
             write_file,
+            get_elevated_launch,
+            launch_elevated_editor,
             read_dir,
             get_launch_files,
             save_session,
@@ -92,8 +113,8 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+        .run(move |app_handle, event| {
+            if !is_elevated && matches!(event, tauri::RunEvent::ExitRequested { .. }) {
                 if let Some(cache) = app_handle.try_state::<SessionCache>() {
                     let _ = flush_session_cache(app_handle, &cache);
                 }

@@ -46,6 +46,7 @@
 - MSIX：`scripts/windows/pack-msix.ps1` 负责 Tauri 构建、shell extension 构建、资源复制与 `winapp pack`；Store 构建使用 `pnpm run pack:msix:store`。
 - 文件关联：`tauri.conf.json` 已声明常见文本/代码扩展名，应用角色为 `Editor`。
 - 启动入参：`get_launch_files` 支持从文件关联或右键菜单传入路径并打开到 Tab。
+- Windows 受保护文件：保存权限不足时可请求 UAC，在隔离的管理员单文件窗口继续编辑；MSIX 清单声明 `allowElevation`，Store 发布仍需对应受限能力审核。
 
 ## v1 明确不做（Out of Scope）
 

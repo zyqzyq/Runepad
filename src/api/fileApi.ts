@@ -15,6 +15,16 @@ export interface FileMetadataResponse {
   modifiedMs: number;
 }
 
+export interface FileCommandError {
+  code: string;
+  message: string;
+}
+
+export function isFilePermissionDenied(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  return (error as Partial<FileCommandError>).code === "permission_denied";
+}
+
 export async function readFile(path: string): Promise<ReadFileResponse> {
   const result = await invoke<{
     content: string;

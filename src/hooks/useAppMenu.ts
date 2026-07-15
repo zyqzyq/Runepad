@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { useExplorerActions } from "@/hooks/useExplorerActions";
 import { useFileActions } from "@/hooks/useFileActions";
 import { useUiStore } from "@/stores/uiStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 
 type MenuFileActionId =
   | "file-new"
@@ -44,20 +45,27 @@ export function useAppMenu(): void {
 
       const current = actionsRef.current;
       const explorerCurrent = explorerRef.current;
+      const isElevated =
+        useRuntimeStore.getState().elevatedTargetPath !== null;
       switch (id) {
         case "file-new":
+          if (isElevated) break;
           current.newFile();
           break;
         case "file-open":
+          if (isElevated) break;
           void current.openFile();
           break;
         case "file-recent":
+          if (isElevated) break;
           useUiStore.getState().setRecentFilesOpen(true);
           break;
         case "file-open-folder":
+          if (isElevated) break;
           void explorerCurrent.openFolder();
           break;
         case "file-close-folder":
+          if (isElevated) break;
           explorerCurrent.closeFolder();
           break;
         case "file-save":

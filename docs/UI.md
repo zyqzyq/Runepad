@@ -44,6 +44,8 @@
 
 无路径保存 → Save Dialog。`isDirty` 关闭须确认 Dialog。错误提示用 **sonner**（shadcn toast）。
 
+Windows 保存现有文件遇到权限不足时，显示确认 Dialog；用户同意后请求 UAC，将当前未保存正文移交到独立管理员窗口。管理员窗口标题栏须显示“管理员窗口”，禁用新建、打开、最近文件和打开文件夹，只允许继续编辑和保存原文件。
+
 ## 原生菜单实现要点
 
 - 定义于 `src-tauri/src/menu.rs`（`MenuBuilder` / `SubmenuBuilder`）

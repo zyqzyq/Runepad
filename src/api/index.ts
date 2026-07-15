@@ -8,9 +8,18 @@ export {
   openFolderDialog,
   saveDialog,
 } from "./fileApi";
-export type { FileMetadataResponse, ReadFileResponse } from "./fileApi";
+export type {
+  FileCommandError,
+  FileMetadataResponse,
+  ReadFileResponse,
+} from "./fileApi";
 export { readDir } from "./dirApi";
-export { getLaunchFiles } from "./systemApi";
+export {
+  getElevatedLaunch,
+  getLaunchFiles,
+  launchElevatedEditor,
+} from "./systemApi";
+export type { ElevatedLaunch } from "./systemApi";
 export {
   saveSession,
   loadSession,

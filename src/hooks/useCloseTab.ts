@@ -1,7 +1,9 @@
 import { useCallback } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { disposeTabEditor } from "@/lib/editorInstances";
 import { useCloseTabStore } from "@/stores/closeTabStore";
 import { useEditorStore } from "@/stores/editorStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 import { useTabStore } from "@/stores/tabStore";
 
 export function useCloseTab(): {
@@ -20,6 +22,10 @@ export function useCloseTab(): {
     (id: string) => {
       disposeTabEditor(id);
       removeMeta(id);
+      if (useRuntimeStore.getState().elevatedTargetPath !== null) {
+        void getCurrentWindow().close();
+        return;
+      }
       closeTab(id);
     },
     [closeTab, removeMeta],

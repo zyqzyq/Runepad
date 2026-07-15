@@ -55,6 +55,8 @@ npx shadcn@latest add <component-name>
 
 `pnpm tauri icon <source>.png` 会更新 `src-tauri/icons/` 下各尺寸资源。
 
+Windows exe 使用 `src-tauri/windows/app.manifest.xml` 声明 `asInvoker`，避免受保护目录写入被旧式文件虚拟化。管理员单文件窗口通过 `ShellExecuteExW` 的 `runas` 启动；开发模式设置 `SEE_MASK_NO_CONSOLE` 复用 `pnpm tauri dev` 的终端，不额外创建 CMD 窗口。
+
 在 Windows 上，`tauri build` 后生成的 `.exe` 有时仍显示旧图标（系统图标缓存）。可尝试：
 
 - 清理 Windows 图标缓存，或

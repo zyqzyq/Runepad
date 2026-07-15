@@ -99,6 +99,7 @@
 | `encoding_rs` | GBK/UTF-8 编码检测与转换 |
 | `tokio` | 异步 IO |
 | `serde`, `serde_json` | 序列化 |
+| `windows-sys`（Windows 主程序） | 通过 `ShellExecuteExW` 请求 UAC 并启动受限的管理员编辑窗口 |
 | `windows`, `windows-core`（shell-ext 子 crate） | Windows 11 ExplorerCommand 右键菜单 COM DLL |
 
 ## 平台打包工具

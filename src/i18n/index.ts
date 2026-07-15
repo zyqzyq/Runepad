@@ -16,7 +16,16 @@ export function getT(
 }
 
 export function formatErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) return error.message;
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    return error.message;
+  }
+  return String(error);
 }
 
 export function toastErrorMessage(error: unknown, locale?: AppLocale): string {

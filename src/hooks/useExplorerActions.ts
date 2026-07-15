@@ -5,6 +5,7 @@ import { readDir } from "@/api/dirApi";
 import { openFolderDialog } from "@/api/fileApi";
 import { openFileInTab } from "@/lib/openFileInTab";
 import { useExplorerStore } from "@/stores/explorerStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 
 export function useExplorerActions(): {
   openFolder: () => Promise<void>;
@@ -24,10 +25,12 @@ export function useExplorerActions(): {
   );
 
   const openFileAtPath = useCallback(async (path: string) => {
+    if (useRuntimeStore.getState().elevatedTargetPath !== null) return;
     await openFileInTab(path);
   }, []);
 
   const openFolder = useCallback(async () => {
+    if (useRuntimeStore.getState().elevatedTargetPath !== null) return;
     try {
       const selected = await openFolderDialog();
       if (!selected) return;

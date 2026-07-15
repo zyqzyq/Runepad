@@ -48,6 +48,7 @@ export type MessageKey =
   | "header.maximize"
   | "header.restore"
   | "header.closeWindow"
+  | "header.administrator"
   | "recent.title"
   | "recent.description.empty"
   | "recent.description.list"
@@ -58,6 +59,11 @@ export type MessageKey =
   | "closeTab.cancel"
   | "closeTab.discard"
   | "closeTab.save"
+  | "permissionSave.title"
+  | "permissionSave.description"
+  | "permissionSave.cancel"
+  | "permissionSave.confirm"
+  | "permissionSave.launching"
   | "fileChange.title"
   | "fileChange.description"
   | "fileChange.keep"
@@ -83,6 +89,7 @@ export type MessageKey =
   | "dialog.filter.textFiles"
   | "dialog.filter.allFiles"
   | "toast.saved"
+  | "toast.elevatedOpened"
   | "toast.sessionRestoreFailed"
   | "toast.fileWatchFailed"
   | "toast.reloadFailed"
@@ -136,6 +143,7 @@ const zhCN: Record<MessageKey, string> = {
   "header.maximize": "最大化",
   "header.restore": "还原",
   "header.closeWindow": "关闭窗口",
+  "header.administrator": "管理员窗口",
   "recent.title": "最近打开",
   "recent.description.empty": "暂无最近文件。打开或保存文件后会出现在这里。",
   "recent.description.list": "选择要打开的文件。",
@@ -146,6 +154,12 @@ const zhCN: Record<MessageKey, string> = {
   "closeTab.cancel": "取消",
   "closeTab.discard": "不保存",
   "closeTab.save": "保存",
+  "permissionSave.title": "需要管理员权限",
+  "permissionSave.description":
+    "“{filename}”无法使用当前权限保存。是否在独立的管理员窗口中继续编辑？",
+  "permissionSave.cancel": "取消",
+  "permissionSave.confirm": "在管理员窗口中打开",
+  "permissionSave.launching": "正在请求权限…",
   "fileChange.title": "文件已在磁盘上更改",
   "fileChange.description":
     "“{filename}”有未保存的编辑。保留当前编辑，还是丢弃修改并加载本地文件？",
@@ -172,6 +186,7 @@ const zhCN: Record<MessageKey, string> = {
   "dialog.filter.textFiles": "文本文件",
   "dialog.filter.allFiles": "所有文件",
   "toast.saved": "已保存 {filename}",
+  "toast.elevatedOpened": "已在管理员窗口中打开 {filename}",
   "toast.sessionRestoreFailed": "会话恢复失败：{message}",
   "toast.fileWatchFailed": "文件监视失败：{message}",
   "toast.reloadFailed": "无法重新加载 {filename}：{message}",
@@ -226,6 +241,7 @@ const enUS: Record<MessageKey, string> = {
   "header.maximize": "Maximize",
   "header.restore": "Restore",
   "header.closeWindow": "Close window",
+  "header.administrator": "Administrator window",
   "recent.title": "Recent files",
   "recent.description.empty":
     "No recent files yet. Open or save a file to add it here.",
@@ -238,6 +254,12 @@ const enUS: Record<MessageKey, string> = {
   "closeTab.cancel": "Cancel",
   "closeTab.discard": "Don't save",
   "closeTab.save": "Save",
+  "permissionSave.title": "Administrator permission required",
+  "permissionSave.description":
+    "'{filename}' cannot be saved with the current permission. Continue editing it in a separate administrator window?",
+  "permissionSave.cancel": "Cancel",
+  "permissionSave.confirm": "Open as administrator",
+  "permissionSave.launching": "Requesting permission…",
   "fileChange.title": "File changed on disk",
   "fileChange.description":
     "'{filename}' has unsaved edits. Keep your current edits, or discard them and load the local file?",
@@ -264,6 +286,7 @@ const enUS: Record<MessageKey, string> = {
   "dialog.filter.textFiles": "Text files",
   "dialog.filter.allFiles": "All files",
   "toast.saved": "Saved {filename}",
+  "toast.elevatedOpened": "Opened {filename} in an administrator window",
   "toast.sessionRestoreFailed": "Session restore failed: {message}",
   "toast.fileWatchFailed": "File watch failed: {message}",
   "toast.reloadFailed": "Could not reload {filename}: {message}",

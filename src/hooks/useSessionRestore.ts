@@ -2,12 +2,17 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { getT, toastErrorMessage } from "@/i18n";
-import { getLaunchFiles, listenOpenFiles } from "@/api/systemApi";
+import {
+  getElevatedLaunch,
+  getLaunchFiles,
+  listenOpenFiles,
+} from "@/api/systemApi";
 import { loadSession, loadSessionPreview, saveSession } from "@/api/sessionApi";
 import { finishWindowClose } from "@/api/windowApi";
 import { syncFileWatchesNow } from "@/hooks/useDirWatcher";
 import { buildSessionSnapshot } from "@/lib/buildSessionSnapshot";
 import { disposeTabEditor } from "@/lib/editorInstances";
+import { basename, languageFromFilename } from "@/lib/languageFromFilename";
 import { openFileInTab } from "@/lib/openFileInTab";
 import { persistSessionSnapshot } from "@/lib/persistSession";
 import { restoreSession } from "@/lib/restoreSession";
@@ -15,6 +20,7 @@ import { startupMark, startupMeasure } from "@/lib/startupPerf";
 import { readCurrentWindowState } from "@/lib/windowState";
 import { useEditorStore } from "@/stores/editorStore";
 import { useExplorerStore } from "@/stores/explorerStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 import { useTabStore } from "@/stores/tabStore";
 import { useUiStore } from "@/stores/uiStore";
 
@@ -64,11 +70,12 @@ async function openLaunchFiles(paths: string[]): Promise<void> {
 export function useSessionRestore(): void {
   const restoreStarted = useRef(false);
   const restoreDone = useRef(false);
+  const elevatedMode = useRef(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedOpenPaths = useRef<string[]>([]);
 
   const persistSession = async (): Promise<void> => {
-    if (!restoreDone.current) return;
+    if (!restoreDone.current || elevatedMode.current) return;
     try {
       await persistSessionSnapshot();
     } catch (e) {
@@ -77,7 +84,7 @@ export function useSessionRestore(): void {
   };
 
   const scheduleSave = (delayMs?: number): void => {
-    if (!restoreDone.current) return;
+    if (!restoreDone.current || elevatedMode.current) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     const delay = delayMs ?? getDebounceMs();
     saveTimer.current = setTimeout(() => {
@@ -92,7 +99,7 @@ export function useSessionRestore(): void {
       saveTimer.current = null;
     }
 
-    if (!restoreDone.current) return;
+    if (!restoreDone.current || elevatedMode.current) return;
 
     try {
       const windowState = await readCurrentWindowState();
@@ -110,6 +117,37 @@ export function useSessionRestore(): void {
     const run = async (): Promise<void> => {
       let restoredPreview = false;
       try {
+        const elevatedLaunch = await getElevatedLaunch();
+        if (elevatedLaunch) {
+          elevatedMode.current = true;
+          useRuntimeStore
+            .getState()
+            .setElevatedTargetPath(elevatedLaunch.path);
+          useExplorerStore.getState().closeRoot();
+          const filename = basename(elevatedLaunch.path);
+          await restoreSession({
+            version: 2,
+            activeIndex: 0,
+            tabs: [
+              {
+                filepath: elevatedLaunch.path,
+                filename,
+                isNew: false,
+                encoding: elevatedLaunch.encoding,
+                lineEnding: elevatedLaunch.lineEnding,
+                language: languageFromFilename(filename),
+                content: elevatedLaunch.content,
+                isDirty: true,
+                diskModifiedMs: elevatedLaunch.modifiedMs,
+              },
+            ],
+            explorerRoot: null,
+            expandedPaths: [],
+            theme: null,
+          });
+          return;
+        }
+
         const launchFiles = await getLaunchFiles();
 
         startupMark("session-preview-load-start");

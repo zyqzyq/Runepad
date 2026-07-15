@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AppHeader } from "@/components/layout/AppHeader";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 import { resetStores } from "../helpers/storeState";
 
 type WindowMock = {
@@ -79,5 +80,22 @@ describe("AppHeader", () => {
     expect(
       screen.queryByRole("button", { name: "Close window" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("labels administrator mode and disables opening other files", async () => {
+    useRuntimeStore.setState({
+      elevatedTargetPath: "C:/Windows/System32/drivers/etc/hosts",
+    });
+
+    render(<AppHeader />);
+    expect(screen.getByText("Administrator window")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "File" }));
+    expect(
+      screen.getByRole("button", { name: /^New file/ }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /^Open file/ }),
+    ).toBeDisabled();
   });
 });

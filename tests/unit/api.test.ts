@@ -6,10 +6,15 @@ import {
   openDialog,
   openFolderDialog,
   getFileMetadata,
+  isFilePermissionDenied,
   readFile,
   saveDialog,
   writeFile,
 } from "@/api/fileApi";
+import {
+  getElevatedLaunch,
+  launchElevatedEditor,
+} from "@/api/systemApi";
 import { clearSession, loadSession, saveSession } from "@/api/sessionApi";
 import type { SessionSnapshot } from "@/types/session";
 
@@ -65,6 +70,40 @@ describe("Tauri API wrappers", () => {
       content: "hello",
       encoding: "GBK",
       lineEnding: "CRLF",
+    });
+  });
+
+  it("recognizes structured permission errors", () => {
+    expect(
+      isFilePermissionDenied({
+        code: "permission_denied",
+        message: "Access denied",
+      }),
+    ).toBe(true);
+    expect(isFilePermissionDenied(new Error("Access denied"))).toBe(false);
+  });
+
+  it("wraps elevated editor launch commands", async () => {
+    const launch = {
+      path: "C:/Windows/System32/drivers/etc/hosts",
+      content: "127.0.0.1 localhost",
+      encoding: "UTF-8",
+      lineEnding: "CRLF",
+      modifiedMs: 1234,
+    };
+    invokeMock.mockResolvedValueOnce(launch);
+    invokeMock.mockResolvedValueOnce(undefined);
+
+    await expect(getElevatedLaunch()).resolves.toEqual(launch);
+    await launchElevatedEditor(launch);
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "get_elevated_launch");
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "launch_elevated_editor", {
+      path: launch.path,
+      content: launch.content,
+      encoding: launch.encoding,
+      lineEnding: launch.lineEnding,
+      modifiedMs: launch.modifiedMs,
     });
   });
 

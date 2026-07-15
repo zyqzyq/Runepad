@@ -93,6 +93,8 @@ stores/settingsStore.ts    # 用户配置（字体、字号、locale），持久
 stores/explorerStore.ts    # 侧边栏文件树（根路径、展开状态、子目录缓存）
 stores/recentFilesStore.ts # 最近文件列表，持久化到 localStorage
 stores/closeTabStore.ts    # 关闭标签时的确认弹窗状态（待关闭 id、可见性）
+stores/permissionSaveStore.ts # 权限不足时待移交到管理员窗口的保存请求
+stores/runtimeStore.ts     # 当前进程运行模式（普通 / 管理员单文件窗口）
 ```
 
 类型定义以 `src/types/tab.ts`、`src/types/editor.ts` 等为准。
@@ -118,3 +120,4 @@ stores/closeTabStore.ts    # 关闭标签时的确认弹窗状态（待关闭 id
 - MSIX 右键菜单：`src-tauri/shell-ext` 构建 `runepad_context_menu.dll`，`src-tauri/windows/msix/Package.appxmanifest` 声明 ExplorerCommand。
 - 文件关联：`src-tauri/tauri.conf.json` 的 `bundle.fileAssociations` 是扩展名清单来源。
 - 启动文件：`src-tauri/src/commands/system_ops.rs#get_launch_files` 过滤 `--open-with-runepad` 后返回真实文件路径。
+- 管理员编辑：普通实例将脏正文写入用户应用数据目录的一次性交接文件，通过 `ShellExecuteExW("runas")` 启动跳过单实例的管理员进程；管理员进程仅允许写回原目标路径，且不加载或保存普通会话。

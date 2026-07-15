@@ -1,8 +1,11 @@
 // Runepad | Module: file_ops | Depends on: serde, utils::encoding, utils::path
 
 use serde::Serialize;
+use std::path::Path;
 use std::time::UNIX_EPOCH;
+use tauri::State;
 
+use crate::commands::elevated_ops::ElevatedModeState;
 use crate::utils::encoding::{decode_file_content, encode_file_content};
 use crate::utils::path::{
     detect_line_ending, normalize_line_endings, validate_path_for_write, validate_user_path,
@@ -23,6 +26,30 @@ pub struct ReadFileResult {
 #[serde(rename_all = "camelCase")]
 pub struct FileMetadataResult {
     pub modified_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCommandError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl FileCommandError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn write_error_code(error: &std::io::Error) -> &'static str {
+    if error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(5) {
+        "permission_denied"
+    } else {
+        "write_failed"
+    }
 }
 
 fn modified_ms(metadata: &std::fs::Metadata) -> Result<u64, String> {
@@ -78,15 +105,44 @@ pub async fn write_file(
     content: String,
     encoding: Option<String>,
     line_ending: Option<String>,
-) -> Result<(), String> {
-    let enc = encoding.unwrap_or_else(|| "UTF-8".to_string());
-    let validated = validate_path_for_write(&path)?;
-    let normalized = normalize_line_endings(&content, line_ending.as_deref());
-    let bytes = encode_file_content(&normalized, &enc)?;
+    elevated_mode: State<'_, ElevatedModeState>,
+) -> Result<(), FileCommandError> {
+    let allowed_path = elevated_mode
+        .allowed_path()
+        .map_err(|e| FileCommandError::new("state_unavailable", e))?;
+    write_file_impl(
+        path,
+        content,
+        encoding,
+        line_ending,
+        allowed_path.as_deref(),
+    )
+    .await
+}
 
-    tokio::fs::write(&validated, bytes)
-        .await
-        .map_err(|e| format!("Failed to write file: {e}"))?;
+async fn write_file_impl(
+    path: String,
+    content: String,
+    encoding: Option<String>,
+    line_ending: Option<String>,
+    allowed_path: Option<&Path>,
+) -> Result<(), FileCommandError> {
+    let enc = encoding.unwrap_or_else(|| "UTF-8".to_string());
+    let validated =
+        validate_path_for_write(&path).map_err(|e| FileCommandError::new("invalid_path", e))?;
+    if allowed_path.is_some_and(|allowed| allowed != validated) {
+        return Err(FileCommandError::new(
+            "elevated_path_denied",
+            "The administrator editor can only save its original file.",
+        ));
+    }
+    let normalized = normalize_line_endings(&content, line_ending.as_deref());
+    let bytes = encode_file_content(&normalized, &enc)
+        .map_err(|e| FileCommandError::new("encoding_failed", e))?;
+
+    tokio::fs::write(&validated, bytes).await.map_err(|e| {
+        FileCommandError::new(write_error_code(&e), format!("Failed to write file: {e}"))
+    })?;
 
     Ok(())
 }

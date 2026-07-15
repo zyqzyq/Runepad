@@ -13,6 +13,7 @@ import { useEditorShortcuts } from "@/hooks/useEditorShortcuts";
 import { useDirWatcher } from "@/hooks/useDirWatcher";
 import { useSessionRestore } from "@/hooks/useSessionRestore";
 import { useCloseTabStore } from "@/stores/closeTabStore";
+import { usePermissionSaveStore } from "@/stores/permissionSaveStore";
 import { useExplorerStore } from "@/stores/explorerStore";
 import { useUiStore } from "@/stores/uiStore";
 import { startupMeasure } from "@/lib/startupPerf";
@@ -25,6 +26,11 @@ const CloseTabHost = lazy(() =>
 const RecentFilesHost = lazy(() =>
   import("@/components/layout/RecentFilesHost").then((module) => ({
     default: module.RecentFilesHost,
+  })),
+);
+const PermissionSaveHost = lazy(() =>
+  import("@/components/layout/PermissionSaveHost").then((module) => ({
+    default: module.PermissionSaveHost,
   })),
 );
 const SettingsHost = lazy(() =>
@@ -44,6 +50,7 @@ export function AppLayout(): JSX.Element {
   useDirWatcher();
   const rootPath = useExplorerStore((s) => s.rootPath);
   const pendingTabId = useCloseTabStore((s) => s.pendingTabId);
+  const permissionSaveRequest = usePermissionSaveStore((s) => s.request);
   const recentFilesOpen = useUiStore((s) => s.recentFilesOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
 
@@ -55,6 +62,7 @@ export function AppLayout(): JSX.Element {
     <div className="flex h-screen w-screen flex-col overflow-hidden">
       <Suspense fallback={null}>
         {pendingTabId !== null && <CloseTabHost />}
+        {permissionSaveRequest !== null && <PermissionSaveHost />}
         {recentFilesOpen && <RecentFilesHost />}
         {settingsOpen && <SettingsHost />}
       </Suspense>

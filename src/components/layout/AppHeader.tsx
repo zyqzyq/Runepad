@@ -16,6 +16,7 @@ import { openFindPanel, openReplacePanel } from "@/lib/editorSearch";
 import { cn } from "@/lib/utils";
 import { editorInstances } from "@/lib/editorInstances";
 import { useExplorerStore } from "@/stores/explorerStore";
+import { useRuntimeStore } from "@/stores/runtimeStore";
 import { useTabStore } from "@/stores/tabStore";
 import { useUiStore } from "@/stores/uiStore";
 
@@ -142,6 +143,8 @@ export function AppHeader(): JSX.Element {
   const fileActions = useFileActions();
   const explorerActions = useExplorerActions();
   const rootPath = useExplorerStore((s) => s.rootPath);
+  const elevatedTargetPath = useRuntimeStore((s) => s.elevatedTargetPath);
+  const isElevated = elevatedTargetPath !== null;
   const activeId = useTabStore((s) => s.activeId);
   const collapsed = useUiStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUiStore((s) => s.toggleSidebar);
@@ -237,21 +240,29 @@ export function AppHeader(): JSX.Element {
 
   const menus: Record<AppMenuId, readonly MenuAction[]> = {
     file: [
-      { label: t("header.newFile"), shortcut: "Ctrl+N", onSelect: fileActions.newFile },
+      {
+        label: t("header.newFile"),
+        shortcut: "Ctrl+N",
+        disabled: isElevated,
+        onSelect: fileActions.newFile,
+      },
       {
         label: t("header.openFile"),
         shortcut: "Ctrl+O",
+        disabled: isElevated,
         onSelect: () => {
           void fileActions.openFile();
         },
       },
       {
         label: t("header.recentFiles"),
+        disabled: isElevated,
         onSelect: () => setRecentFilesOpen(true),
       },
       {
         label: t("header.openFolder"),
         shortcut: "Ctrl+Shift+O",
+        disabled: isElevated,
         onSelect: () => {
           void explorerActions.openFolder();
         },
@@ -328,7 +339,7 @@ export function AppHeader(): JSX.Element {
       </div>
 
       <div
-        className="h-full min-w-8 flex-1"
+        className="flex h-full min-w-8 flex-1 items-center justify-center"
         onMouseDown={(event) => {
           if (event.button !== 0) return;
 
@@ -338,7 +349,13 @@ export function AppHeader(): JSX.Element {
             runWindowAction(() => getCurrentWindow().startDragging());
           }
         }}
-      />
+      >
+        {isElevated && (
+          <span className="pointer-events-none rounded bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
+            {t("header.administrator")}
+          </span>
+        )}
+      </div>
 
       <div className="flex h-full shrink-0 items-center">
         <HeaderIconButton
