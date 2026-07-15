@@ -1,10 +1,14 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { resetStores, makeTab } from "../helpers/storeState";
 import { buildSessionSnapshot } from "@/lib/buildSessionSnapshot";
 import { collectWatchTargets } from "@/lib/collectWatchTargets";
-import { editorInstances } from "@/lib/editorInstances";
+import {
+  destroyEditorInstance,
+  disposeTabEditor,
+  editorInstances,
+} from "@/lib/editorInstances";
 import { pendingInitialDocs } from "@/lib/pendingDocs";
 import { restoreSession } from "@/lib/restoreSession";
 import { useExplorerStore } from "@/stores/explorerStore";
@@ -84,6 +88,33 @@ describe("session and watch helpers", () => {
         { filename: "b.ts", content: undefined, isDirty: false },
       ],
     });
+  });
+
+  it("builds dirty background-tab snapshots from pending content", () => {
+    pendingInitialDocs.set("tab-a", "cached dirty text");
+
+    expect(buildSessionSnapshot().tabs[0]?.content).toBe(
+      "cached dirty text",
+    );
+  });
+
+  it("preserves editor text across remounts but clears it on tab disposal", () => {
+    const destroy = vi.fn();
+    editorInstances.set("tab-a", {
+      state: EditorState.create({ doc: "latest editor text" }),
+      destroy,
+    } as unknown as EditorView);
+    pendingInitialDocs.set("tab-a", "stale initial text");
+
+    destroyEditorInstance("tab-a");
+
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(editorInstances.has("tab-a")).toBe(false);
+    expect(pendingInitialDocs.get("tab-a")).toBe("latest editor text");
+
+    disposeTabEditor("tab-a");
+
+    expect(pendingInitialDocs.has("tab-a")).toBe(false);
   });
 
   it("restores tabs, active tab, explorer, theme, and cached content", async () => {

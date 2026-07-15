@@ -8,6 +8,7 @@ export const editorInstances = new Map<string, EditorView>();
 export function destroyEditorInstance(docId: string): void {
   const view = editorInstances.get(docId);
   if (view) {
+    pendingInitialDocs.set(docId, view.state.doc.toString());
     view.destroy();
     editorInstances.delete(docId);
   }

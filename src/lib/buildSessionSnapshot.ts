@@ -1,6 +1,7 @@
 // Runepad | Module: buildSessionSnapshot | Depends on: editorInstances, stores
 
 import { editorInstances } from "@/lib/editorInstances";
+import { pendingInitialDocs } from "@/lib/pendingDocs";
 import { useExplorerStore } from "@/stores/explorerStore";
 import { useTabStore } from "@/stores/tabStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -24,7 +25,9 @@ function tabNeedsContent(tab: Tab): boolean {
 function tabToSessionTab(tab: Tab): SessionTab {
   const needsContent = tabNeedsContent(tab);
   const content = needsContent
-    ? (editorInstances.get(tab.id)?.state.doc.toString() ?? "")
+    ? (editorInstances.get(tab.id)?.state.doc.toString() ??
+      pendingInitialDocs.get(tab.id) ??
+      "")
     : undefined;
 
   return {
