@@ -1,0 +1,24 @@
+[
+  {
+    "App": "GPUI",
+    "Bytes": 11861385,
+    "ExeBytes": 35269632,
+    "ExeSHA256": "D83CC84614B56E84FB439CDFED11D2486D1D814004A824D8478575C831EF8910",
+    "DllBytes": 233984,
+    "Associations": 34,
+    "VerifiedFiles": 7,
+    "TestClsid": "236FCA96-60BE-4EC0-B639-38077F1958D6",
+    "sdk": "10.0.22000.0"
+  },
+  {
+    "App": "Tauri",
+    "Bytes": 4014416,
+    "ExeBytes": 11123200,
+    "ExeSHA256": "D5DBB28E74D6728A13C86A955E978AA0D7A22892C15176DCA12D6939D1175103",
+    "DllBytes": 233984,
+    "Associations": 34,
+    "VerifiedFiles": 7,
+    "TestClsid": "236FCA96-60BE-4EC0-B639-38077F1958D6",
+    "sdk": "10.0.22000.0"
+  }
+]

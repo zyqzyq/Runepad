@@ -11,6 +11,8 @@ pnpm tauri dev
 
 生产构建：`pnpm tauri build`
 
+Windows 上还可独立运行 [Rust + GPUI 验证版](gpui/README.md)。[迁移评估](docs/gpui/README.md)包含两版截图、三轮性能对测与文档安全审计。
+
 ## 截图
 
 ![Runepad 主界面](docs/screenshots/runepad-main.png)
