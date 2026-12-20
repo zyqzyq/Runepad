@@ -1,13 +1,23 @@
 import { useCallback } from "react";
-import { disposeTabEditor } from "@/lib/editorInstances";
+import { toast } from "sonner";
+import { getT } from "@/i18n";
+import { disposeTabEditor, isDocumentComposing } from "@/lib/editorInstances";
+import { isSaving } from "@/lib/reloadTabFromDisk";
 import { useCloseTabStore } from "@/stores/closeTabStore";
 import { useEditorStore } from "@/stores/editorStore";
+import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useTabStore } from "@/stores/tabStore";
+
+function busy(id: string): boolean {
+  if (!isSaving(id) && !isDocumentComposing(id)) return false;
+  toast.error(getT()("toast.fileBusy"));
+  return true;
+}
 
 export function useCloseTab(): {
   requestCloseTab: (id: string) => void;
   requestCloseTabs: (ids: string[]) => void;
-  forceCloseTab: (id: string) => void;
+  forceCloseTab: (id: string, onlyIfClean?: boolean) => void;
   cancelCloseTabs: () => void;
 } {
   const setPendingTabId = useCloseTabStore((s) => s.setPendingTabId);
@@ -20,6 +30,7 @@ export function useCloseTab(): {
     (id: string) => {
       disposeTabEditor(id);
       removeMeta(id);
+      useFileChangeStore.getState().clear(id);
       closeTab(id);
     },
     [closeTab, removeMeta],
@@ -35,6 +46,7 @@ export function useCloseTab(): {
 
         const tab = useTabStore.getState().tabs.find((t) => t.id === id);
         if (!tab) continue;
+        if (busy(id)) return;
 
         if (tab.isDirty) {
           setPendingTabId(id);
@@ -51,10 +63,18 @@ export function useCloseTab(): {
   );
 
   const forceCloseTab = useCallback(
-    (id: string) => {
+    (id: string, onlyIfClean = false) => {
       const closeState = useCloseTabStore.getState();
-      const queuedIds =
-        closeState.pendingTabId === id ? closeState.pendingTabIds : [];
+      // An old save callback can arrive after Cancel, or after another
+      // confirmation has opened. Never apply it to a replacement tab.
+      if (closeState.pendingTabId !== id || busy(id)) return;
+      const tab = useTabStore.getState().tabs.find((t) => t.id === id);
+      if (!tab) {
+        clearPendingTabs();
+        return;
+      }
+      if (onlyIfClean && tab.isDirty) return;
+      const queuedIds = closeState.pendingTabIds;
 
       closeTabNow(id);
       clearPendingTabs();

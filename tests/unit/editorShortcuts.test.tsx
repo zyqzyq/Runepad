@@ -16,6 +16,7 @@ const fileActions = vi.hoisted(() => ({
   newFile: vi.fn(),
   openFile: vi.fn(),
   saveFile: vi.fn(),
+  saveAsFile: vi.fn(),
   closeActiveTab: vi.fn(),
 }));
 
@@ -69,12 +70,22 @@ describe("useEditorShortcuts", () => {
     fileActions.newFile.mockReset();
     fileActions.openFile.mockReset();
     fileActions.saveFile.mockReset();
+    fileActions.saveAsFile.mockReset();
     fileActions.closeActiveTab.mockReset();
     explorerActions.openFolder.mockReset();
     editorSearch.toggleFindPanel.mockReset();
     editorSearch.openFindPanel.mockReset();
     editorSearch.openReplacePanel.mockReset();
     editorSearch.toggleReplacePanel.mockReset();
+  });
+
+  test("separates save and save as when Shift is held", () => {
+    render(<ShortcutHost />);
+    expect(dispatchModKey(window, "s", { shiftKey: true }).defaultPrevented).toBe(true);
+    expect(fileActions.saveFile).not.toHaveBeenCalled();
+    expect(fileActions.saveAsFile).toHaveBeenCalledTimes(1);
+    dispatchModKey(window, "s");
+    expect(fileActions.saveFile).toHaveBeenCalledTimes(1);
   });
 
   test("opens files with Ctrl+O", () => {

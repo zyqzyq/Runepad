@@ -26,7 +26,8 @@ runepad/                         # 项目根（包名 runepad）
 │   ├── stores/                  # Zustand Stores（tab/editor/ui/settings/explorer/recent/closeTab）
 │   ├── types/                   # TypeScript 类型（tab, editor, dir, session）
 │   ├── lib/                     # 工具函数与编辑器基础设施
-│   │   ├── editorInstances.ts   # Map<string, EditorView> 全局实例管理
+│   │   ├── editorInstances.ts   # 活动视图、后台文档状态和修订号
+│   │   ├── documentStats.ts     # CodeMirror 增量词数和 UTF-8 长度
 │   │   ├── codemirrorTheme.ts   # CodeMirror 主题
 │   │   ├── codemirrorLanguages.ts # 语言包注册
 │   │   ├── editorSearch.ts      # 查找/替换面板控制
@@ -108,9 +109,11 @@ stores/closeTabStore.ts    # 关闭标签时的确认弹窗状态（待关闭 id
 
 - `tabStore` 初始化一个轻量未命名 Tab，保证首屏无需等待会话 IO。
 - `main.tsx` 首帧后预取 `EditorPanel`，CodeMirror 不进入首屏关键路径。
-- `useSessionRestore` 先读 `session.preview.json` 恢复标签元数据、活动 Tab、目录树与主题，再读完整 `session.json` 恢复未保存内容。
-- `persistSessionSnapshot` 写入完整会话，Rust 同步生成不含正文的 preview 文件。
-- `WindowEvent::CloseRequested` 由 Rust 拦截并发 `runepad://window-closing`，前端 flush 会话后调用 `finish_window_close`。
+- 预览只提供窗口、主题与侧栏布局。标签和未保存正文统一来自主会话。详见[启动与恢复](STARTUP.md)。
+- 文档在首次挂载后释放待加载字符串。切换时销毁 DOM 视图，按 ID 保存不可变的 CodeMirror 状态与滚动快照。再次激活复用选择、历史和折叠状态。关闭标签才释放状态。磁盘重载建立新历史。
+- 正文变化推进修订号。每次事务只增减改动范围与右侧边界的词数。光标移动只更新行列，既不扫描正文也不触发会话保存。文件或内存 UTF-8 正文达到 1 MiB 时关闭语言解析，状态栏显示提示。
+- 读盘和写盘返回原始字节指纹、长度及修改时间。保存只确认发起写入时的修订。外部变化通过重新验证磁盘指纹阻止覆盖，旧会话缺少指纹时退回修改时间。另存副本使用 Ctrl+Shift+S。
+- `WindowEvent::CloseRequested` 由 Rust 拦截并发出 `runepad://window-closing`。前端确认最新会话落盘且没有新的编辑后调用 `finish_window_close`。写入失败时，只有无脏稿且用户确认后可跳过本次写入。原会话无法恢复时禁止覆盖，手动保存完所有脏稿后可关闭。
 
 ## Windows 平台集成
 

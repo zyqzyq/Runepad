@@ -10,4 +10,6 @@ export interface Tab {
   encoding: string;
   lineEnding: LineEnding;
   diskModifiedMs?: number;
+  diskFingerprint?: string;
+  byteLength?: number;
 }

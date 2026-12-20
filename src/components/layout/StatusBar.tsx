@@ -1,4 +1,5 @@
 import { useI18n } from "@/i18n";
+import { LARGE_FILE_BYTES } from "@/types/editor";
 import { useEditorStore } from "@/stores/editorStore";
 import { useTabStore } from "@/stores/tabStore";
 
@@ -23,6 +24,11 @@ export function StatusBar(): JSX.Element {
       <span className="tabular-nums tracking-tight">
         {t("status.lineCol", { line: String(line), col: String(col) })}
       </span>
+      {(meta?.largeFile || (activeTab?.byteLength ?? 0) >= LARGE_FILE_BYTES) && (
+        <span className="truncate px-2 text-amber-700 dark:text-amber-400">
+          {t("status.largeFile")}
+        </span>
+      )}
       <span className="tabular-nums tracking-tight">
         {encoding} · {lineEnding} ·{" "}
         {t("status.words", { count: String(wordCount) })}

@@ -1,4 +1,4 @@
-import { editorInstances } from "@/lib/editorInstances";
+import { disposeTabEditor, editorInstances } from "@/lib/editorInstances";
 import { pendingInitialDocs } from "@/lib/pendingDocs";
 import { useCloseTabStore } from "@/stores/closeTabStore";
 import { useEditorStore } from "@/stores/editorStore";
@@ -21,10 +21,13 @@ export function makeTab(patch: Partial<Tab> = {}): Tab {
     encoding: patch.encoding ?? "UTF-8",
     lineEnding: patch.lineEnding ?? "LF",
     diskModifiedMs: patch.diskModifiedMs,
+    diskFingerprint: patch.diskFingerprint,
+    byteLength: patch.byteLength,
   };
 }
 
 export function resetStores(tabs: Tab[] = [makeTab({ id: "tab-1" })]): void {
+  for (const tab of useTabStore.getState().tabs) disposeTabEditor(tab.id);
   const activeId = tabs[0]?.id ?? null;
   useTabStore.setState({ tabs, activeId });
   useExplorerStore.setState({ rootPath: null, expandedPaths: {}, childrenByPath: {} });

@@ -5,7 +5,7 @@ import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useTabStore } from "@/stores/tabStore";
 import type { SessionSnapshot } from "@/types/session";
 
-const getFileMetadata = vi.fn(async () => ({ modifiedMs: 2000 }));
+const getFileMetadata = vi.fn(async (_path: string) => ({ modifiedMs: 2000 }));
 
 vi.mock("@/api/fileApi", () => ({
   getFileMetadata: (path: string) => getFileMetadata(path),

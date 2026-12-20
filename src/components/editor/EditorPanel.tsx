@@ -1,9 +1,5 @@
 import { history } from "@codemirror/commands";
-import {
-  foldGutter,
-  foldKeymap,
-  indentUnit,
-} from "@codemirror/language";
+import { foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
 import { search, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import {
@@ -13,7 +9,7 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   getCodemirrorTheme,
   getEditorFontTheme,
@@ -21,14 +17,20 @@ import {
 } from "@/lib/codemirrorTheme";
 import { getEditorSyntaxThemeExtension } from "@/lib/codemirrorSyntaxThemes";
 import { loadLanguageExtension } from "@/lib/codemirrorLanguages";
+import { documentStats } from "@/lib/documentStats";
+import { LARGE_FILE_BYTES } from "@/types/editor";
 import { editorKeymap } from "@/lib/editorKeymap";
 import {
   closeFindPanelIfOpen,
   toggleFindPanel,
   toggleReplacePanel,
 } from "@/lib/editorSearch";
-import { destroyEditorInstance, editorInstances } from "@/lib/editorInstances";
-import { pendingInitialDocs } from "@/lib/pendingDocs";
+import {
+  attachDocument,
+  detachDocument,
+  documentEdited,
+  editorInstances,
+} from "@/lib/editorInstances";
 import { startupMeasure } from "@/lib/startupPerf";
 import { useEditorStore } from "@/stores/editorStore";
 import { useTabStore } from "@/stores/tabStore";
@@ -41,14 +43,54 @@ interface EditorPanelProps {
   isActive: boolean;
 }
 
-function countWords(text: string): number {
-  const trimmed = text.trim();
-  if (!trimmed) return 0;
-  return trimmed.split(/\s+/).length;
+// Compartments identify configuration slots inside each independent state.
+// Their identity must survive a React remount.
+const appearance = new Compartment();
+const syntax = new Compartment();
+
+function publishMeta(docId: string, state: EditorState): void {
+  const pos = state.selection.main.head;
+  const line = state.doc.lineAt(pos);
+  const stats = state.field(documentStats);
+  useEditorStore.getState().setMeta({
+    docId,
+    wordCount: stats.words,
+    largeFile: stats.utf8Bytes >= LARGE_FILE_BYTES,
+    cursorPos: { line: line.number, col: pos - line.from + 1 },
+  });
 }
 
-function toLanguageExtensions(ext: Extension | null): Extension[] {
-  return ext ? [ext] : [];
+function createState(docId: string, doc: string): EditorState {
+  return EditorState.create({
+    doc,
+    extensions: [
+      documentStats,
+      lineNumbers(),
+      drawSelection(),
+      highlightActiveLine(),
+      history(),
+      search({ top: true }),
+      indentUnit.of("    "),
+      EditorState.tabSize.of(4),
+      Prec.highest(keymap.of([
+        { key: "Mod-f", run: toggleFindPanel, scope: "editor search-panel" },
+        { key: "Mod-r", run: toggleReplacePanel, scope: "editor search-panel" },
+        { key: "Escape", run: closeFindPanelIfOpen, scope: "editor search-panel" },
+      ])),
+      keymap.of([...editorKeymap, ...searchKeymap, ...foldKeymap]),
+      appearance.of([]),
+      syntax.of([]),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) {
+          useTabStore.getState().markDirty(docId, true);
+          documentEdited(docId);
+        }
+        if (update.selectionSet || update.docChanged) {
+          publishMeta(docId, update.state);
+        }
+      }),
+    ],
+  });
 }
 
 export function EditorPanel({
@@ -57,170 +99,77 @@ export function EditorPanel({
   isActive,
 }: EditorPanelProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
-  const themeCompartment = useRef(new Compartment()).current;
-  const fontCompartment = useRef(new Compartment()).current;
-  const syntaxThemeCompartment = useRef(new Compartment()).current;
-  const languageCompartment = useRef(new Compartment()).current;
-  const languagePresentationCompartment = useRef(new Compartment()).current;
+  const [reload, setReload] = useState(0);
   const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const editorFontFamily = useSettingsStore((s) => s.editorFontFamily);
   const editorFontSize = useSettingsStore((s) => s.editorFontSize);
   const editorSyntaxTheme = useSettingsStore((s) => s.editorSyntaxTheme);
-  const markDirty = useTabStore((s) => s.markDirty);
-  const setMeta = useEditorStore((s) => s.setMeta);
+  const largeText = useEditorStore((s) => s.metaByDocId[docId]?.largeFile);
+  const largeOnDisk = useTabStore((s) =>
+    (s.tabs.find((tab) => tab.id === docId)?.byteLength ?? 0) >= LARGE_FILE_BYTES,
+  );
+  const large = largeText || largeOnDisk;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
-
-    // Keep pending doc until tab close (disposeTabEditor). Do not delete here:
-    // StrictMode remounts would otherwise recreate the editor with empty text.
-    const initialDoc = pendingInitialDocs.get(docId) ?? "";
-
-    const updateMeta = (view: EditorView): void => {
-      const pos = view.state.selection.main.head;
-      const line = view.state.doc.lineAt(pos);
-      setMeta({
-        docId,
-        wordCount: countWords(view.state.doc.toString()),
-        cursorPos: { line: line.number, col: pos - line.from + 1 },
-      });
-    };
-
-    const state = EditorState.create({
-      doc: initialDoc,
-      extensions: [
-        lineNumbers(),
-        drawSelection(),
-        highlightActiveLine(),
-        history(),
-        search({ top: true }),
-        foldGutter(),
-        indentUnit.of("    "),
-        EditorState.tabSize.of(4),
-        Prec.highest(
-          keymap.of([
-            { key: "Mod-f", run: toggleFindPanel },
-            { key: "Mod-f", run: toggleFindPanel, scope: "editor search-panel" },
-            {
-              key: "Mod-r",
-              run: toggleReplacePanel,
-              scope: "editor search-panel",
-            },
-            { key: "Escape", run: closeFindPanelIfOpen },
-            {
-              key: "Escape",
-              run: closeFindPanelIfOpen,
-              scope: "editor search-panel",
-            },
-          ]),
-        ),
-        keymap.of([...editorKeymap, ...searchKeymap, ...foldKeymap]),
-        syntaxThemeCompartment.of(
-          getEditorSyntaxThemeExtension(
-            useSettingsStore.getState().editorSyntaxTheme,
-          ),
-        ),
-        themeCompartment.of(
-          getCodemirrorTheme(useUiStore.getState().resolvedTheme),
-        ),
-        fontCompartment.of(
-          getEditorFontTheme(
-            useSettingsStore.getState().editorFontFamily,
-            useSettingsStore.getState().editorFontSize,
-          ),
-        ),
-        languageCompartment.of([]),
-        languagePresentationCompartment.of(getLanguagePresentationTheme(language)),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            markDirty(docId, true);
-          }
-          if (update.selectionSet || update.docChanged) {
-            updateMeta(update.view);
-          }
-        }),
-      ],
-    });
-
-    const view = new EditorView({ state, parent });
-    editorInstances.set(docId, view);
-    updateMeta(view);
+    const view = attachDocument(
+      docId,
+      (saved, initial) => new EditorView({
+        parent,
+        state: saved?.state ?? createState(docId, initial),
+        scrollTo: saved?.scroll,
+      }),
+      (text) => {
+        view.setState(createState(docId, text));
+        publishMeta(docId, view.state);
+        setReload((n) => n + 1);
+      },
+    );
+    publishMeta(docId, view.state);
     if (isActive) {
       view.focus();
       startupMeasure("editor-mounted", "start");
     }
+    return () => detachDocument(docId, view);
+  }, [docId, isActive]);
 
-    return () => {
-      destroyEditorInstance(docId);
-    };
-  }, [
-    docId,
-    fontCompartment,
-    isActive,
-    languageCompartment,
-    languagePresentationCompartment,
-    markDirty,
-    setMeta,
-    syntaxThemeCompartment,
-    themeCompartment,
-  ]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const view = editorInstances.get(docId);
     if (!view) return;
     view.dispatch({
-      effects: themeCompartment.reconfigure(getCodemirrorTheme(resolvedTheme)),
-    });
-  }, [docId, resolvedTheme, themeCompartment]);
-
-  useEffect(() => {
-    const view = editorInstances.get(docId);
-    if (!view) return;
-    view.dispatch({
-      effects: fontCompartment.reconfigure(
+      effects: appearance.reconfigure([
+        getCodemirrorTheme(resolvedTheme),
         getEditorFontTheme(editorFontFamily, editorFontSize),
-      ),
-    });
-  }, [docId, editorFontFamily, editorFontSize, fontCompartment]);
-
-  useEffect(() => {
-    const view = editorInstances.get(docId);
-    if (!view) return;
-    view.dispatch({
-      effects: syntaxThemeCompartment.reconfigure(
         getEditorSyntaxThemeExtension(editorSyntaxTheme),
-      ),
+      ]),
     });
-  }, [docId, editorSyntaxTheme, syntaxThemeCompartment]);
+  }, [docId, reload, resolvedTheme, editorFontFamily, editorFontSize, editorSyntaxTheme]);
 
   useEffect(() => {
     const view = editorInstances.get(docId);
     if (!view) return;
-
-    view.dispatch({
-      effects: languagePresentationCompartment.reconfigure(
-        getLanguagePresentationTheme(language),
-      ),
-    });
-
+    // Check the freshly created state as well as the cached metadata: the
+    // first effect can run before React sees the initial publishMeta call.
+    if (large || view.state.field(documentStats).utf8Bytes >= LARGE_FILE_BYTES) {
+      view.dispatch({ effects: syntax.reconfigure([]) });
+      return;
+    }
     let cancelled = false;
-    void loadLanguageExtension(language).then((ext) => {
-      if (cancelled) return;
+    void loadLanguageExtension(language).then((ext: Extension | null) => {
+      if (cancelled || editorInstances.get(docId) !== view) return;
       view.dispatch({
-        effects: languageCompartment.reconfigure(toLanguageExtensions(ext)),
+        effects: syntax.reconfigure([
+          foldGutter(),
+          getLanguagePresentationTheme(language),
+          ext ?? [],
+        ]),
       });
     });
-
     return () => {
       cancelled = true;
     };
-  }, [docId, language, languageCompartment, languagePresentationCompartment]);
-
-  useEffect(() => {
-    if (!isActive) return;
-    editorInstances.get(docId)?.focus();
-  }, [docId, isActive]);
+  }, [docId, language, large, reload]);
 
   return (
     <div

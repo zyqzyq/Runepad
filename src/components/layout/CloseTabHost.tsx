@@ -42,8 +42,8 @@ export function CloseTabHost(): JSX.Element {
     if (!pendingTabId) return;
     try {
       const saved = await saveTabById(pendingTabId);
-      if (saved) {
-        forceCloseTab(pendingTabId);
+      if (saved && useCloseTabStore.getState().pendingTabId === pendingTabId) {
+        forceCloseTab(pendingTabId, true);
       }
     } catch (e) {
       toast.error(toastErrorMessage(e));

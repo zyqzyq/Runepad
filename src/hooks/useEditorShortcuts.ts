@@ -18,7 +18,7 @@ function isCodeMirrorEvent(e: KeyboardEvent): boolean {
 }
 
 export function useEditorShortcuts(): void {
-  const { newFile, openFile, saveFile, closeActiveTab } = useFileActions();
+  const { newFile, openFile, saveFile, saveAsFile, closeActiveTab } = useFileActions();
   const { openFolder } = useExplorerActions();
 
   useEffect(() => {
@@ -38,7 +38,8 @@ export function useEditorShortcuts(): void {
         }
       } else if (key === "s") {
         e.preventDefault();
-        void saveFile();
+        if (e.shiftKey) void saveAsFile();
+        else void saveFile();
       } else if (key === "w") {
         e.preventDefault();
         closeActiveTab();
@@ -64,5 +65,5 @@ export function useEditorShortcuts(): void {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeActiveTab, newFile, openFile, openFolder, saveFile]);
+  }, [closeActiveTab, newFile, openFile, openFolder, saveFile, saveAsFile]);
 }

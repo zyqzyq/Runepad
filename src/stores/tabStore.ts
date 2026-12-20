@@ -14,6 +14,8 @@ interface TabStore {
     lineEnding: LineEnding;
     language: string;
     diskModifiedMs?: number;
+    diskFingerprint?: string;
+    byteLength?: number;
   }) => string;
   closeTab: (id: string) => void;
   setActiveTab: (id: string) => void;
@@ -65,6 +67,8 @@ export const useTabStore = create<TabStore>((set, get) => ({
       encoding: params.encoding,
       lineEnding: params.lineEnding,
       diskModifiedMs: params.diskModifiedMs,
+      diskFingerprint: params.diskFingerprint,
+      byteLength: params.byteLength,
     };
     set((s) => ({ tabs: [...s.tabs, tab], activeId: tab.id }));
     return tab.id;
@@ -72,12 +76,13 @@ export const useTabStore = create<TabStore>((set, get) => ({
 
   closeTab: (id) => {
     const { tabs, activeId } = get();
+    const idx = tabs.findIndex((t) => t.id === id);
+    if (idx < 0) return;
     if (tabs.length <= 1) {
       const tab = createEmptyTab();
       set({ tabs: [tab], activeId: tab.id });
       return;
     }
-    const idx = tabs.findIndex((t) => t.id === id);
     const nextTabs = tabs.filter((t) => t.id !== id);
     let nextActive = activeId;
     if (activeId === id) {
@@ -87,7 +92,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
     set({ tabs: nextTabs, activeId: nextActive });
   },
 
-  setActiveTab: (id) => set({ activeId: id }),
+  setActiveTab: (id) =>
+    set((s) =>
+      s.activeId !== id && s.tabs.some((tab) => tab.id === id)
+        ? { activeId: id }
+        : s,
+    ),
 
   reorderTabs: (fromIndex, toIndex) =>
     set((s) => {
@@ -108,9 +118,11 @@ export const useTabStore = create<TabStore>((set, get) => ({
     }),
 
   markDirty: (id, dirty = true) =>
-    set((s) => ({
-      tabs: s.tabs.map((t) => (t.id === id ? { ...t, isDirty: dirty } : t)),
-    })),
+    set((s) => {
+      const tab = s.tabs.find((t) => t.id === id);
+      if (!tab || tab.isDirty === dirty) return s;
+      return { tabs: s.tabs.map((t) => (t === tab ? { ...t, isDirty: dirty } : t)) };
+    }),
 
   updateTab: (id, patch) =>
     set((s) => ({

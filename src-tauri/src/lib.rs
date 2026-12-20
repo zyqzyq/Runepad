@@ -6,8 +6,7 @@ use commands::dir_ops::read_dir;
 use commands::menu_ops::set_app_menu_locale;
 use commands::file_ops::{get_file_metadata, read_file, write_file};
 use commands::session_ops::{
-    clear_session, flush_session_cache, load_session, load_session_preview, save_session,
-    SessionCache,
+    clear_session, load_session, load_session_preview, save_session, SessionStore,
 };
 use commands::system_ops::{get_launch_files, launch_files_from_args, OPEN_FILES_EVENT};
 use commands::watch_ops::{sync_watched_dirs, unwatch_dir, WatchState};
@@ -26,23 +25,28 @@ use tauri::{Emitter, Manager, WindowEvent};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let files = launch_files_from_args(
-                args.into_iter().map(OsString::from),
-                Some(std::path::Path::new(&cwd)),
-            );
-            if files.is_empty() {
-                return;
-            }
+            // On Windows this callback runs in the WM_COPYDATA handler.
+            // Slow paths (e.g. a disconnected network drive) must not stall it.
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let files = launch_files_from_args(
+                    args.into_iter().map(OsString::from),
+                    Some(std::path::Path::new(&cwd)),
+                );
+                if files.is_empty() {
+                    return;
+                }
 
-            if let Some(window) = app.get_webview_window("main") {
-                reveal_main_window(&window);
-            }
-            let _ = app.emit(OPEN_FILES_EVENT, files);
+                if let Some(window) = app.get_webview_window("main") {
+                    reveal_main_window(&window);
+                }
+                let _ = app.emit(OPEN_FILES_EVENT, files);
+            });
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(WatchState::default())
-        .manage(SessionCache::default())
+        .manage(SessionStore::default())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 restore_main_window_before_show(app.handle(), &window);
@@ -90,13 +94,8 @@ pub fn run() {
             finish_window_close,
             set_app_menu_locale
         ])
-        .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                if let Some(cache) = app_handle.try_state::<SessionCache>() {
-                    let _ = flush_session_cache(app_handle, &cache);
-                }
-            }
-        });
+        // CloseRequested already waits for the frontend's final save. Replaying
+        // an older cache on ExitRequested could undo that commit.
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }

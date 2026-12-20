@@ -15,6 +15,7 @@ import type { SessionSnapshot } from "@/types/session";
 function fakeEditorView(content: string): EditorView {
   return {
     state: EditorState.create({ doc: content }),
+    destroy: () => {},
   } as unknown as EditorView;
 }
 
@@ -87,6 +88,7 @@ describe("session and watch helpers", () => {
   });
 
   it("restores tabs, active tab, explorer, theme, and cached content", async () => {
+    resetStores();
     const snapshot: SessionSnapshot = {
       version: 2,
       activeIndex: 1,
@@ -143,6 +145,7 @@ describe("session and watch helpers", () => {
   });
 
   it("restores session UI state even when no tabs were saved", async () => {
+    resetStores();
     const snapshot: SessionSnapshot = {
       version: 2,
       activeIndex: 0,

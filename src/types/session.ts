@@ -10,6 +10,8 @@ export interface SessionTab {
   content?: string;
   isDirty: boolean;
   diskModifiedMs?: number;
+  diskFingerprint?: string;
+  byteLength?: number;
 }
 
 export interface SessionWindowState {

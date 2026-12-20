@@ -2,11 +2,12 @@
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::utils::path::validate_user_path;
+use crate::utils::path::{validate_path_for_write, validate_user_path};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,20 +73,23 @@ fn stop_watching(inner: &mut WatchInner) {
 }
 
 fn resolve_watch_spec(target: &WatchTarget) -> Result<WatchSpec, String> {
-    let validated = validate_user_path(&target.path)?;
-    let metadata = std::fs::metadata(&validated)
-        .map_err(|e| format!("Cannot read path metadata: {e}"))?;
-
+    // A restored document may have been moved while Runepad was closed.
+    // Keep watching its directory for recreation instead of aborting the
+    // setup of every other file watch.
     if target.is_file {
-        if !metadata.is_file() {
+        let path = validate_path_for_write(&target.path)?;
+        if path.exists() && !path.is_file() {
             return Err(format!("{} is not a file.", target.path));
         }
         return Ok(WatchSpec {
-            path: validated,
+            path,
             is_file: true,
             recursive: false,
         });
     }
+    let validated = validate_user_path(&target.path)?;
+    let metadata =
+        std::fs::metadata(&validated).map_err(|e| format!("Cannot read path metadata: {e}"))?;
 
     if metadata.is_file() {
         return Ok(WatchSpec {
@@ -106,11 +110,47 @@ fn resolve_watch_spec(target: &WatchTarget) -> Result<WatchSpec, String> {
     Err(format!("{} is not a file or directory.", target.path))
 }
 
-fn start_watcher(
-    specs: &[WatchSpec],
-    app: &AppHandle,
-) -> Result<RecommendedWatcher, String> {
+// A rename replaces the file identity. Watching a file handle directly can
+// stop notifications after the first atomic save. Never forward sibling names
+// unless the containing folder itself was selected in the explorer.
+#[derive(Default)]
+struct WatchPlan {
+    roots: HashMap<PathBuf, bool>,
+    files: HashSet<PathBuf>,
+    folders: Vec<(PathBuf, bool)>,
+}
+
+impl WatchPlan {
+    fn new(specs: &[WatchSpec]) -> Self {
+        let mut plan = Self::default();
+        for spec in specs {
+            if spec.is_file {
+                if let Some(parent) = spec.path.parent() {
+                    plan.roots.entry(parent.to_owned()).or_insert(false);
+                    plan.files.insert(spec.path.clone());
+                }
+            } else {
+                plan.roots.insert(spec.path.clone(), spec.recursive);
+                plan.folders.push((spec.path.clone(), spec.recursive));
+            }
+        }
+        plan
+    }
+
+    fn includes(&self, path: &Path) -> bool {
+        self.files.contains(path)
+            || self.folders.iter().any(|(root, recursive)| {
+                path == root
+                    || path.parent() == Some(root)
+                    || (*recursive && path.starts_with(root))
+            })
+    }
+}
+
+fn start_watcher(specs: &[WatchSpec], app: &AppHandle) -> Result<RecommendedWatcher, String> {
     let app_handle = app.clone();
+    let mut plan = WatchPlan::new(specs);
+    let roots = std::mem::take(&mut plan.roots);
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
             let event = match res {
@@ -122,6 +162,9 @@ fn start_watcher(
             }
             let kind = event_kind_label(&event.kind).to_string();
             for changed in event.paths {
+                if !plan.includes(&changed) {
+                    continue;
+                }
                 let path_str = changed.to_string_lossy().into_owned();
                 let payload = DirChangedPayload {
                     kind: kind.clone(),
@@ -134,17 +177,15 @@ fn start_watcher(
     )
     .map_err(|e| format!("Failed to start directory watcher: {e}"))?;
 
-    for spec in specs {
-        let mode = if spec.is_file {
-            RecursiveMode::NonRecursive
-        } else if spec.recursive {
+    for (root, recursive) in roots {
+        let mode = if recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
         watcher
-            .watch(&spec.path, mode)
-            .map_err(|e| format!("Failed to watch {}: {e}", spec.path.display()))?;
+            .watch(&root, mode)
+            .map_err(|e| format!("Failed to watch {}: {e}", root.display()))?;
     }
 
     Ok(watcher)
@@ -185,9 +226,8 @@ pub async fn sync_watched_dirs(
         return Ok(());
     }
 
-    stop_watching(&mut inner);
-
     if desired.is_empty() {
+        stop_watching(&mut inner);
         return Ok(());
     }
 
@@ -205,4 +245,28 @@ pub async fn unwatch_dir(state: State<'_, WatchState>) -> Result<(), String> {
         .map_err(|_| "Directory watcher is busy.".to_string())?;
     stop_watching(&mut inner);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_watches_survive_replacement_without_reporting_siblings() {
+        let dir = tempfile::tempdir().expect("directory");
+        let root = dir.path().canonicalize().expect("canonical");
+        let file = root.join("work.txt");
+        let spec = resolve_watch_spec(&WatchTarget {
+            path: file.to_string_lossy().into_owned(),
+            is_file: true,
+            recursive: false,
+        })
+        .expect("missing target");
+        let plan = WatchPlan::new(&[spec]);
+        assert_eq!(plan.roots.get(&root), Some(&false));
+        assert!(plan.includes(&file));
+        assert!(!plan.includes(&root.join("sibling.txt")));
+        std::fs::write(&file, "created").expect("create");
+        assert!(plan.includes(&file));
+    }
 }
