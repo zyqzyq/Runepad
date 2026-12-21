@@ -4,8 +4,9 @@
 
 ## 渲染和编辑
 
-- [GPUI 0.3.0](https://docs.rs/crate/gpui/0.3.0) 通过 [GPUI Kit 1.0.0](https://docs.rs/crate/gpui-kit/1.0.0) 的 gpui-pre 特性启用。仅打开组件、资源、X11、Tree-sitter 和使用的语法。Kit 管理 EditorState、文本布局、IME、输入事务和查找面板。实际锁定 ropey 2.0.0-beta.1 和 tree-sitter 0.27.3。
-- notify 9.0.1 与 async-channel 2.5.0 连接系统文件事件和 GPUI。rfd 负责原生对话框。encoding_rs、same-file、tempfile、BLAKE3 和 SHA-256 用于编码、保存与迁移验证。regex 扩充模式查找，直接使用已在其依赖树中的 regex-automata 解析替换引用，sys-locale 提供首次语言偏好。
+- [GPUI 0.3.0](https://docs.rs/crate/gpui/0.3.0) 通过 [GPUI Kit 1.0.0](https://docs.rs/crate/gpui-kit/1.0.0) 的 gpui-pre 特性启用。Kit 管理 EditorState、文本布局、IME、输入事务和高亮标记。实际锁定 ropey 2.0.0-beta.1 和 tree-sitter 0.27.3。
+- notify 9.0.1 与 async-channel 2.5.0 连接系统文件事件和 GPUI。rfd 负责原生对话框。encoding_rs、same-file、tempfile、BLAKE3 和 SHA-256 用于编码、保存与迁移验证。sys-locale 提供首次语言偏好。
+- 普通查找与常规正则使用 regex，复杂前后断言和反向引用使用限定回溯次数的 fancy-regex 0.21.0（MIT）。新引入的 bit-set、bit-vec 0.8.0 均为 Apache-2.0 或 MIT。替换模板由应用解析。unicode-segmentation 用于字素簇，macOS 的 core-graphics 和 Linux 的 x11rb 用于旧版窗口坐标转换，均已在锁定依赖树中。Windows 增加既有 windows 库的权限回执和 DPI 接口。兼容仓库固定的 Rust 1.100，增加的正则引擎静态链接进程序。整包体积见[平迁记录](GPUI-PARITY.md)。
 - Windows 用 rusty-leveldb 读取旧 WebView2 副本，其他平台用内嵌 SQLite 读取 WebKit 副本。旧存储只参与导入。Windows 专用代码还涉及 winresource、系统权限移交和 Explorer COM。
 - [AccessKit 局部修复](../vendor/accesskit_windows/RUNEPAD.md) 是唯一的 crates.io 路径补丁。没有维护 GPUI 或 Kit 的框架副本。
 

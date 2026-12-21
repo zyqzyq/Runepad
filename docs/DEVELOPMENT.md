@@ -10,7 +10,7 @@
 |---|---|
 | Windows x64 | Visual Studio C++ 桌面开发工具、MSVC、Windows SDK。窗口回归与打包脚本使用 PowerShell 7.2 及以上版本。 |
 | macOS | Xcode、Command Line Tools 和 CMake。检查 `xcrun --find metal`。打包需要 jq、plutil、codesign、ditto。 |
-| Ubuntu 24.04 | 安装[工作流](../.github/workflows/release.yml)中 Linux 步骤列出的编译器、库头文件、桌面和打包工具。运行时在 X11 或 Wayland 桌面检查显卡驱动、中文字体和文件选择器。 |
+| Ubuntu 22.04 | 安装[工作流](../.github/workflows/release.yml)中 Linux 步骤列出的编译器、库头文件、桌面和打包工具。运行时在 X11 或 Wayland 桌面检查显卡驱动、中文字体和文件选择器。 |
 
 ```sh
 rustup show active-toolchain

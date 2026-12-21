@@ -15,7 +15,7 @@ cargo run --release --locked
 cargo run --release --locked -- README.md CHANGELOG.md
 ```
 
-如只需构建，执行 `cargo build --release --locked`。Windows 可直接启动 `target/release/runepad.exe`，macOS 和 Linux 使用 `target/release/runepad`。本地审核包的入口为 `dist/Runepad.exe`，二进制不入库。见[审核记录](docs/VALIDATION.md)中的摘要和验证范围。尚未发布新的安装版本。
+如只需构建，执行 `cargo build --release --locked`。Windows 可直接启动 `target/release/runepad.exe`，macOS 和 Linux 使用 `target/release/runepad`。本轮改动和验证范围见[平迁核对清单](docs/GPUI-PARITY.md)。以往 `dist` 目录的工件仅对应各自的[审核记录](docs/VALIDATION.md)。尚未发布新的安装版本。
 
 **从旧版升级前请先退出旧应用。** 新客户端第一次启动会备份并导入可识别的旧会话、草稿、设置和最近文件。原始数据原位保留。Windows 的新会话在 `%LOCALAPPDATA%\Runepad`。首次试用可按[迁移与恢复指南](docs/MIGRATION.md)隔离测试。备份和草稿为明文，请妥善保管。
 
@@ -25,7 +25,7 @@ cargo run --release --locked -- README.md CHANGELOG.md
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。
 - Ctrl+S 保存，Ctrl+Shift+S 另存，Ctrl+Alt+S 全部保存。关闭一个有改动的标签会询问如何处理。退出窗口会写入恢复会话，原文件保持上次手动保存的状态。
 - 支持 UTF-8、UTF-16、GBK、GB18030、Big5、Shift_JIS、EUC-KR 和 Windows-1252。可按指定编码重开，或转换下次保存的编码与换行符。遇到外部修改时可保留本地稿另存。
-- 编辑器按 UTF-8 正文大小选择高亮，达到 1 MiB 切换纯文本。单文件磁盘读写上限为 10 MiB。超出上限的草稿仍可恢复，请分段保存。撤销记录保留到标签关闭，重启恢复正文和视图。
+- 磁盘文件或 UTF-8 正文达到 1 MiB 时切换纯文本。单文件读写按实际磁盘字节限制为 10 MiB。超出上限的草稿仍可恢复，请分段保存。撤销记录保留到标签关闭，重启恢复正文和视图。
 
 ## 开发与验收
 

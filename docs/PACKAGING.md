@@ -2,7 +2,9 @@
 
 根目录 `Cargo.toml` 提供主程序版本，`rust-toolchain.toml` 固定编译器。先执行 `cargo test --release --locked` 和 `cargo build --release --locked`。普通 Release 只需启动 `target/release/runepad.exe` 或 `target/release/runepad`。若指定 `CARGO_TARGET_DIR`，按设置替换目标目录。
 
-[桌面工作流](../.github/workflows/release.yml) 在拉取请求、主线推送、版本标签或手动触发时分别构建 Windows x64、Ubuntu 24.04 x64、macOS Apple Silicon 和 Intel，上传限期审核工件。工作流只读仓库，无发布、签名凭据或商店上传步骤。审核后应重新从已批准的提交构建，核对版本、许可证及第三方资源声明，完成签名、安装和回退验证后再人工发布。
+[桌面工作流](../.github/workflows/release.yml) 在拉取请求、主线推送、版本标签或手动触发时分别构建 Windows x64、Ubuntu 22.04 x64、macOS Apple Silicon 和 Intel，上传限期审核工件。构建任务只读仓库。手动运行默认只生成审核工件。
+
+**推送符合版本的 `vX.Y.Z` 标签会正式发布 GitHub Release。** 手动发布同样需要选择已有版本标签并显式开启 `publish`。只有四个平台全部通过后，单独的发布任务才取得仓库内容写权限。[离线检查脚本](../scripts/prepare-release.py) 核对标签与 Cargo 版本、对应的 CHANGELOG 段落和 [v0.6.4 的九个附件](https://github.com/zyqzyq/Runepad/releases/tag/v0.6.4)的文件名、大小下限及格式标识，再由 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 一次创建正式发布。开发 MSIX 和额外 ZIP 仅作审核。工作流不使用生产签名凭据，不提交商店。获授权推送标签前，应完成版本、许可、安装、回退和签名策略审核。
 
 ## Windows
 
@@ -22,12 +24,35 @@
 [应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。MSIX 的版本由 Cargo 三段版本追加 `.0`，升级包需高于已安装版本。保持原有 `runFullTrust` 和 `allowElevation` 声明，提交前重新审查实际需要和商店批准情况。
 
 - 开发机可用 winapp CLI 执行 `./scripts/windows/create-msix-dev-cert.ps1` 创建测试证书，已有证书不会被覆盖。使用 `-CertificatePath target/msix/certs/devcert.pfx` 打本地测试包，签名使用 Windows SDK SignTool。证书信任由测试机单独管理。禁止提交证书。
-- `./scripts/windows/pack-msix.ps1 -Store` 只生成待审核的未签名文件。使用 `-Publisher`、环境变量或根目录私有 `.env` 的 `RUNEPAD_MSIX_PUBLISHER`，按此顺序取值。商店模式拒绝缺失值和默认开发值。须与 Partner Center 的原应用 Publisher 精确匹配。
+- `./scripts/windows/pack-msix.ps1 -Store` 只生成待审核的未签名文件。使用 `-Publisher`、环境变量或根目录私有 `.env` 的 `RUNEPAD_MSIX_PUBLISHER`，按此顺序取值。兼容旧版 `.env` 的 `MSIX_PUBLISHER` 和 `PUBLISHER`。商店模式拒绝缺失值和默认开发值。须与 Partner Center 的原应用 Publisher 精确匹配，开发包默认不会读取这些值。
+- 通过 `-PreviousManifest` 传入已安装包的 `AppxManifest.xml` 可在打包前校验同架构升级。包名、Publisher、架构、资源 ID 和应用 ID 必须一致，版本必须严格递增。当前版本仍是 `0.6.4.0`，不能覆盖升级同版本。运行 `./scripts/windows/test-manifest.ps1` 可用合成清单检查接受低版本、拒绝同版本及身份不匹配的情形。与 v0.6.4 相比，迁移前的 `85d2f66` 已增加 `allowElevation`，仍须核对[商店要求](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)。
 - 当前尚未核实商店账户、生产身份或升级资格。应在隔离机先安装旧签名包、创建含中文路径的草稿和最近文件，再用同身份的更高版本包升级。验证包虚拟化后的数据位置、旧数据备份、未保存稿恢复、资源管理器多选、默认程序、右键、二次激活、卸载和回退，最后运行 WACK。
 
 ### 传统安装包
 
-用 NSIS 3 编译 [installer.nsi](../packaging/windows/installer.nsi)。输入默认为根目录 `target/release/runepad.exe`。在 PowerShell 中可用 `makensis "/DRUNEPAD_EXE=$((Resolve-Path dist/Runepad.exe).Path)" packaging/windows/installer.nsi` 指定审核版本。先创建 `dist` 目录，再运行 `makensis packaging/windows/installer.nsi`。按当前用户安装，登记独立的 Runepad.Native 注册项、36 个可选关联和经典右键命令。卸载仅移除自身的文件与注册项，保留用户配置。与旧安装器同时存在时可能出现重复入口，需在干净测试机和已安装旧版两种环境核对。
+使用 NSIS 3 和 [WiX 3.14.1](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) 构建两种 x64 安装器。将工具加入 PATH 或用 `-MakeNsis`、`-WixBin` 指定 makensis.exe 和包含 candle.exe、light.exe 的目录。在 PowerShell 中运行 `./scripts/windows/pack-installers.ps1 -Exe target/release/runepad.exe -OutputDir dist`。仅需 NSIS 时可以先创建 dist 目录，再运行 `makensis packaging/windows/installer.nsi`。
+
+脚本复制同一个 EXE 到独立暂存目录，输出其 SHA-256，并以只读模式核对 MSI 的 UpgradeCode、升级版本上界及主程序大小。NSIS 以警告视为错误的模式编译，核对安装器版本。通过检查只代表安装器可以生成，仍须验证升级和卸载。
+
+#### NSIS 用户安装
+
+[安装器](../packaging/windows/installer.nsi) 沿用旧版 Runepad 卸载项、文件类、经典右键命令和 36 个可选关联。[中英文向导](../packaging/windows/installer-pages.nsh) 新装时可选择目录，默认 `%LOCALAPPDATA%\Programs\Runepad`。识别到旧版会沿用其目录，提供原地更新、重装和卸载，拒绝降级。完成时可启动应用并创建桌面链接。已有快捷方式予以保留，卸载只清理指向当前程序的链接，保留草稿、会话和偏好。
+
+| 参数 | 行为 |
+|---|---|
+| `/S` 或 `/P` | 静默或只显示进度。若程序文件被占用则退出，不强制结束编辑器。卸载器也接受这两个参数。 |
+| `/D=绝对路径` | 指定新装目录，放在参数末尾，按 NSIS 约定不加引号。已识别的旧安装仍在原位更新。 |
+| `/NS` | 跳过创建开始菜单和桌面链接。 |
+| `/UPDATE` | 跳过维护页，保留用户现有的快捷方式选择。 |
+| `/R` 和可选的 `/ARGS` | 在静默或进度模式完成时启动 Runepad，并传递指定参数。显式以管理员身份运行安装器时不自动启动编辑器。 |
+
+早期未发布的 `Runepad.Native` 审核包使用另一套卸载项，试装过的机器需先卸载该审核包，避免旧卸载器影响新文件。
+
+#### MSI 计算机安装
+
+[MSI](../packaging/windows/installer.wxs) 沿用 v0.6.4 x64 的 UpgradeCode `27C94636-C55D-52CA-AE3C-5DAA45D60DA1`，用 WiX MajorUpgrade 和更高的三段版本升级。相同版本的不同包会被拦截。交互升级会在目录页预填旧 MSI 的 `InstallDir`，完成时可启动应用。原 Tauri 安装目录保存在当前用户注册表中，首次无人值守迁移自选路径须显式传入 `INSTALLDIR`，后续版本记录到计算机注册表。此安排避免普通用户修改机器级静默安装目标。
+
+两种安装方式应分别在干净机及已有同类型旧版的隔离机上测试，不混装。覆盖自选路径、编辑器运行中取消和重试、快捷方式、文件关联、卸载项、保留草稿、同版本重装或拦截、低版本拒绝和高版本升级。检查新装不会替换用户的默认打开方式。
 
 ## macOS 与 Linux
 
@@ -36,6 +61,6 @@ cargo build --release --locked
 bash scripts/package-unix.sh
 ```
 
-- macOS 需要 Xcode、Metal 工具、CMake 和 jq。脚本生成 `dist/Runepad-*-macOS-*.zip`，保留 `com.zyqzyq.runepad` Bundle ID、图标和文档类型，执行 plist 检查及本地 ad hoc 签名验证。对外分发另需 Developer ID 签名、公证和 Gatekeeper 验证。
-- Linux 依赖见工作流的 apt 清单。脚本校验桌面条目，通过 dpkg-shlibdeps 获取当前系统的动态库依赖，生成 `dist/runepad_*.deb`。在有桌面和可用 GPU 的机器上检查 X11、Wayland、文件选择器、字体和多路径打开。
-- 上述两平台脚本仅在本机做过 Bash 语法检查和 plist XML 读取，未进行跨平台编译、安装或运行。
+- macOS 需要 Xcode、Metal 工具、CMake 和 jq。按架构生成 DMG、App TAR.GZ 和审核 ZIP，保留 `com.zyqzyq.runepad` Bundle ID、图标和旧版的 36 个扩展名。脚本检查 plist、二进制架构、磁盘映像及本地 ad hoc 签名。对外分发另需 Developer ID 签名、公证和 Gatekeeper 验证。
+- Linux x64 依赖见工作流的 apt 清单。脚本保留包名 `runepad` 和 `Runepad.desktop`，校验桌面条目，生成 DEB、RPM 和 AppImage。AppImage 单独引入约 1 MiB 的 [type2-runtime 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108) 启动器，下载时校验固定 SHA-256，内含[许可与第三方依赖声明](https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE)。正式发行前复核其静态链接依赖及对应源码分发要求。AppImage 仍依赖系统图形栈和动态库。需在有桌面和可用 GPU 的机器上检查 X11、Wayland、文件选择器、字体和多路径打开。
+- 脚本核对 macOS 的 Bundle ID、版本、可执行文件名及压缩包内主程序。Linux 检查 DEB 的包名、版本和解包后的主程序，核对 RPM 的包名、版本、架构及桌面文件路径，并比对 AppImage 解包后的主程序。上述两平台脚本在当前 Windows 环境仅做过 Bash 语法检查和 plist XML 读取，未进行跨平台编译、安装或运行。

@@ -23,6 +23,8 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 - 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。
 - 监听与转发测试使用真实临时目录。超时时记录文件系统类型、监控配额和测试输出。计词用增量结果与完整扫描交叉验证。
 
+本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview restricted_workspace` 复查草稿重排、保存时撤销、跨标签预览和 Windows 管理员编辑边界。最后一项仅在 Windows 编译，不会请求 UAC。
+
 ## 普通 Release 的真实窗口
 
 在干净的 PowerShell 7.2+ 终端运行。以下示例显式指定输出目录。所有验证文件位于临时目录，运行结束后保留证据。
