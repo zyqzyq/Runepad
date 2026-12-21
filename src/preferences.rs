@@ -2,42 +2,152 @@ use super::*;
 use component::input::TabSize;
 use session::WindowState;
 
-pub(super) fn window_bounds(layout: &Layout, fallback: Size<Pixels>, cx: &App) -> WindowBounds {
+// GPUI's Windows backend exposes logical bounds but no scale on PlatformDisplay.
+// Its display ID is the HMONITOR (gpui_platform_windows 0.3.0, display.rs).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn legacy_scale(id: DisplayId) -> f32 {
+    use windows::Win32::{
+        Graphics::Gdi::HMONITOR,
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    let monitor = HMONITOR(u64::from(id) as _);
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: the handle comes from a live GPUI display, never from session
+    // input. The two output pointers are distinct and valid for this call.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok() && x > 0 {
+        x as f32 / 96.
+    } else {
+        1.
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_screen(display: &dyn PlatformDisplay) -> (f32, Point<Pixels>) {
+    // MacDisplay's ID is CGDirectDisplayID. Tauri used global physical
+    // coordinates, while GPUI accepts logical ones relative to NSScreen.
+    let cg = core_graphics::display::CGDisplay::new(u64::from(display.id()) as u32);
+    let origin = cg.bounds().origin;
+    let scale = cg
+        .display_mode()
+        .filter(|m| m.width() > 0)
+        .map_or(1., |m| m.pixel_width() as f32 / m.width() as f32);
+    (scale, point(px(origin.x as f32), px(origin.y as f32)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn legacy_screen(display: &dyn PlatformDisplay) -> (f32, Point<Pixels>) {
+    #[cfg(windows)]
+    let scale = legacy_scale(display.id());
+    // GPUI uses X11 (including XWayland). Its display ID is the X screen
+    // index and its width is the root width divided by the effective scale.
+    #[cfg(target_os = "linux")]
+    let scale = {
+        use x11rb::connection::Connection;
+        x11rb::connect(None)
+            .ok()
+            .and_then(|(c, _)| {
+                let root = c.setup().roots.get(u64::from(display.id()) as usize)?;
+                Some(f32::from(root.width_in_pixels) / f32::from(display.bounds().size.width))
+            })
+            .unwrap_or(1.)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let scale = 1.;
+    (scale, Point::default())
+}
+
+fn fit(
+    saved: WindowState,
+    screen: Bounds<Pixels>,
+    scale: f32,
+    offset: Point<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    let scale = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    };
+    let origin = point(px(saved.x as f32 / scale), px(saved.y as f32 / scale)) - offset;
+    let size = size(
+        px(saved.width as f32 / scale)
+            .max(px(400.))
+            .min(screen.size.width),
+        px(saved.height as f32 / scale)
+            .max(px(300.))
+            .min(screen.size.height),
+    );
+    // A maximized WebView window can start slightly above/left of the
+    // display. Test its center as well, then keep the whole title bar visible.
+    if !screen.contains(&Bounds::new(origin, size).center()) && !screen.contains(&origin) {
+        return None;
+    }
+    Some(Bounds::new(
+        point(
+            origin
+                .x
+                .max(screen.origin.x)
+                .min(screen.right() - size.width),
+            origin
+                .y
+                .max(screen.origin.y)
+                .min(screen.bottom() - size.height),
+        ),
+        size,
+    ))
+}
+
+pub(super) fn window_bounds(
+    layout: &Layout,
+    fallback: Size<Pixels>,
+    cx: &App,
+) -> (WindowBounds, Option<DisplayId>) {
     let centered = || WindowBounds::centered(None, fallback, cx);
     let Some(saved) = layout.window.filter(|_| !cfg!(feature = "bench")) else {
-        return centered();
+        return (centered(), None);
     };
-    // WebView-era snapshots used physical pixels. Avoid guessing which output
-    // they came from if the user has since changed the monitor arrangement.
-    if saved.physical {
-        return centered();
-    }
-    let origin = point(px(saved.x as f32), px(saved.y as f32));
+    let restored = |bounds| {
+        if saved.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    };
+    // A Wayland output ID is not an X11 screen number. GPUI doesn't
+    // expose that output's scale before opening a window.
+    #[cfg(target_os = "linux")]
+    let convert = saved.physical && cx.compositor_name() == "X11";
+    #[cfg(not(target_os = "linux"))]
+    let convert = saved.physical;
     for display in cx.displays() {
-        let screen = display.visible_bounds();
-        if screen.contains(&origin) {
-            let size = size(
-                px(saved.width.max(660) as f32).min(screen.size.width),
-                px(saved.height.max(400) as f32).min(screen.size.height),
-            );
-            let bounds = Bounds::new(
-                point(
-                    origin.x.min(screen.right() - size.width),
-                    origin.y.min(screen.bottom() - size.height),
-                ),
-                size,
-            );
-            return if saved.maximized {
-                WindowBounds::Maximized(bounds)
-            } else {
-                WindowBounds::Windowed(bounds)
-            };
+        let (scale, offset) = if convert {
+            legacy_screen(display.as_ref())
+        } else {
+            (1., Point::default())
+        };
+        if let Some(bounds) = fit(saved, display.visible_bounds(), scale, offset) {
+            return (restored(bounds), Some(display.id()));
         }
     }
-    centered()
+    (restored(centered().get_bounds()), None)
 }
 
 impl Workspace {
+    // Resolve the old CSS list once, without replacing a saved preference
+    // when one of its fonts is temporarily unavailable on this machine.
+    pub(super) fn resolve_font(layout: &Layout, cx: &App) -> SharedString {
+        if layout.font_fallbacks.is_empty() || cfg!(test) {
+            return layout.font_family.clone().into();
+        }
+        let installed = cx.text_system().all_font_names();
+        std::iter::once(&layout.font_family)
+            .chain(&layout.font_fallbacks)
+            .find(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)))
+            .cloned()
+            .unwrap_or_else(|| "monospace".to_string())
+            .into()
+    }
+
     pub(super) fn record_bounds(&mut self, w: &Window) {
         let state = w.window_bounds();
         let bounds = state.get_bounds();
@@ -65,10 +175,20 @@ impl Workspace {
         }
     }
 
-    pub(super) fn remember(&mut self, p: &Path) {
-        self.layout.recent.retain(|v| v != p);
+    pub(super) fn remember(&mut self, p: &Path, cx: &App) {
+        let key = session::recent_key(p);
+        self.layout.recent.retain(|v| session::recent_key(v) != key);
         self.layout.recent.insert(0, p.to_owned());
-        self.layout.recent.truncate(20);
+        self.layout.recent.truncate(session::RECENT_LIMIT);
+        menus::native(&self.layout, cx);
+    }
+
+    pub(super) fn clear_recent(&mut self, cx: &mut Cx) {
+        self.layout.skip_legacy_recent = true;
+        self.layout.recent.clear();
+        menus::native(&self.layout, cx);
+        self.schedule(cx);
+        cx.notify();
     }
 
     pub(super) fn tab_size(&self) -> TabSize {
@@ -79,8 +199,11 @@ impl Workspace {
     }
 
     pub(super) fn settings_changed(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.editor_font = Self::resolve_font(&self.layout, cx);
         component::set_locale(&self.layout.locale);
-        menus::native(&self.layout, cx);
+        if self.store().is_some() {
+            menus::native(&self.layout, cx);
+        }
         self.apply_theme(w, cx);
         self.sync_title(w);
         let tab_size = self.tab_size();
@@ -144,5 +267,42 @@ impl Workspace {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn migrated_physical_bounds_fit_the_intended_display() {
+        let screen = Bounds::new(point(px(-1280.), px(0.)), size(px(1280.), px(720.)));
+        let mut saved = WindowState {
+            x: -1680,
+            y: 120,
+            width: 1350,
+            height: 900,
+            maximized: false,
+            physical: true,
+        };
+        let bounds = fit(saved, screen, 1.5, Point::default()).unwrap();
+        assert_eq!(bounds.origin, point(px(-1120.), px(80.)));
+        assert_eq!(bounds.size, size(px(900.), px(600.)));
+        saved.x = -1928;
+        saved.y = -8;
+        saved.width = 1936;
+        saved.height = 1096;
+        assert_eq!(fit(saved, screen, 1.5, Point::default()), Some(screen));
+        saved.x = 6000;
+        assert_eq!(fit(saved, screen, 1.5, Point::default()), None);
+        let local = Bounds::new(Point::default(), size(px(1440.), px(900.)));
+        saved.x = 3000;
+        saved.y = 100;
+        saved.width = 940;
+        saved.height = 620;
+        let retina = fit(saved, local, 2., point(px(1440.), px(0.))).unwrap();
+        assert_eq!(retina.origin, point(px(60.), px(50.)));
+        assert_eq!(retina.size, size(px(470.), px(310.)));
     }
 }

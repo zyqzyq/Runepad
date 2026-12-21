@@ -1,6 +1,6 @@
 //! The writer serializes immutable snapshots, never live editor entities.
 use crate::storage::{self, Document};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
@@ -14,6 +14,16 @@ const CURRENT: &str = "session.json";
 const PREVIOUS: &str = "session.previous.json";
 const BACKUPS: &str = "legacy-backups";
 const MAX_SESSION_BYTES: u64 = 256 * 1024 * 1024;
+pub const RECENT_LIMIT: usize = 15;
+pub const SYNTAX_THEMES: &[&str] = &[
+    "default",
+    "vscode-dark",
+    "github-light",
+    "dracula",
+    "nord",
+    "tokyo-night",
+    "xcode-light",
+];
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Mode {
@@ -40,9 +50,30 @@ pub struct ViewState {
     pub scroll: (f32, f64),
 }
 
+/// Presentation only. An imported draft label must never become a file path
+/// or grant a write to the original (especially after alias deduplication).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scratch {
+    pub name: String,
+    pub language: String,
+}
+
+impl Scratch {
+    pub fn valid(&self) -> bool {
+        self.name.len() <= 1024
+            && !self.name.trim().is_empty()
+            && !matches!(self.name.as_str(), "." | "..")
+            && !self.name.contains(['/', '\\', ':'])
+            && !self.name.contains(char::is_control)
+            && self.language.len() <= 32
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scratch: std::collections::BTreeMap<usize, Scratch>,
     pub views: Vec<ViewState>,
     pub active: usize,
     pub root: Option<PathBuf>,
@@ -50,7 +81,13 @@ pub struct Layout {
     pub mode: Mode,
     pub wrap: bool,
     pub recent: Vec<PathBuf>,
+    // Commit the user's explicit Clear with the empty history. A missing flag
+    // in an older snapshot means no such request was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_legacy_recent: bool,
     pub font_family: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub font_fallbacks: Vec<String>,
     pub font_size: u32,
     pub syntax_theme: String,
     pub locale: String,
@@ -64,6 +101,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
+            scratch: Default::default(),
             views: vec![],
             active: 0,
             root: None,
@@ -71,14 +109,20 @@ impl Default for Layout {
             mode: Mode::System,
             wrap: false,
             recent: Vec::new(),
+            skip_legacy_recent: false,
             font_family: if cfg!(windows) {
-                "Consolas"
+                "Cascadia Mono"
             } else if cfg!(target_os = "macos") {
                 "Menlo"
             } else {
                 "monospace"
             }
             .into(),
+            font_fallbacks: if cfg!(windows) {
+                vec!["Consolas".into(), "Courier New".into(), "monospace".into()]
+            } else {
+                vec![]
+            },
             font_size: 14,
             syntax_theme: "default".into(),
             locale: if sys_locale::get_locale()
@@ -99,27 +143,101 @@ impl Default for Layout {
 }
 
 impl Layout {
-    fn sanitize(&mut self) {
+    fn sanitize(&mut self) -> bool {
+        let mut repaired = false;
+        self.scratch.retain(|_, meta| {
+            let valid = meta.valid();
+            repaired |= !valid;
+            valid
+        });
+        if !SYNTAX_THEMES.contains(&self.syntax_theme.as_str()) {
+            self.syntax_theme = "default".into();
+            repaired = true;
+        }
+        if !valid_font(&self.font_family) {
+            self.font_family = Layout::default().font_family;
+            repaired = true;
+        }
+        let fallback_count = self.font_fallbacks.len();
+        self.font_fallbacks.retain(|name| valid_font(name));
+        self.font_fallbacks.truncate(16);
+        repaired |= fallback_count != self.font_fallbacks.len();
+        let recent_count = self.recent.len();
+        let mut seen = std::collections::HashSet::new();
+        self.recent.retain(|p| {
+            !p.as_os_str().is_empty()
+                && !p.to_string_lossy().contains('\0')
+                && seen.insert(recent_key(p))
+        });
+        self.recent.truncate(RECENT_LIMIT);
+        repaired |= recent_count != self.recent.len();
+        let sizes = (self.sidebar_width, self.font_size, self.tab_size);
         self.sidebar_width = self.sidebar_width.clamp(180, 420);
         self.font_size = self.font_size.clamp(8, 72);
         self.tab_size = self.tab_size.map(|n| n.clamp(1, 16));
+        repaired |= sizes != (self.sidebar_width, self.font_size, self.tab_size);
         if !matches!(self.locale.as_str(), "zh-CN" | "en-US") {
             self.locale = Layout::default().locale;
+            repaired = true;
         }
         self.window = self.window.filter(|w| {
-            (1..=32768).contains(&w.width)
+            let valid = (1..=32768).contains(&w.width)
                 && (1..=32768).contains(&w.height)
                 && w.x.unsigned_abs() <= 131072
-                && w.y.unsigned_abs() <= 131072
+                && w.y.unsigned_abs() <= 131072;
+            repaired |= !valid;
+            valid
         });
+        repaired
     }
 }
 
+pub fn recent_key(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    if cfg!(windows) {
+        let name = name.replace('/', "\\");
+        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}").to_lowercase();
+        }
+        return name.trim_start_matches(r"\\?\").to_lowercase();
+    }
+    name.into_owned()
+}
+
+fn valid_font(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() < 256 && !name.contains(char::is_control)
+}
+
+// Layout and WebView preferences are optional. Decode invalid keys separately
+// so one bad value cannot hide a draft or discard every other preference.
+// Never use this fallback for a document, version, or the session envelope.
+fn preferences<T: DeserializeOwned + Default>(value: serde_json::Value) -> (T, bool) {
+    if let Some(fields) = value.as_object() {
+        if let Ok(prefs) = serde_json::from_value(value.clone()) {
+            return (prefs, false);
+        }
+        let mut good = serde_json::Map::new();
+        for (key, field) in fields {
+            if serde_json::from_value::<T>(serde_json::json!({key: field})).is_ok() {
+                good.insert(key.clone(), field.clone());
+            }
+        }
+        return (
+            serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default(),
+            true,
+        );
+    }
+    (T::default(), true)
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "T: ToString"))]
-pub struct Snapshot<T> {
+#[serde(bound(serialize = "T: ToString, L: Serialize"))]
+pub struct Snapshot<T, L = Layout> {
     pub version: u32,
-    pub layout: Layout,
+    // Store::load uses Value here. A missing layout becomes Null, triggering
+    // the same backup and visible warning as an invalid preferences object.
+    #[serde(default)]
+    pub layout: L,
     pub tabs: Vec<Saved<T>>,
 }
 
@@ -226,6 +344,67 @@ fn read_optional(file: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(data))
 }
 
+fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = fs::canonicalize(parent) else {
+        return false;
+    };
+    let names = [
+        CURRENT,
+        PREVIOUS,
+        "session.lock",
+        "instance.lock",
+        legacy::PENDING,
+    ];
+    if parent == home
+        && path
+            .file_name()
+            .is_some_and(|name| names.iter().any(|&n| name.eq_ignore_ascii_case(n)))
+    {
+        return true;
+    }
+    if let Ok(relative) = parent.strip_prefix(home)
+        && let Some(first) = relative.iter().next()
+        && (first.eq_ignore_ascii_case(BACKUPS)
+            || first.eq_ignore_ascii_case("forward")
+            || first.eq_ignore_ascii_case("handoff"))
+    {
+        return true;
+    }
+    names
+        .iter()
+        .any(|n| storage::same_file(path, &home.join(n)))
+        || legacy.is_some_and(|source| source.reserved(path))
+}
+
+#[cfg(windows)]
+pub fn is_internal_for_handoff(home: &Path, path: &Path) -> bool {
+    reserved(home, legacy::Source::discover(home).as_ref(), path)
+}
+
+fn stage_backup(home: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
+    let backups = home.join(BACKUPS);
+    fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+    if !backups
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .is_dir()
+        || backups.canonicalize().map_err(|e| e.to_string())?.parent() != Some(home)
+    {
+        return Err("Invalid migration backup directory.".into());
+    }
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(backups)
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn new_backup(home: &Path, prefix: &str) -> Result<PathBuf, String> {
+    stage_backup(home, prefix).map(tempfile::TempDir::keep)
+}
+
 impl Store {
     pub fn open(home: &Path) -> Result<Self, String> {
         fs::create_dir_all(home).map_err(|e| e.to_string())?;
@@ -250,48 +429,40 @@ impl Store {
     }
 
     pub fn is_internal(&self, path: &Path) -> bool {
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        let Ok(parent) = fs::canonicalize(parent) else {
-            return false;
-        };
-        let names = [CURRENT, PREVIOUS, "session.lock", "instance.lock"];
-        if parent == self.home
-            && path
-                .file_name()
-                .is_some_and(|name| names.iter().any(|&n| name.eq_ignore_ascii_case(n)))
-        {
-            return true;
-        }
-        if let Ok(relative) = parent.strip_prefix(&self.home)
-            && let Some(first) = relative.iter().next()
-            && (first.eq_ignore_ascii_case(BACKUPS)
-                || first.eq_ignore_ascii_case("forward")
-                || first.eq_ignore_ascii_case("handoff"))
-        {
-            return true;
-        }
-        names
-            .iter()
-            .any(|n| same_file::is_same_file(path, self.home.join(n)).unwrap_or(false))
-            || self
-                .legacy
-                .as_ref()
-                .is_some_and(|source| source.reserved(path))
+        reserved(&self.home, self.legacy.as_ref(), path)
     }
 
     pub fn load(&self) -> Result<Snapshot<String>, String> {
         let mut state = self.committed.lock().map_err(|_| "Session lock failed")?;
         if let Some(bytes) = read_optional(&self.file, MAX_SESSION_BYTES)? {
-            let mut s: Snapshot<String> = serde_json::from_slice(&bytes)
+            let s: Snapshot<String, serde_json::Value> = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{e}. Check {PREVIOUS} before continuing."))?;
             if s.version != 1 {
                 return Err("Unsupported recovery file version".into());
             }
-            s.layout.sanitize();
+            let (mut layout, damaged) = preferences::<Layout>(s.layout);
+            let repaired = layout.sanitize() || damaged;
+            if repaired {
+                let backup = new_backup(&self.home, "gpui-")?;
+                storage::atomic_write(&backup.join(CURRENT), &bytes)?;
+                state.notice = Some(format!(
+                    "部分偏好设置缺失或无效，已修复。原会话备份位置\nMissing or invalid settings were repaired. Original session backed up in\n{}",
+                    backup.display()
+                ));
+            }
             state.digest = Some(blake3::hash(&bytes));
-            return Ok(s);
+            let mut snapshot = Snapshot {
+                version: s.version,
+                layout,
+                tabs: s.tabs,
+            };
+            if !repaired && let Some(source) = &self.legacy {
+                state.notice = self.retry_preferences(source, &mut state, &mut snapshot)
+                    .unwrap_or_else(|e| Some(format!(
+                        "暂时无法补读旧版偏好，保留当前设置。\nCould not recover legacy preferences yet. Current settings kept.\n{e}"
+                    )));
+            }
+            return Ok(snapshot);
         }
         if self
             .home
@@ -304,11 +475,20 @@ impl Store {
             ));
         }
         if let Some(source) = &self.legacy
-            && let Some((mut snapshot, notice)) = source.import(&self.home)?
+            && let Some(legacy::Imported {
+                snapshot,
+                mut notice,
+                retry_preferences,
+            }) = source.import(&self.home)?
         {
-            snapshot.layout.sanitize();
             let data = encode(&snapshot)?;
             self.persist(&mut state, &data)?;
+            if retry_preferences {
+                match source.queue_retry(&self.home) {
+                    Ok(()) => notice.push_str("\n下次启动时会重试读取旧版偏好。\nLegacy preferences will be retried at next startup."),
+                    Err(e) => notice.push_str(&format!("\n无法安排偏好补导。Could not schedule a preferences retry.\n{e}")),
+                }
+            }
             state.notice = Some(notice);
             return Ok(snapshot);
         }
@@ -321,6 +501,39 @@ impl Store {
 
     pub fn take_notice(&self) -> Option<String> {
         self.committed.lock().ok()?.notice.take()
+    }
+
+    fn retry_preferences(
+        &self,
+        source: &legacy::Source,
+        state: &mut State,
+        snapshot: &mut Snapshot<String>,
+    ) -> Result<Option<String>, String> {
+        let Some((layout, backup, repaired)) =
+            source.retry_preferences(&self.home, &snapshot.layout)?
+        else {
+            return Ok(None);
+        };
+        // Retire the marker only after the merged preferences and the exact
+        // native drafts have been durably committed.
+        let previous = std::mem::replace(&mut snapshot.layout, layout);
+        if let Err(e) = encode(snapshot).and_then(|data| self.persist(state, &data)) {
+            snapshot.layout = previous;
+            return Err(e);
+        }
+        let mut notice = format!(
+            "已补读旧版偏好，保留新版已更改的设置。备份位置\nRecovered legacy preferences without replacing changed settings. Backup location\n{}",
+            backup.display()
+        );
+        if repaired {
+            notice.push_str("\n部分旧版设置或最近记录已修复。\nSome legacy preferences or recent entries were repaired.");
+        }
+        if let Err(e) = source.finish_retry(&self.home) {
+            notice.push_str(&format!(
+                "\n补导标记未清除。Could not clear the retry marker.\n{e}"
+            ));
+        }
+        Ok(Some(notice))
     }
 
     // Never block an instrumented frame on the writer. A busy writer leaves
@@ -486,6 +699,105 @@ mod tests {
         assert_eq!(state.tabs[0].position, (2, 3));
         assert_eq!(state.tabs[0].draft.as_deref(), Some("草稿📝"));
         assert_eq!(state.tabs[1].draft.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn bad_layout_values_are_backed_up_without_weakening_document_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut value = serde_json::to_value(snap("draft")).unwrap();
+        value["layout"]["font_size"] = "huge".into();
+        value["layout"]["locale"] = "en-US".into();
+        value["layout"]["mode"] = "Blue".into();
+        value["layout"]["syntax_theme"] = "dracula".into();
+        value["layout"]["recent"] = serde_json::json!(["a", "a", "", "b"]);
+        let original = value.to_string();
+        fs::write(&store.file, &original).unwrap();
+        let s = store.load().unwrap();
+        assert_eq!(s.layout.active, 1);
+        assert_eq!(s.layout.mode, Mode::System);
+        assert_eq!(s.layout.font_size, 14);
+        assert_eq!(s.layout.locale, "en-US");
+        assert_eq!(s.layout.syntax_theme, "dracula");
+        assert_eq!(s.layout.recent, [PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(s.tabs[0].draft.as_deref(), Some("draft"));
+        assert!(store.take_notice().is_some());
+        store.commit(1, s).unwrap();
+        let backup = fs::read_dir(dir.path().join(BACKUPS))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(backup.join(CURRENT)).unwrap(), original);
+        value["tabs"][0].as_object_mut().unwrap().remove("draft");
+        fs::write(&store.file, value.to_string()).unwrap();
+        assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn missing_layout_recovers_drafts_but_missing_version_or_tabs_is_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut value = serde_json::to_value(snap("keep")).unwrap();
+        value.as_object_mut().unwrap().remove("layout");
+        let original = value.to_string();
+        fs::write(&store.file, &original).unwrap();
+        let s = store.load().unwrap();
+        assert_eq!(s.layout.active, Layout::default().active);
+        assert_eq!(s.tabs[0].draft.as_deref(), Some("keep"));
+        assert_eq!(s.tabs[1].draft.as_deref(), Some(""));
+        assert!(store.take_notice().is_some());
+        let backup = fs::read_dir(dir.path().join(BACKUPS))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(backup.join(CURRENT)).unwrap(), original);
+        for key in ["version", "tabs"] {
+            let mut invalid = value.clone();
+            invalid.as_object_mut().unwrap().remove(key);
+            fs::write(&store.file, invalid.to_string()).unwrap();
+            assert!(store.load().is_err());
+        }
+    }
+
+    #[test]
+    fn each_sanitized_preference_triggers_a_backup_and_notice() {
+        use serde_json::json;
+        for (key, bad, expected) in [
+            ("font_fallbacks", json!(["", "Mono", "\n"]), json!(["Mono"])),
+            ("font_size", json!(400), json!(72)),
+            ("sidebar_width", json!(1), json!(180)),
+            ("tab_size", json!(0), json!(1)),
+            ("recent", json!(["a", "a", "b"]), json!(["a", "b"])),
+            (
+                "window",
+                json!({"x":0,"y":0,"width":0,"height":1200,"maximized":false}),
+                json!(null),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let mut value = serde_json::to_value(snap("keep")).unwrap();
+            value["layout"][key] = bad;
+            let original = value.to_string();
+            fs::write(&store.file, &original).unwrap();
+            let s = store.load().unwrap();
+            assert_eq!(serde_json::to_value(&s.layout).unwrap()[key], expected);
+            assert!(store.take_notice().is_some(), "{key}");
+            let backup = fs::read_dir(dir.path().join(BACKUPS))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read_to_string(backup.join(CURRENT)).unwrap(), original);
+            store.commit(1, s).unwrap();
+            assert_eq!(store.load().unwrap().tabs[0].draft.as_deref(), Some("keep"));
+            assert!(store.take_notice().is_none());
+        }
     }
 
     #[test]

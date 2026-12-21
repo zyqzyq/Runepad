@@ -15,6 +15,19 @@ struct Fixture {
 
 impl Fixture {
     fn new(cx: &mut TestAppContext, initial: &str) -> Self {
+        Self::with_tab(cx, Document::default(), Some(initial.to_owned()))
+    }
+
+    fn with_tab(cx: &mut TestAppContext, doc: Document, draft: Option<String>) -> Self {
+        Self::restore(cx, Layout::default(), doc, draft)
+    }
+
+    fn restore(
+        cx: &mut TestAppContext,
+        layout: Layout,
+        doc: Document,
+        draft: Option<String>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let owner = instance::Instance::acquire(home.path(), &[])
             .unwrap()
@@ -22,10 +35,10 @@ impl Fixture {
         let store = Arc::new(Store::open(home.path()).unwrap());
         let saved = Snapshot {
             version: 1,
-            layout: Layout::default(),
+            layout,
             tabs: vec![Saved {
-                doc: Document::default(),
-                draft: Some(initial.to_owned()),
+                doc,
+                draft,
                 position: (0, 0),
             }],
         };
@@ -70,7 +83,8 @@ impl Fixture {
 }
 
 #[gpui_kit::test]
-fn settings_shortcut_opens_menu_and_escape_dismisses_it(cx: &mut TestAppContext) {
+fn settings_shortcut_opens_dialog_and_escape_dismisses_it(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt;
     let app = Fixture::new(cx, "未保存");
     app.key(
         cx,
@@ -80,16 +94,227 @@ fn settings_shortcut_opens_menu_and_escape_dismisses_it(cx: &mut TestAppContext)
             "ctrl-,"
         },
     );
-    cx.update_window(app.window.into(), |_, w, _| {
-        assert!(w.find("popup-menu").visible());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(w.has_active_dialog(cx));
+        assert!(w.find("settings-apply").visible());
     })
     .unwrap();
     app.key(cx, "escape");
-    cx.update_window(app.window.into(), |_, w, _| {
-        assert!(w.try_find("popup-menu").is_none());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(!w.has_active_dialog(cx));
     })
     .unwrap();
     assert_eq!(app.text(cx), "未保存");
+}
+
+#[gpui_kit::test]
+fn settings_reset_waits_for_apply_and_preserves_the_live_workspace(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "草稿");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.font_size = 20;
+            s.layout.mode = super::Mode::Dark;
+            s.layout.locale = if Layout::default().locale == "zh-CN" {
+                "en-US"
+            } else {
+                "zh-CN"
+            }
+            .into();
+            s.settings_dialog(w, cx);
+            s.layout.recent.push("live.txt".into());
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("settings-reset", cx);
+        assert_eq!(app.view.read(cx).layout.font_size, 20);
+        w.click("settings-apply", cx);
+        let s = app.view.read(cx);
+        assert_eq!(s.layout.font_size, 14);
+        assert_eq!(s.layout.mode, super::Mode::System);
+        assert_eq!(s.layout.locale, Layout::default().locale);
+        assert_eq!(s.layout.recent, [std::path::PathBuf::from("live.txt")]);
+        w.click("settings-close", cx);
+    })
+    .unwrap();
+    assert_eq!(app.text(cx), "草稿");
+}
+
+#[gpui_kit::test]
+fn recent_files_are_limited_and_missing_entries_are_removed(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "草稿");
+    let path = app._home.path().join("missing.txt");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            for i in 0..20 {
+                s.remember(&app._home.path().join(format!("{i}.txt")), cx);
+            }
+            s.remember(&path, cx);
+            s.remember(&path, cx);
+            assert_eq!(s.layout.recent.len(), 15);
+            assert_eq!(s.layout.recent[0], path);
+            s.open_recent(path.clone(), w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.layout.recent.len(), 14);
+            assert!(!s.layout.recent.contains(&path));
+            assert!(s.notice.is_some());
+            s.clear_recent(cx);
+            assert!(s.layout.recent.is_empty());
+        })
+    });
+    assert_eq!(app.text(cx), "草稿");
+}
+
+#[gpui_kit::test]
+fn moving_an_inactive_tab_preserves_focus_and_both_undo_stacks(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "first");
+    let ids = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            w.input("x", cx);
+            app.view.update(cx, |s, cx| {
+                s.new_tab(w, cx);
+                (s.tabs[0].id, s.tabs[1].id)
+            })
+        })
+        .unwrap();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.input("y", cx);
+        app.view.update(cx, |s, cx| {
+            s.reorder_tab(ids.0, ids.1, cx);
+            assert_eq!(s.layout.active, 0);
+            assert_eq!(s.tabs[0].id, ids.1);
+            assert_eq!(s.tabs[1].id, ids.0);
+        })
+    })
+    .unwrap();
+    app.render(cx);
+    let undo = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    assert_eq!(app.text(cx), "y");
+    app.key(cx, undo);
+    assert_eq!(app.text(cx), "");
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "xfirst");
+    app.key(cx, undo);
+    assert_eq!(app.text(cx), "first");
+}
+
+#[gpui_kit::test]
+fn scratch_metadata_follows_the_tab_through_reordering_and_checkpoint(cx: &mut TestAppContext) {
+    let mut layout = Layout::default();
+    layout.scratch.insert(
+        0,
+        crate::session::Scratch {
+            name: "未命名-7".into(),
+            language: "python".into(),
+        },
+    );
+    // Simulate an invalid persisted selection in the middle of a UTF-8 character.
+    layout.views.push(crate::session::ViewState {
+        selections: vec![(1..2, false)],
+        scroll: (0., 0.),
+    });
+    let app = Fixture::restore(cx, layout, Document::default(), Some("变量 = 1".into()));
+    assert_eq!(app.selections(cx), vec![0..0]);
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "# 变量 = 1");
+    app.shortcut(cx, "n");
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.tabs[0].name(), "未命名-7");
+            assert_eq!(s.tabs[1].scratch_number, 8);
+            s.reorder_tab(s.tabs[0].id, s.tabs[1].id, cx);
+            assert!(s.flush(cx));
+            let saved = s.store().unwrap().load().unwrap();
+            assert_eq!(saved.layout.scratch.len(), 1);
+            assert_eq!(saved.layout.scratch[&1].name, "未命名-7");
+            assert_eq!(saved.layout.scratch[&1].language, "python");
+            assert_eq!(saved.tabs[1].draft.as_deref(), Some("# 变量 = 1"));
+            assert!(saved.tabs[1].doc.path.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn undo_during_save_cannot_clear_the_later_draft(cx: &mut TestAppContext) {
+    use crate::storage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("race.txt");
+    std::fs::write(&path, b"old").unwrap();
+    let doc = storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc.clone(), None);
+    app.input(cx, "new");
+    let (rev, snapshot) = cx.update(|cx| {
+        let tab = &app.view.read(cx).tabs[0];
+        (tab.revision, tab.editor.read(cx).text().clone())
+    });
+    // Undo schedules a comparison against "old" before the writer reports success.
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "old");
+    let target = storage::select(&doc, &path).unwrap();
+    let written = storage::write(&doc, target, &snapshot.to_string()).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(!s.complete_write(0, written, snapshot, rev, w, cx));
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty);
+        assert_eq!(
+            s.snapshot(cx).tabs[0].draft.as_ref().unwrap().to_string(),
+            "old"
+        );
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"newold");
+}
+
+#[gpui_kit::test]
+fn regex_preview_tracks_query_without_changing_selection(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a1 中 bb2");
+    let before = app.selections(cx);
+    app.shortcut(cx, "alt-f");
+    app.input(cx, r"[a-z]+\d");
+    let ranges = |cx: &mut TestAppContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.view.read(cx).tabs[0]
+                .search
+                .as_ref()
+                .unwrap()
+                .preview_ranges(cx)
+        })
+    };
+    assert_eq!(ranges(cx), vec![0..2, 7..10]);
+    assert_eq!(app.selections(cx), before);
+    app.shortcut(cx, "n");
+    assert!(ranges(cx).is_empty());
+    app.key(cx, "ctrl-tab");
+    assert_eq!(ranges(cx), vec![0..2, 7..10]);
+    // Ctrl+F would toggle the visible panel shut. Focus its query again.
+    app.shortcut(cx, "alt-f");
+    app.input(cx, "bb");
+    assert_eq!(ranges(cx), vec![7..9]);
+    app.key(cx, "escape");
+    assert!(ranges(cx).is_empty());
+    assert_eq!(app.text(cx), "a1 中 bb2");
+    assert_eq!(app.selections(cx), before);
 }
 
 #[gpui_kit::test]
@@ -173,7 +398,7 @@ fn ten_mib_edit_survives_switch_checkpoint_and_undo(cx: &mut TestAppContext) {
             assert!(s.flush(cx));
         })
     });
-    let saved = cx.update(|cx| app.view.read(cx).store.load().unwrap());
+    let saved = cx.update(|cx| app.view.read(cx).store().unwrap().load().unwrap());
     let draft = saved.tabs[0].draft.as_deref().unwrap();
     assert!(draft.strip_prefix('中') == Some(original.as_str()));
     app.key(cx, "ctrl-shift-tab");
@@ -188,3 +413,311 @@ fn ten_mib_edit_survives_switch_checkpoint_and_undo(cx: &mut TestAppContext) {
     );
     assert!(app.text(cx) == original);
 }
+
+#[gpui_kit::test]
+fn external_rewrite_redetects_utf8_and_preserves_ansi_in_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("console.log");
+    std::fs::write(&path, b"caf\xe9").unwrap();
+    let doc = crate::storage::read_as(&path, Some("Windows-1252"))
+        .unwrap()
+        .0;
+    let app = Fixture::with_tab(cx, doc, None);
+    assert_eq!(app.text(cx), "café");
+    let body = "\x1b[32m中文\x1b[0m\n";
+    std::fs::write(&path, body).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), body);
+    cx.update(|cx| {
+        let tab = &app.view.read(cx).tabs[0];
+        assert_eq!(tab.doc.encoding, "UTF-8");
+        assert!(!tab.dirty);
+    });
+}
+
+#[gpui_kit::test]
+fn unverified_legacy_draft_survives_startup_watcher_and_checkpoint(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.txt");
+    std::fs::write(&path, b"original").unwrap();
+    let mut doc = crate::storage::read(&path).unwrap().0;
+    doc.fingerprint = None;
+    let app = Fixture::with_tab(cx, doc, Some("旧版草稿".into()));
+    std::fs::write(&path, b"changed").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "旧版草稿");
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.tabs[0].dirty);
+            assert!(s.tabs[0].doc.fingerprint.is_none());
+            assert!(s.notice.as_ref().is_some_and(
+                |message| message.contains("无法验证") || message.contains("Cannot verify")
+            ));
+            assert!(s.flush(cx));
+            let saved = s.store().unwrap().load().unwrap();
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("旧版草稿"));
+        })
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"changed");
+}
+
+impl Fixture {
+    fn shortcut(&self, cx: &mut TestAppContext, key: &str) {
+        let main = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        self.key(cx, &format!("{main}-{key}"));
+        cx.run_until_parked();
+        self.render(cx);
+    }
+
+    fn input(&self, cx: &mut TestAppContext, text: &str) {
+        cx.update_window(self.window.into(), |_, w, cx| w.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+        self.render(cx);
+    }
+
+    fn selections(&self, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> {
+        cx.update(|cx| {
+            let s = self.view.read(cx);
+            s.tabs[s.layout.active]
+                .editor
+                .read(cx)
+                .selections()
+                .into_iter()
+                .map(|(r, _)| r)
+                .collect()
+        })
+    }
+}
+
+#[gpui_kit::test]
+fn editor_search_uses_live_selection_and_refreshes_closed_query(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "中a a");
+    app.shortcut(cx, "f");
+    app.input(cx, "a");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![3..4]);
+    app.shortcut(cx, "g");
+    assert_eq!(app.selections(cx), vec![5..6]);
+    app.shortcut(cx, "shift-g");
+    assert_eq!(app.selections(cx), vec![3..4]);
+    app.shortcut(cx, "f");
+    app.input(cx, "🙂");
+    assert_eq!(app.text(cx), "中🙂 a");
+    app.shortcut(cx, "alt-enter");
+    assert_eq!(app.selections(cx), vec![8..9]);
+    app.input(cx, "b");
+    assert_eq!(app.text(cx), "中🙂 b");
+}
+
+#[gpui_kit::test]
+fn editor_regex_enter_navigation_replace_and_toggle(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a1 a2");
+    app.shortcut(cx, "alt-f");
+    app.input(cx, r"a(\d)");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![0..2]);
+    app.key(cx, "tab");
+    app.input(cx, "$1h");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "1h a2");
+    assert_eq!(app.selections(cx), vec![3..5]);
+    app.shortcut(cx, "r");
+    app.input(cx, "end");
+    assert_eq!(app.text(cx), "1h end");
+}
+
+#[gpui_kit::test]
+fn editor_selection_shortcuts_and_line_commands_are_undoable(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "aa 中 aa aa\nlast");
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx), vec![0..2]);
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx).len(), 2);
+    app.shortcut(cx, "shift-l");
+    assert_eq!(app.selections(cx).len(), 3);
+    app.input(cx, "x");
+    assert_eq!(app.text(cx), "x 中 x x\nlast");
+    app.shortcut(cx, "alt-g");
+    app.input(cx, "2");
+    app.key(cx, "enter");
+    app.key(cx, "alt-up");
+    assert_eq!(app.text(cx), "last\nx 中 x x");
+    app.key(cx, "alt-shift-down");
+    assert_eq!(app.text(cx), "last\nlast\nx 中 x x");
+    app.shortcut(cx, "shift-k");
+    assert_eq!(app.text(cx), "last\nx 中 x x");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "last\nlast\nx 中 x x");
+}
+
+#[gpui_kit::test]
+fn editor_search_drop_stale_replace_on_switch_and_preedit(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a 中文");
+    app.shortcut(cx, "alt-f");
+    app.input(cx, "a");
+    app.key(cx, "tab");
+    app.input(cx, "b");
+    // Queue replace-all and switch away and back before the background work can commit.
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("rx-all", cx);
+        app.view.update(cx, |s, cx| {
+            s.new_tab(w, cx);
+            assert!(s.tabs[1].search.is_none());
+            s.activate(0, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), "a 中文");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("rx-all", cx);
+        app.view.update(cx, |s, cx| {
+            s.tabs[0].editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "shi", Some(3..3), w, cx)
+            });
+            assert!(s.composing(cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "shia 中文");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.read(cx).tabs[0]
+            .editor
+            .clone()
+            .update(cx, |e, cx| e.replace_text_in_range(None, "是", w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "是a 中文");
+}
+
+#[gpui_kit::test]
+fn editor_selection_history_is_per_tab_and_uses_kit_at_edit_boundaries(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a a");
+    app.shortcut(cx, "d");
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx).len(), 2);
+    app.shortcut(cx, "n");
+    app.input(cx, "next");
+    app.shortcut(cx, "u");
+    assert_eq!(app.text(cx), "");
+    app.key(cx, "ctrl-shift-tab");
+    app.shortcut(cx, "u");
+    assert_eq!(app.selections(cx), vec![0..1]);
+    app.key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-shift-u"
+        } else {
+            "alt-u"
+        },
+    );
+    assert_eq!(app.selections(cx).len(), 2);
+    app.input(cx, "中文");
+    // Replacing the two selections and typing at the resulting carets
+    // are separate Kit transactions.
+    assert_eq!(app.text(cx), "中文 中文");
+    app.shortcut(cx, "u");
+    assert_eq!(app.text(cx), "中 中");
+    app.shortcut(cx, "u");
+    assert_eq!(app.text(cx), "a a");
+    let redo = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "alt-u"
+    };
+    app.key(cx, redo);
+    assert_eq!(app.text(cx), "中 中");
+    app.key(cx, redo);
+    assert_eq!(app.text(cx), "中文 中文");
+}
+
+#[gpui_kit::test]
+fn editor_multi_line_delete_deduplicates_rows_and_undoes_together(cx: &mut TestAppContext) {
+    let original = "a a\n保留\na\na\n文\na";
+    let app = Fixture::new(cx, original);
+    app.shortcut(cx, "shift-l");
+    assert_eq!(app.selections(cx).len(), 5);
+    app.shortcut(cx, "shift-k");
+    assert_eq!(app.text(cx), "保留\n文");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), original);
+}
+
+#[gpui_kit::test]
+fn editor_tab_focus_does_not_insert_text(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "abc");
+    app.key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "alt-shift-m"
+        } else {
+            "ctrl-m"
+        },
+    );
+    app.key(cx, "tab");
+    assert_eq!(app.text(cx), "abc");
+}
+
+#[gpui_kit::test]
+fn editor_syntax_selection_movement_and_reindent(cx: &mut TestAppContext) {
+    let doc = Document {
+        path: Some("syntax.json".into()),
+        ..Document::default()
+    };
+    let original = "{\n\"foo\": [1, 2]\n}";
+    let app = Fixture::with_tab(cx, doc, Some(original.to_owned()));
+    app.key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "ctrl-right"
+        } else {
+            "alt-right"
+        },
+    );
+    assert_eq!(app.selections(cx), vec![original.len()..original.len()]);
+    app.key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "ctrl-shift-left"
+        } else {
+            "alt-shift-left"
+        },
+    );
+    assert_eq!(app.selections(cx), vec![0..original.len()]);
+    app.shortcut(cx, "alt-\\");
+    assert_eq!(app.text(cx), "{\n    \"foo\": [1, 2]\n}");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), original);
+    app.shortcut(cx, "alt-g");
+    app.input(cx, "2:8");
+    app.key(cx, "enter");
+    app.shortcut(cx, "i");
+    assert_eq!(app.selections(cx), vec![10..11]);
+    app.shortcut(cx, "i");
+    assert_eq!(app.selections(cx), vec![9..15]);
+}
+
+#[path = "search/keys/ui_tests.rs"]
+mod editing;

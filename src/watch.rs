@@ -269,6 +269,21 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return;
         };
+        if tab.dirty && tab.doc.path.is_some() && tab.doc.fingerprint.is_none() {
+            // The first-run import notice also gives the backup location.
+            if self.notice.is_some() && tab.revision == 0 {
+                return;
+            }
+            self.warn(
+                self.tr(
+                    "无法验证草稿的原文件。请另存到其他位置，或确认放弃草稿后重新加载。",
+                    "Cannot verify this draft's original file. Save As elsewhere, or confirm discard and reload.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
         if self.watch.unavailable.contains(&tab.id) {
             self.warn(
                 self.tr(
@@ -379,6 +394,14 @@ impl Workspace {
             self.watch.recheck.insert(tab.id);
             return;
         }
+        if !explicit && tab.dirty && tab.doc.fingerprint.is_none() {
+            // v1 drafts have no byte-level comparison point. Neither a
+            // watcher notification nor a rescan proves an external edit.
+            if index == self.layout.active {
+                self.check_conflict(w, cx);
+            }
+            return;
+        }
         let (id, rev) = (tab.id, tab.revision);
         self.watch.next_read += 1;
         let token = self.watch.next_read;
@@ -460,7 +483,7 @@ impl Workspace {
                     Action::Reload => (),
                 }
                 this.watch.conflicts.remove(&id);
-                let lang = language(doc.path.as_deref(), body.len());
+                let lang = document_language(&doc, None, body.len());
                 tab.editor.update(cx, |s, cx| {
                     let pos = s.cursor_position();
                     let offset = s.scroll_offset();

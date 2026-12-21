@@ -11,7 +11,9 @@ struct Loaded {
 
 impl Loaded {
     fn check_pending(self, pending: Option<&Path>) -> Result<Self, String> {
-        if pending.is_some() && self.doc.path.as_deref() == pending {
+        if let (Some(path), Some(pending)) = (self.doc.path.as_deref(), pending)
+            && storage::same_file(path, pending)
+        {
             return Err("A save is in progress. Try again shortly.".into());
         }
         Ok(self)
@@ -30,11 +32,21 @@ impl Loaded {
 
     fn restore(tab: Saved<String>) -> Result<Self, String> {
         let (doc, text, dirty) = match (tab.draft, tab.doc.path.as_deref()) {
-            (Some(text), _) => (tab.doc, text, true),
-            (None, Some(path)) => {
-                match storage::read_as(path, Some(&tab.doc.encoding))
-                    .or_else(|_| storage::read(path))
-                {
+            (Some(text), path) => {
+                let large = path
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_file() && m.len() >= LARGE as u64);
+                (
+                    Document {
+                        large_on_disk: large,
+                        ..tab.doc
+                    },
+                    text,
+                    true,
+                )
+            }
+            (None, Some(_)) => {
+                match storage::restore_clean(&tab.doc) {
                     Ok((doc, text)) => (doc, text, false),
                     Err(error) => {
                         // Keep a missing clean tab as a retryable reference. Never
@@ -97,15 +109,19 @@ impl Workspace {
                                 active = this.tabs.len();
                             }
                             let missing = t.unavailable;
-                            this.append(t.doc, t.text, t.dirty, t.pos, w, cx);
+                            this.append(t.doc, t.text, t.dirty, Some((i, t.pos)), w, cx);
                             if let Some(view) = views.get(i)
                                 && missing.is_none()
                                 && let Some(tab) = this.tabs.last()
                             {
                                 tab.editor.update(cx, |s, cx| {
-                                    if view.selections.len() <= 1024
+                                    if !view.selections.is_empty()
+                                        && view.selections.len() <= 1024
                                         && view.selections.iter().all(|(r, _)| {
-                                            r.start <= r.end && r.end <= s.text().len()
+                                            r.start <= r.end
+                                                && r.end <= s.text().len()
+                                                && s.text().is_char_boundary(r.start)
+                                                && s.text().is_char_boundary(r.end)
                                         })
                                     {
                                         s.set_selections(view.selections.clone(), cx);
@@ -140,6 +156,7 @@ impl Workspace {
                         ),
                     }
                 }
+                this.layout.scratch.clear();
                 this.loading = false;
                 if !this.tabs.is_empty() {
                     this.activate(active, w, cx);
@@ -155,7 +172,8 @@ impl Workspace {
                     this.start_watch(w, cx);
                 }
                 for index in 0..this.tabs.len() {
-                    if this.tabs[index].dirty {
+                    let tab = &this.tabs[index];
+                    if tab.dirty && tab.doc.path.is_some() && tab.doc.fingerprint.is_some() {
                         this.read_again(index, false, None, w, cx);
                     }
                 }
@@ -174,7 +192,7 @@ impl Workspace {
                     if t.doc
                         .path
                         .as_ref()
-                        .is_some_and(|p| self.store.is_internal(p))
+                        .is_some_and(|p| self.store().is_none_or(|store| store.is_internal(p)))
                     {
                         self.warn(
                             self.tr(
@@ -187,9 +205,19 @@ impl Workspace {
                         continue;
                     }
                     if let Some(path) = &t.doc.path {
-                        self.remember(path);
+                        self.remember(path, cx);
                     }
-                    if let Some(i) = self.tabs.iter().position(|tab| tab.doc.path == t.doc.path) {
+                    // A fresh open may refer to a hard link of an existing
+                    // document. Focus it without replacing its editor or draft.
+                    // Restored drafts are appended separately above.
+                    if let Some(path) = &t.doc.path
+                        && let Some(i) = self.tabs.iter().position(|tab| {
+                            tab.doc
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| storage::same_file(p, path))
+                        })
+                    {
                         active = Some(i);
                         continue;
                     }
@@ -204,7 +232,7 @@ impl Workspace {
                         self.tabs.clear();
                     }
                     active = Some(self.tabs.len());
-                    self.append(t.doc, t.text, false, t.pos, w, cx);
+                    self.append(t.doc, t.text, false, None, w, cx);
                 }
                 Err(e) => self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx),
             }
@@ -215,7 +243,54 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_recent(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+        if self.loading || self.composing(cx) {
+            return;
+        }
+        let key = session::recent_key(&path);
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| session::recent_key(p) == key)
+        }) {
+            self.activate(index, w, cx);
+            return;
+        }
+        let pending = self.pending_save.clone();
+        let work = cx.background_spawn(async move {
+            let result = Loaded::from_disk(&path);
+            (path, result)
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let (path, result) = work.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if result.is_err()
+                    && !this.tabs.iter().any(|t| {
+                        t.doc
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| session::recent_key(p) == key)
+                    })
+                {
+                    this.layout.recent.retain(|p| p != &path);
+                    menus::native(&this.layout, cx);
+                    this.schedule(cx);
+                }
+                this.accept_files(
+                    vec![result.and_then(|t| t.check_pending(pending.as_deref()))],
+                    w,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
+        if self.store().is_none() {
+            return;
+        }
         if paths.is_empty() || self.loading {
             return;
         }
@@ -235,8 +310,21 @@ impl Workspace {
         .detach();
     }
 
+    fn text_dialog(&self) -> FileDialog {
+        FileDialog::new()
+            .add_filter(
+                self.tr("文本文件", "Text files"),
+                &[
+                    "txt", "md", "json", "js", "ts", "tsx", "jsx", "css", "html", "xml", "yaml",
+                    "yml", "rs", "toml", "log",
+                ],
+            )
+            .add_filter(self.tr("所有文件", "All files"), &["*"])
+    }
+
     pub(super) fn pick(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(paths) = FileDialog::new()
+        if let Some(paths) = self
+            .text_dialog()
             .set_parent(w)
             .set_title(self.tr("打开文件", "Open files"))
             .pick_files()
@@ -249,7 +337,8 @@ impl Workspace {
         if self.loading {
             return;
         }
-        let Some(path) = FileDialog::new()
+        let Some(path) = self
+            .text_dialog()
             .set_parent(w)
             .set_title(format!(
                 "{} · {label}",
@@ -290,6 +379,41 @@ impl Workspace {
         self.save_next(index, save_as, close, None, w, cx);
     }
 
+    /// Both the ordinary and the restricted editor must invalidate comparisons
+    /// against an earlier baseline when edits race a successful write.
+    pub(super) fn complete_write(
+        &mut self,
+        index: usize,
+        doc: Document,
+        baseline: Rope,
+        rev: u64,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> bool {
+        let tab = &mut self.tabs[index];
+        let id = tab.id;
+        tab.baseline = Some(baseline);
+        tab.doc = doc;
+        tab.scratch = None;
+        tab.dirty = tab.revision != rev;
+        let state = tab.editor.read(cx);
+        let lang = document_language(&tab.doc, None, state.text().len());
+        let composing = state.is_composing();
+        if !composing && state.language_name().as_ref() != lang {
+            tab.editor.update(cx, |s, cx| {
+                s.set_highlighter(lang, cx);
+                s.set_folding(lang != "text", w, cx);
+                s.set_indent_guides(lang != "text", w, cx);
+            });
+        }
+        if tab.dirty {
+            tab.revision += 1;
+            self.count_words(id, w, cx);
+            return false;
+        }
+        !composing
+    }
+
     fn save_next(
         &mut self,
         index: usize,
@@ -299,6 +423,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        let Some(store) = self.store() else { return };
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -319,7 +444,22 @@ impl Workspace {
             return;
         }
         let doc = tab.doc.clone();
-        let path = if let Some(path) = doc.path.clone().filter(|_| !save_as) {
+        if !tab.dirty && doc.path.is_some() && doc.fingerprint.is_none() {
+            // A clean, unavailable tab is a placeholder, not an empty file.
+            return self.warn(
+                self.tr(
+                    "文件尚未加载，请先从磁盘重新加载。",
+                    "File unavailable. Reload it from disk first.",
+                )
+                .into(),
+                cx,
+            );
+        }
+        let path = if let Some(path) = doc
+            .path
+            .clone()
+            .filter(|_| !save_as && doc.fingerprint.is_some())
+        {
             path
         } else {
             let name = if doc.path.is_some() {
@@ -327,7 +467,11 @@ impl Workspace {
             } else {
                 format!("{}.txt", tab.name())
             };
-            let Some(path) = FileDialog::new()
+            let mut dialog = self.text_dialog();
+            if let Some(parent) = doc.path.as_deref().and_then(Path::parent) {
+                dialog = dialog.set_directory(parent);
+            }
+            let Some(path) = dialog
                 .set_parent(w)
                 .set_title(self.tr("另存为", "Save As"))
                 .set_file_name(name)
@@ -341,7 +485,7 @@ impl Workspace {
             Ok(t) => t,
             Err(e) => return self.warn(e, cx),
         };
-        if self.store.is_internal(&target.path) {
+        if store.is_internal(&target.path) {
             return self.warn(
                 self.tr(
                     "此路径由会话管理器使用，请另选保存位置。",
@@ -367,8 +511,6 @@ impl Workspace {
                 cx,
             );
         }
-        #[cfg(windows)]
-        let original = doc.path.as_ref() == Some(&target.path);
         self.pending_save = Some(target.path.clone());
         let tab = &mut self.tabs[index];
         let (id, rev) = (tab.id, tab.revision);
@@ -380,7 +522,7 @@ impl Workspace {
         let inspect = cx.background_spawn(async move { target.inspect() });
         cx.spawn_in(w, async move |weak, cx| {
             let result = match inspect.await {
-                Err(e) => Err(e),
+                Err(e) => Err(storage::SaveError::Failed(e)),
                 Ok(target) => {
                     let Ok(approved) =
                         weak.update_in(cx, |this, w, _| approve_save(this, doc, &target, w))
@@ -420,42 +562,34 @@ impl Workspace {
                 if recheck && result.is_err() {
                     this.read_again(index, false, None, w, cx);
                 }
-                let tab = &mut this.tabs[index];
                 match result {
                     #[cfg(windows)]
-                    Err(e) if original && e.contains("(os error 5)") => {
-                        this.offer_elevated(index, w, cx)
+                    Err(storage::SaveError::PermissionDenied(target)) => {
+                        if this.tabs[index].revision == rev && !this.composing(cx) {
+                            this.offer_elevated(index, target, w, cx);
+                        } else {
+                            this.warn(
+                                this.tr(
+                                    "权限不足，草稿已更改。请确认输入后重试保存。",
+                                    "Access denied. Finish editing and retry the save.",
+                                )
+                                .into(),
+                                cx,
+                            );
+                        }
                     }
-                    Err(e) => {
+                    Err(storage::SaveError::Failed(e)) => {
                         this.warn(format!("{} · {e}", this.tr("保存失败", "Save failed")), cx)
                     }
                     Ok(doc) => {
                         let path = doc.path.clone();
-                        tab.baseline = Some(baseline);
-                        tab.doc = doc;
-                        tab.dirty = tab.revision != rev;
-                        let state = tab.editor.read(cx);
-                        let lang = language(tab.doc.path.as_deref(), state.text().len());
-                        if state.language_name().as_ref() != lang {
-                            tab.editor.update(cx, |s, cx| {
-                                s.set_highlighter(lang, cx);
-                                s.set_folding(lang != "text", w, cx);
-                                s.set_indent_guides(lang != "text", w, cx);
-                            });
-                        }
-                        let settled = !tab.dirty && !tab.editor.read(cx).is_composing();
-                        // Invalidate pending equality checks against the old
-                        // save point, particularly when Undo ran mid-save.
-                        if tab.dirty {
-                            tab.revision += 1;
-                            this.count_words(id, w, cx);
-                        }
+                        let settled = this.complete_write(index, doc, baseline, rev, w, cx);
                         this.watch.forget(id);
                         if let Some(path) = path {
-                            this.remember(&path);
+                            this.remember(&path, cx);
                         }
                         this.notice = None;
-                        if close && settled {
+                        if close && settled && !this.composing(cx) {
                             this.remove(index, w, cx);
                         } else {
                             this.sync_watch();
@@ -467,7 +601,8 @@ impl Workspace {
                             cx.notify();
                         }
                         if let Some(batch) = batch
-                            && (!close || settled)
+                            && settled
+                            && !this.composing(cx)
                         {
                             this.run_batch(batch, w, cx);
                         }
@@ -678,6 +813,14 @@ mod tests {
         let target = storage::select(&storage::Document::default(), &file).unwrap();
         let loaded = Loaded::from_disk(&file).unwrap();
         assert!(loaded.check_pending(Some(&target.path)).is_err());
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&file, &alias).unwrap();
+        assert!(
+            Loaded::from_disk(&alias)
+                .unwrap()
+                .check_pending(Some(&target.path))
+                .is_err()
+        );
         assert!(
             Loaded::from_disk(&file)
                 .unwrap()

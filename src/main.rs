@@ -12,6 +12,7 @@ mod menus;
 mod preferences;
 mod search;
 mod session;
+mod settings;
 mod sidebar;
 mod storage;
 mod ui;
@@ -40,6 +41,10 @@ const LARGE: usize = 1024 * 1024;
 
 struct Tab {
     id: usize,
+    scratch_number: usize,
+    scratch: Option<session::Scratch>,
+    search: Option<search::Panel>,
+    commands: search::Commands,
     doc: Document,
     editor: Entity<EditorState>,
     dirty: bool,
@@ -68,21 +73,25 @@ impl Tab {
     }
 
     fn name(&self) -> String {
+        if let Some(meta) = &self.scratch {
+            return meta.name.clone();
+        }
         self.doc
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| {
-                format!(
-                    "{} {}",
-                    if &*component::locale() == "en-US" {
-                        "Untitled"
-                    } else {
-                        "未命名"
-                    },
-                    self.id
-                )
+                let name = if &*component::locale() == "en-US" {
+                    "Untitled"
+                } else {
+                    "未命名"
+                };
+                if self.scratch_number == 0 {
+                    name.into()
+                } else {
+                    format!("{name}-{}", self.scratch_number)
+                }
             })
     }
     fn saved(&self, cx: &App) -> Saved<Rope> {
@@ -100,10 +109,7 @@ fn has_disk_copy(path: &Path, nonempty: bool) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && (!nonempty || meta.len() != 0))
 }
 
-fn language(path: Option<&Path>, size: usize) -> &'static str {
-    if size >= LARGE {
-        return "text";
-    }
+fn language(path: Option<&Path>) -> &'static str {
     match path
         .and_then(Path::extension)
         .and_then(|s| s.to_str())
@@ -126,17 +132,53 @@ fn language(path: Option<&Path>, size: usize) -> &'static str {
     }
 }
 
+fn document_language(
+    doc: &Document,
+    scratch: Option<&session::Scratch>,
+    size: usize,
+) -> &'static str {
+    if doc.large_on_disk || size >= LARGE {
+        return "text";
+    }
+    syntax_language(doc.path.as_deref(), scratch)
+}
+
+fn syntax_language(path: Option<&Path>, scratch: Option<&session::Scratch>) -> &'static str {
+    let Some(meta) = scratch.filter(|_| path.is_none()) else {
+        return language(path);
+    };
+    let detected = language(Some(Path::new(&meta.name)));
+    match meta.language.as_str() {
+        "javascript" if matches!(detected, "typescript" | "tsx") => detected,
+        "javascript" => "javascript",
+        "json" => "json",
+        "markdown" => "markdown",
+        "python" => "python",
+        "yaml" => "yaml",
+        _ => detected,
+    }
+}
+
+// A privileged window has no profile, checkpoints or general file commands.
+// Only the handoff module can create and advance its write authorization.
+enum Access {
+    Profile(Arc<Store>),
+    #[cfg(windows)]
+    Restricted(elevated::Destination),
+}
+
 struct Workspace {
     layout: Layout,
+    editor_font: SharedString,
     tabs: Vec<Tab>,
     next_id: usize,
-    store: Arc<Store>,
+    next_scratch: usize,
+    access: Access,
     generation: u64,
     checkpoint_due: Option<Instant>,
     pending_save: Option<PathBuf>,
     debounce: Option<Task<()>>,
     tree: sidebar::Tree,
-    regex: Option<search::Panel>,
     watch: watch::Monitor,
     _bounds: Subscription,
     tab_scroll: ScrollHandle,
@@ -157,15 +199,13 @@ impl Workspace {
     ) -> Self {
         w.set_window_title("Runepad");
         let weak = cx.weak_entity();
-        w.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |this, cx| this.flush(cx)).unwrap_or(false)
+        w.on_window_should_close(cx, move |w, cx| {
+            weak.update(cx, |this, cx| {
+                this.record_bounds(w);
+                this.flush(cx)
+            })
+            .unwrap_or(false)
         });
-        let appearance = cx.observe_window_appearance(w, |this, w, cx| {
-            if this.layout.mode == Mode::System {
-                this.apply_theme(w, cx);
-            }
-        });
-        let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
         // Native notify callbacks cannot wake GPUI's deterministic test
         // scheduler. File watching and instance forwarding have real IO tests.
         if !cfg!(test) {
@@ -188,27 +228,49 @@ impl Workspace {
             }
         })
         .detach();
+        let mut this = Self::empty(Access::Profile(store), saved.layout, w, cx);
+        this.startup(saved.tabs, paths, w, cx);
+        this
+    }
+
+    fn store(&self) -> Option<&Arc<Store>> {
+        match &self.access {
+            Access::Profile(store) => Some(store),
+            #[cfg(windows)]
+            Access::Restricted(_) => None,
+        }
+    }
+
+    fn empty(access: Access, layout: Layout, w: &mut Window, cx: &mut Cx) -> Self {
+        let appearance = cx.observe_window_appearance(w, |this, w, cx| {
+            if this.layout.mode == Mode::System {
+                this.apply_theme(w, cx);
+            }
+        });
+        let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
         let mut this = Self {
             _bounds: bounds,
             watch: Default::default(),
-            notice: store.take_notice(),
-            store,
-            layout: saved.layout,
+            notice: None,
+            access,
+            editor_font: Self::resolve_font(&layout, cx),
+            layout,
             tabs: vec![],
             next_id: 0,
+            next_scratch: 0,
             generation: 0,
             checkpoint_due: None,
             pending_save: None,
             debounce: None,
             tree: Default::default(),
-            regex: None,
             tab_scroll: ScrollHandle::new(),
 
             loading: true,
             _appearance: appearance,
         };
+        this.record_bounds(w);
         this.apply_theme(w, cx);
-        this.startup(saved.tabs, paths, w, cx);
+        this.notice = this.store().and_then(|s| s.take_notice());
         this
     }
 
@@ -226,13 +288,26 @@ impl Workspace {
         doc: Document,
         text: String,
         dirty: bool,
-        pos: (u32, u32),
+        restored: Option<(usize, (u32, u32))>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
         self.next_id += 1;
         let id = self.next_id;
-        let lang = language(doc.path.as_deref(), text.len());
+        let pos = restored.map_or((0, 0), |(_, p)| p);
+        let scratch = restored
+            .and_then(|(index, _)| self.layout.scratch.remove(&index))
+            .filter(|m| doc.path.is_none() && m.valid());
+        if let Some(meta) = &scratch
+            && let Some((prefix, n)) = meta.name.rsplit_once('-')
+            && matches!(prefix, "未命名" | "Untitled")
+            && let Ok(n) = n.parse::<u32>()
+        {
+            self.next_scratch = self.next_scratch.max(n as usize);
+        }
+        let scratch_number = self.next_scratch;
+        self.next_scratch += usize::from(doc.path.is_none());
+        let lang = document_language(&doc, scratch.as_ref(), text.len());
         let editor = cx.new(|cx| {
             EditorState::new(w, cx)
                 .language(lang)
@@ -241,7 +316,7 @@ impl Workspace {
                 .soft_wrap(self.layout.wrap)
                 .indent_guides(lang != "text")
                 .folding(lang != "text")
-                .searchable(true)
+                .searchable(false)
                 .replaceable(true)
                 .default_value(text)
         });
@@ -267,7 +342,7 @@ impl Workspace {
                 tab.dirty = true;
                 tab.revision += 1;
                 let editor = tab.editor.read(cx);
-                let lang = language(tab.doc.path.as_deref(), editor.text().len());
+                let lang = document_language(&tab.doc, tab.scratch.as_ref(), editor.text().len());
                 if editor.language_name().as_ref() != lang && !editor.is_composing() {
                     tab.editor.update(cx, |s, cx| {
                         s.set_highlighter(lang, cx);
@@ -288,12 +363,9 @@ impl Workspace {
         // every tab and the file tree on those invalidations.
         let mut last = None;
         let observe = cx.observe(&editor, move |this, editor, cx| {
-            if this
-                .tabs
-                .get(this.layout.active)
-                .is_some_and(|t| t.id == id)
-            {
+            if let Some(tab) = this.tabs.get_mut(this.layout.active).filter(|t| t.id == id) {
                 let state = editor.read(cx);
+                tab.commands.observe(tab.revision, state);
                 let next = (
                     state.cursor(),
                     state.search_session().open,
@@ -302,10 +374,17 @@ impl Workspace {
                 if last.replace(next) != Some(next) {
                     cx.notify();
                 }
+                if tab.search.as_ref().is_some_and(search::Panel::visible) {
+                    this.refresh_preview(cx);
+                }
             }
         });
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
+            scratch_number,
+            scratch,
+            search: None,
+            commands: search::Commands::new(editor.read(cx)),
             baseline,
             id,
             doc,
@@ -362,6 +441,11 @@ impl Workspace {
     }
 
     fn sync_title(&self, w: &mut Window) {
+        #[cfg(windows)]
+        if self.store().is_none() {
+            self.restricted_title(w);
+            return;
+        }
         if let Some(t) = self.tabs.get(self.layout.active) {
             w.set_window_title(&format!(
                 "{}{} — Runepad",
@@ -372,9 +456,9 @@ impl Workspace {
     }
 
     fn activate(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
-        let Some(tab) = self.tabs.get(index) else {
+        if index >= self.tabs.len() {
             return;
-        };
+        }
         if self.layout.active != index && self.composing(cx) {
             self.warn(
                 self.tr("请先完成输入法组合。", "Finish composing text first.")
@@ -383,7 +467,16 @@ impl Workspace {
             );
             return;
         }
+        if self.layout.active != index
+            && let Some(search) = self
+                .tabs
+                .get_mut(self.layout.active)
+                .and_then(|tab| tab.search.as_mut())
+        {
+            search.deactivate(cx);
+        }
         self.layout.active = index;
+        let tab = &self.tabs[index];
         self.tab_scroll.scroll_to_item(index);
         // Build the line index with the final font before the first key. Kit
         // otherwise builds it on first paint, and an edit preceding that
@@ -391,13 +484,14 @@ impl Workspace {
         // Wrapped text needs the actual viewport and gutter from layout.
         if !self.layout.wrap && tab.editor.read(cx).text().len() >= LARGE {
             let mut face = w.text_style().font();
-            face.family = self.layout.font_family.clone().into();
+            face.family = self.editor_font.clone();
             let size = px(self.layout.font_size as f32);
             tab.editor.update(cx, |s, cx| {
                 s.prewrap(face, size, w.viewport_size().width, cx);
             });
         }
         tab.editor.focus_handle(cx).focus(w, cx);
+        self.refresh_preview(cx);
         self.sync_title(w);
         self.check_conflict(w, cx);
         self.schedule(cx);
@@ -408,12 +502,18 @@ impl Workspace {
         if self.composing(cx) || self.loading {
             return;
         }
-        self.append(Document::default(), String::new(), false, (0, 0), w, cx);
+        self.append(Document::default(), String::new(), false, None, w, cx);
         self.activate(self.tabs.len() - 1, w, cx);
     }
 
     fn snapshot(&self, cx: &App) -> Snapshot<Rope> {
         let mut layout = self.layout.clone();
+        layout.scratch = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.scratch.clone().map(|meta| (i, meta)))
+            .collect();
         layout.views = self
             .tabs
             .iter()
@@ -438,9 +538,11 @@ impl Workspace {
         if self.loading {
             return;
         }
+        let Some(store) = self.store().cloned() else {
+            return;
+        };
         self.generation += 1;
         let generation = self.generation;
-        let store = self.store.clone();
         // Continuous input should not keep postponing the first snapshot.
         let now = Instant::now();
         let due = *self
@@ -476,16 +578,29 @@ impl Workspace {
                 .background_spawn(async move { store.commit(generation, snapshot) })
                 .await
             {
-                let _ = weak.update(cx, |this, cx| this.warn(format!("会话未写入 · {e}"), cx));
+                let _ = weak.update(cx, |this, cx| {
+                    this.warn(
+                        format!(
+                            "{} · {e}",
+                            this.tr("会话未写入", "Session could not be saved")
+                        ),
+                        cx,
+                    )
+                });
             }
         }));
     }
 
     fn composing(&self, cx: &App) -> bool {
-        self.tabs.iter().any(|t| t.editor.read(cx).is_composing())
+        self.tabs.iter().any(|t| {
+            t.editor.read(cx).is_composing() || t.search.as_ref().is_some_and(|p| p.composing(cx))
+        })
     }
 
     fn flush(&mut self, cx: &mut Cx) -> bool {
+        let Some(store) = self.store().cloned() else {
+            return false;
+        };
         if self.loading {
             return true;
         } // never replace the previous recovery data during startup
@@ -505,11 +620,11 @@ impl Workspace {
         }
         self.debounce = None;
         self.generation += 1;
-        match self.store.commit(self.generation, self.snapshot(cx)) {
+        match store.commit(self.generation, self.snapshot(cx)) {
             Ok(()) => true,
             Err(e) => {
                 alert(&format!(
-                    "无法写入恢复文件，窗口已保留。请先另存未保存的内容。\n{e}"
+                    "{}\n{e}", self.tr("无法写入恢复文件，窗口已保留。请先另存未保存的内容。", "Recovery file could not be written. Window kept open. Save drafts separately first.")
                 ));
                 false
             }
@@ -530,6 +645,40 @@ fn alert(message: &str) {
         .show();
 }
 
+// Explorer and command-line input may include folders, flags, the editor
+// itself or paths relative to the sender's cwd. Resolve before forwarding.
+// Only the resolved regular file proceeds through the normal read checks.
+fn launch_files(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    args.into_iter()
+        .filter(|p| p != "--open-with-runepad" && !p.is_empty())
+        .filter_map(|p| PathBuf::from(p).canonicalize().ok())
+        .filter(|p| Some(p) != exe.as_ref() && p.is_file())
+        .collect()
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn launch_resolves_files_in_the_sender_and_ignores_non_documents() {
+    let home = tempfile::tempdir().unwrap();
+    let child = home.path().join("子目录");
+    let file = home.path().join("a 空格.txt");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(&file, "fixture").unwrap();
+    assert_eq!(
+        launch_files([
+            "--open-with-runepad".into(),
+            std::env::current_exe().unwrap().into_os_string(),
+            child.join("..").join("a 空格.txt").into_os_string(),
+            child.join("missing").into_os_string(),
+            child.into_os_string(),
+        ]),
+        vec![file.canonicalize().unwrap()]
+    );
+}
+
 fn launch() -> Result<(), String> {
     #[cfg(windows)]
     if elevated::is_request() {
@@ -540,12 +689,7 @@ fn launch() -> Result<(), String> {
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|b| b.data_local_dir().join("Runepad")))
         .ok_or("无法确定会话目录")?;
-    let paths = std::env::args_os()
-        .skip(1)
-        .filter(|p| p != "--open-with-runepad")
-        .map(std::path::absolute)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    let paths = launch_files(std::env::args_os().skip(1));
     let Some(instance) = instance::Instance::acquire(&home, &paths)? else {
         return Ok(());
     };
@@ -579,11 +723,13 @@ fn launch() -> Result<(), String> {
         } else {
             size(px(1100.), px(740.))
         };
+        let (window_bounds, display_id) = preferences::window_bounds(&saved.layout, size, cx);
         let options = WindowOptions {
             #[cfg(target_os = "linux")]
             app_id: Some("com.zyqzyq.runepad".to_string()),
-            window_bounds: Some(preferences::window_bounds(&saved.layout, size, cx)),
-            window_min_size: Some(gpui_kit::size(px(660.), px(400.))),
+            window_bounds: Some(window_bounds),
+            display_id,
+            window_min_size: Some(gpui_kit::size(px(400.), px(300.))),
             ..TitleBar::window_options()
         };
         let window = gpui_kit::open_window(options, cx, move |w, cx| {

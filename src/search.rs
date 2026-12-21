@@ -1,16 +1,21 @@
-//! Additional commands over Kit's editing and selection APIs. Run regular
-//! expressions on a snapshot. A stale result can never mutate another revision.
+//! A single per-tab panel. Kit paints literal highlights, but its current
+//! highlight is not an editor selection. Use the live selection as the anchor
+//! and apply validated ranges for every command, even after the panel closes.
+mod engine;
+mod keys;
+mod preview;
 use super::*;
 use component::{
-    Sizable,
+    Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, InputState},
+    input::{self, Input, InputState, RopeExt},
     v_flex,
 };
-use std::ops::Range;
+use engine::{Error, MAX_PATTERN, Operation, Options, Outcome};
+pub(crate) use keys::Commands;
 
-gpui_kit::actions!(runepad, [RegexFind, SelectMatches]);
+gpui_kit::actions!(runepad, [RegexFind, SelectMatches, GoToLine]);
 
 pub(super) fn bind(cx: &mut App) {
     let mac = cfg!(target_os = "macos");
@@ -29,429 +34,633 @@ pub(super) fn bind(cx: &mut App) {
             SelectMatches,
             Some("Runepad"),
         ),
+        KeyBinding::new(
+            if mac { "cmd-alt-g" } else { "ctrl-alt-g" },
+            GoToLine,
+            Some("Runepad"),
+        ),
     ]);
+    keys::bind(cx);
 }
 
 pub(super) struct Panel {
+    focus: FocusHandle,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
+    line: Option<Entity<InputState>>,
+    options: Options,
+    open: bool,
+    request: u64,
     running: bool,
+    preview: preview::Preview,
+    _changed: Subscription,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Operation {
-    Prev,
-    Next,
-    Select,
-    Replace,
-    ReplaceAll,
-}
-
-#[derive(Debug, PartialEq)]
-enum Outcome {
-    Select(Vec<Range<usize>>),
-    Replace(Range<usize>, String),
-    ReplaceAll(String, usize),
-}
-
-const MAX_SELECTIONS: usize = 1024;
-const MAX_OUTPUT: usize = 32 * 1024 * 1024;
-const UNKNOWN_GROUP: &str = "Unknown capture group. Use ${1}h for group 1 followed by h.";
-
-// Use the regex engine's own interpolation rules, including $$ and braced
-// names. By default it silently drops unknown references such as $1h.
-fn valid_references(re: &regex::Regex, replacement: &str) -> bool {
-    if !replacement.contains('$') {
-        return true;
+impl Panel {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.open
+            && (self.query.read(cx).is_composing()
+                || self.replacement.read(cx).is_composing()
+                || self
+                    .line
+                    .as_ref()
+                    .is_some_and(|line| line.read(cx).is_composing()))
     }
-    let names: std::collections::HashMap<_, _> = re
-        .capture_names()
-        .enumerate()
-        .filter_map(|(i, name)| name.map(|n| (n, i)))
-        .collect();
-    let mut valid = true;
-    regex_automata::util::interpolate::string(
-        replacement,
-        |i, _| valid &= i < re.captures_len(),
-        |name| Some(names.get(name).copied().unwrap_or(usize::MAX)),
-        &mut String::new(),
-    );
-    valid
-}
 
-fn run(
-    text: &str,
-    pattern: &str,
-    replacement: &str,
-    cursor: Range<usize>,
-    op: Operation,
-) -> Result<Option<Outcome>, String> {
-    if pattern.is_empty() {
-        return Ok(None);
+    pub(super) fn visible(&self) -> bool {
+        self.open
     }
-    let re = regex::RegexBuilder::new(pattern)
-        .multi_line(true)
-        .size_limit(2 << 20)
-        .build()
-        .map_err(|e| e.to_string())?;
-    if matches!(op, Operation::Replace | Operation::ReplaceAll)
-        && !valid_references(&re, replacement)
-    {
-        return Err(UNKNOWN_GROUP.into());
-    }
-    let mut selected = Vec::new();
-    let mut output = String::new();
-    let mut last = 0;
-    let mut total = 0;
-    let mut first = None;
-    let mut candidate = None;
-    for cap in re.captures_iter(text) {
-        let Some(m) = cap.get(0) else { continue };
-        let range = m.range();
-        total += 1;
-        if total > 200_000 {
-            return Err("Too many matches. Narrow the pattern.".into());
+
+    // Kit rejects whole-word punctuation adjacent to a word. Use the same
+    // ranges as navigation for these queries as well as regular expressions.
+    fn custom_preview(&self, cx: &App) -> bool {
+        if self.options.regex {
+            return true;
         }
-        match op {
-            Operation::Select => {
-                if total > MAX_SELECTIONS {
-                    return Err("Limit of 1024 selections exceeded.".into());
-                }
-                selected.push(range);
-            }
-            Operation::ReplaceAll => {
-                output.push_str(&text[last..m.start()]);
-                expand(&cap, replacement, &mut output)?;
-                last = m.end();
-            }
-            Operation::Prev => {
-                if m.end() <= cursor.start && range != cursor {
-                    candidate = Some(range.clone());
-                }
-                first = Some(range);
-            }
-            Operation::Next | Operation::Replace => {
-                if op == Operation::Replace && range == cursor {
-                    expand(&cap, replacement, &mut output)?;
-                    return Ok(Some(Outcome::Replace(range, output)));
-                }
-                if m.start() >= cursor.end && range != cursor {
-                    return Ok(Some(Outcome::Select(vec![range])));
-                }
-                first.get_or_insert(range);
-            }
+        if !self.options.word {
+            return false;
         }
+        let raw = self.query.read(cx).value();
+        !raw.starts_with(engine::word_char)
+            || !raw.ends_with(engine::word_char)
+            || raw.contains('\\')
     }
-    if total == 0 {
-        return Ok(None);
-    }
-    Ok(match op {
-        Operation::Select => Some(Outcome::Select(selected)),
-        Operation::ReplaceAll => {
-            output.push_str(&text[last..]);
-            if output.len() > MAX_OUTPUT {
-                return Err("Replacement exceeds 32 MiB.".into());
-            }
-            Some(Outcome::ReplaceAll(output, total))
-        }
-        _ => candidate.or(first).map(|r| Outcome::Select(vec![r])),
-    })
-}
 
-// Bound expansion before allocating, including repeated capture references.
-fn expand(
-    captures: &regex::Captures<'_>,
-    replacement: &str,
-    out: &mut String,
-) -> Result<(), String> {
-    let capture = captures.get(0).map_or(0, |m| m.len());
-    let refs = replacement.bytes().filter(|b| *b == b'$').count();
-    if capture
-        .saturating_mul(refs)
-        .saturating_add(replacement.len())
-        > MAX_OUTPUT.saturating_sub(out.len())
-    {
-        return Err("Replacement exceeds 32 MiB.".into());
+    pub(super) fn deactivate(&mut self, cx: &mut Cx) {
+        self.cancel();
+        self.preview.reset(cx);
     }
-    captures.expand(replacement, out);
-    Ok(())
+
+    fn cancel(&mut self) {
+        self.request += 1;
+        self.running = false;
+    }
 }
 
 impl Workspace {
-    pub(super) fn select_matches(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn panel(&mut self, w: &mut Window, cx: &mut Cx) -> &mut Panel {
+        let tab = &mut self.tabs[self.layout.active];
+        let id = tab.id;
+        tab.search.get_or_insert_with(|| {
+            let query = cx.new(|cx| InputState::new(w, cx));
+            let changed = cx.subscribe(&query, move |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && s.tabs.get(s.layout.active).is_some_and(|t| t.id == id)
+                {
+                    s.highlight(cx);
+                }
+            });
+            Panel {
+                preview: preview::Preview::new(&tab.editor, cx),
+                focus: cx.focus_handle(),
+                query,
+                replacement: cx.new(|cx| InputState::new(w, cx)),
+                options: Options::default(),
+                line: None,
+                open: false,
+                request: 0,
+                running: false,
+                _changed: changed,
+            }
+        })
+    }
+
+    fn highlight(&mut self, cx: &mut Cx) {
+        let tab = &mut self.tabs[self.layout.active];
+        let Some(panel) = tab.search.as_mut() else {
+            return;
+        };
+        let raw = panel.query.read(cx).value();
+        let opts = panel.options;
+        let custom = panel.custom_preview(cx);
+        panel.preview.reset(cx);
+        tab.editor.update(cx, |s, cx| {
+            s.set_selection_focus(panel.open.then(|| panel.focus.clone()), cx);
+            if panel.open && panel.line.is_none() && !custom && raw.len() <= MAX_PATTERN {
+                s.set_search_whole_word(opts.word, cx);
+                s.set_search_query(engine::unquote(&raw), !opts.case, cx);
+            } else {
+                s.close_search(cx);
+            }
+        });
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    pub(super) fn find(
+        &mut self,
+        replace: bool,
+        regex: bool,
+        toggle: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if self.composing(cx) {
             return;
         }
-        if self.regex.is_some() {
-            return self.regex_action(Operation::Select, w, cx);
+        let tab = &self.tabs[self.layout.active];
+        if toggle
+            && tab
+                .search
+                .as_ref()
+                .is_some_and(|p| p.open && p.line.is_none())
+        {
+            return self.hide_search(w, cx);
         }
-        let editor = self.tabs[self.layout.active].editor.clone();
-        let ranges = editor.read(cx).search_session().matcher.matched_ranges();
-        if ranges.is_empty() || ranges.len() > MAX_SELECTIONS {
-            self.warn(
+        let state = tab.editor.read(cx);
+        let seed = (!state.selected_range().is_empty() && state.selected_range().len() <= 400)
+            .then(|| state.selected_text().to_string())
+            .filter(|s| s.encode_utf16().count() <= 100);
+        let p = self.panel(w, cx);
+        p.cancel();
+        p.open = true;
+        p.line = None;
+        if regex {
+            p.options.regex = true;
+        }
+        if let Some(seed) = seed {
+            let value = if p.options.regex {
+                regex::escape(&seed)
+            } else {
+                seed.replace('\\', "\\\\")
+            };
+            p.query
+                .update(cx, |s, cx| s.set_value(value.replace('\n', "\\n"), w, cx));
+        }
+        let field = if replace { &p.replacement } else { &p.query };
+        field.update(cx, |s, cx| {
+            s.focus_handle(cx).focus(w, cx);
+            s.select_all(w, cx);
+        });
+        self.highlight(cx);
+    }
+
+    fn go_to_line(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        let row = self.tabs[self.layout.active]
+            .editor
+            .read(cx)
+            .cursor_position()
+            .line
+            + 1;
+        let input = cx.new(|cx| InputState::new(w, cx).default_value(row.to_string()));
+        input.update(cx, |s, cx| {
+            s.focus_handle(cx).focus(w, cx);
+            s.select_all(w, cx);
+        });
+        let panel = self.panel(w, cx);
+        panel.cancel();
+        panel.line = Some(input);
+        panel.open = true;
+        self.highlight(cx);
+    }
+
+    fn jump(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        let tab = &self.tabs[self.layout.active];
+        let Some(line) = tab.search.as_ref().and_then(|p| p.line.as_ref()) else {
+            return;
+        };
+        let state = tab.editor.read(cx);
+        let Some(at) = line_offset(state.text(), state.cursor(), &line.read(cx).value()) else {
+            return self.warn(
                 self.tr(
-                    "请先查找，最多同时选择 1024 处。",
-                    "Find first. Select up to 1024 matches.",
+                    "请输入行号、相对行数或百分比。",
+                    "Enter a line, relative offset or percentage.",
                 )
                 .into(),
                 cx,
             );
-            return;
-        }
-        editor.update(cx, |s, cx| {
-            s.close_search(cx);
-            s.set_selections(ranges.iter().cloned().map(|r| (r, false)).collect(), cx);
-            s.focus_handle(cx).focus(w, cx);
+        };
+        tab.editor.update(cx, |s, cx| {
+            s.unfold_at(s.text().offset_to_position(at), cx);
+            s.set_selected_range(at..at, cx);
         });
+        self.hide_search(w, cx);
     }
 
-    pub(super) fn show_regex(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn hide_search(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.composing(cx) {
             return;
         }
-        let editor = self.tabs[self.layout.active].editor.clone();
-        let query = self.tr(
-            "正则表达式 · (?i) 忽略大小写",
-            "Regular expression · (?i) ignore case",
-        );
-        let replace = self.tr("替换为 · $1 表示捕获组", "Replace with · $1 for a capture");
-        editor.update(cx, |s, cx| s.close_search(cx));
-        let panel = self.regex.get_or_insert_with(|| Panel {
-            query: cx.new(|cx| InputState::new(w, cx).placeholder(query)),
-            replacement: cx.new(|cx| InputState::new(w, cx).placeholder(replace)),
-            running: false,
-        });
-        panel.query.update(cx, |s, cx| {
+        let tab = &mut self.tabs[self.layout.active];
+        if let Some(p) = tab.search.as_mut() {
+            p.open = false;
+            p.preview.reset(cx);
+            p.line = None;
+            p.cancel();
+        }
+        tab.editor.update(cx, |s, cx| {
+            s.set_selection_focus(None, cx);
+            s.close_search(cx);
             s.focus_handle(cx).focus(w, cx);
-            s.select_all(w, cx);
         });
         cx.notify();
     }
 
-    fn hide_regex(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.regex = None;
-        self.tabs[self.layout.active]
-            .editor
-            .focus_handle(cx)
-            .focus(w, cx);
-        cx.notify();
-    }
-
-    fn regex_action(&mut self, op: Operation, w: &mut Window, cx: &mut Cx) {
-        let Some(panel) = self.regex.as_ref() else {
+    fn search_action(&mut self, op: Operation, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) {
             return;
+        }
+        let tab = &mut self.tabs[self.layout.active];
+        let Some(panel) = tab
+            .search
+            .as_mut()
+            .filter(|p| !p.query.read(cx).value().is_empty())
+        else {
+            return self.find(false, false, false, w, cx);
         };
-        if panel.running
-            || self.composing(cx)
-            || panel.query.read(cx).is_composing()
-            || panel.replacement.read(cx).is_composing()
-        {
+        if panel.running || panel.line.is_some() {
             return;
         }
         let query = panel.query.read(cx).value();
         let replacement = panel.replacement.read(cx).value();
-        let token = panel.query.entity_id();
-        let tab = &self.tabs[self.layout.active];
+        let options = panel.options;
+        let token = panel.request;
         let (id, rev) = (tab.id, tab.revision);
         let editor = tab.editor.read(cx);
         let rope = editor.text().clone();
+        let selections = editor.selections();
         let cursor = editor.selected_range();
-        if let Some(panel) = &mut self.regex {
-            panel.running = true;
-        }
+        panel.running = true;
+        cx.notify();
         let work_query = query.clone();
         let work_replacement = replacement.clone();
-        let original = cursor.clone();
         let work = cx.background_spawn(async move {
-            run(
+            engine::run(
                 &rope.to_string(),
                 &work_query,
                 &work_replacement,
-                original,
+                cursor,
                 op,
+                options,
             )
         });
         cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update_in(cx, |s, w, cx| {
-                let Some(panel) = s.regex.as_mut().filter(|p| p.query.entity_id() == token) else {
+                let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id) else {
+                    return;
+                };
+                let Some(panel) = tab.search.as_mut().filter(|p| p.request == token) else {
                     return;
                 };
                 panel.running = false;
                 cx.notify();
                 if panel.query.read(cx).value() != query
                     || panel.replacement.read(cx).value() != replacement
-                    || panel.query.read(cx).is_composing()
-                    || panel.replacement.read(cx).is_composing()
-                {
-                    return;
-                }
-                let tab = &s.tabs[s.layout.active];
-                if tab.id != id
+                    || panel.options != options
                     || tab.revision != rev
-                    || s.composing(cx)
-                    || tab.editor.read(cx).selected_range() != cursor
+                    || tab.editor.read(cx).selections() != selections
                 {
                     return;
                 }
                 let editor = tab.editor.clone();
+                if s.tabs[s.layout.active].id != id || s.composing(cx) {
+                    return;
+                }
                 s.notice = None;
                 match result {
-                    Err(err) if err == UNKNOWN_GROUP => s.warn(
-                        s.tr(
-                            "捕获组不存在。要在第 1 组后加 h，请写 ${1}h。",
-                            UNKNOWN_GROUP,
-                        )
-                        .into(),
-                        cx,
-                    ),
-                    Err(err) => s.warn(err, cx),
+                    Err(e) => {
+                        let msg = match e {
+                            Error::Pattern(reason) => {
+                                format!("{} · {reason}", s.tr("无法执行查询", "Cannot run search"))
+                            }
+                            Error::Group => s.tr("捕获组不存在。", "Unknown capture group.").into(),
+                            Error::Output => s
+                                .tr("替换结果超过 32 MiB。", "Replacement exceeds 32 MiB.")
+                                .into(),
+                            Error::Selections => s
+                                .tr("最多同时选择 1024 处。", "Select up to 1024 matches.")
+                                .into(),
+                            Error::Matches => s
+                                .tr(
+                                    "匹配项过多，请缩小范围。",
+                                    "Too many matches. Narrow the pattern.",
+                                )
+                                .into(),
+                        };
+                        s.warn(msg, cx);
+                    }
                     Ok(None) => s.warn(s.tr("未找到匹配项", "No matches").into(), cx),
-                    Ok(Some(result)) => editor.update(cx, |state, cx| match result {
-                        Outcome::Select(ranges) => {
+                    Ok(Some(Outcome::Select(ranges))) => {
+                        editor.update(cx, |state, cx| {
+                            if let Some(range) = ranges.first() {
+                                state.unfold_at(state.text().offset_to_position(range.start), cx);
+                            }
                             state.set_selections(
                                 ranges.into_iter().map(|r| (r, false)).collect(),
                                 cx,
                             );
-                            if op == Operation::Select {
-                                s.regex = None;
-                                state.focus_handle(cx).focus(w, cx);
-                            }
+                        });
+                        if op == Operation::Select {
+                            s.hide_search(w, cx);
                         }
-                        Outcome::Replace(range, text) => {
+                    }
+                    Ok(Some(Outcome::Replace(range, text, next))) => {
+                        editor.update(cx, |state, cx| {
                             state.set_selected_range(range, cx);
                             state.replace(text, w, cx);
-                        }
-                        Outcome::ReplaceAll(text, count) => {
-                            state.replace_all(text, w, cx);
-                            s.notice = Some(format!("{} · {count}", s.tr("已替换", "Replaced")));
-                        }
-                    }),
+                            if let Some(next) = next {
+                                state.unfold_at(state.text().offset_to_position(next.start), cx);
+                                state.set_selected_range(next, cx);
+                            }
+                        })
+                    }
+                    Ok(Some(Outcome::ReplaceAll(text, count))) => {
+                        editor.update(cx, |state, cx| state.replace_all(text, w, cx));
+                        // InputEvent::Change clears the preceding notice.
+                        cx.defer_in(w, move |s, _, cx| {
+                            if s.tabs
+                                .get(s.layout.active)
+                                .is_some_and(|t| t.id == id && t.revision == rev + 1)
+                            {
+                                s.notice =
+                                    Some(format!("{} · {count}", s.tr("已替换", "Replaced")));
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
             });
         })
         .detach();
     }
 
-    pub(super) fn regex_bar(&self, panel: &Panel, cx: &mut Cx) -> impl IntoElement {
-        let button = |id: &'static str, label: &'static str, op| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .on_click(cx.listener(move |s, _, w, cx| s.regex_action(op, w, cx)))
-        };
-        let input = |id: &'static str, field: &Entity<InputState>| {
+    pub(super) fn search_keys(&self, root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
+        let root = keys::actions(root, cx)
+            .capture_action(cx.listener(|s, _: &input::Search, w, cx| {
+                cx.stop_propagation();
+                s.find(false, false, true, w, cx)
+            }))
+            .capture_action(cx.listener(|s, _: &input::Replace, w, cx| {
+                cx.stop_propagation();
+                s.find(true, false, true, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &RegexFind, w, cx| s.find(false, true, false, w, cx)))
+            .on_action(cx.listener(|s, _: &GoToLine, w, cx| s.go_to_line(w, cx)))
+            .on_action(
+                cx.listener(|s, _: &SelectMatches, w, cx| {
+                    s.search_action(Operation::Select, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|s, _: &ui::FindNext, w, cx| s.search_action(Operation::Next, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &ui::FindPrevious, w, cx| {
+                s.search_action(Operation::Prev, w, cx)
+            }));
+        if self.tabs[self.layout.active]
+            .search
+            .as_ref()
+            .is_some_and(Panel::visible)
+        {
+            root.capture_action(cx.listener(|s, _: &input::Escape, w, cx| {
+                if !s.composing(cx) {
+                    cx.stop_propagation();
+                    s.hide_search(w, cx);
+                }
+            }))
+        } else {
+            root
+        }
+    }
+
+    fn cycle_search(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        if let Some(p) = &self.tabs[self.layout.active].search {
+            let field = if p.query.focus_handle(cx).is_focused(w) {
+                &p.replacement
+            } else {
+                &p.query
+            };
+            field.focus_handle(cx).focus(w, cx);
+        }
+    }
+
+    pub(super) fn search_bar(&self, panel: &Panel, cx: &mut Cx) -> impl IntoElement {
+        let close = ui::tool("rx-close", "x", self.tr("关闭", "Close"))
+            .on_click(cx.listener(|s, _, w, cx| s.hide_search(w, cx)));
+        let field = |id: &'static str, field: &Entity<InputState>, label: &'static str| {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(field).id(id).small())
+                .child(Input::new(field).id(id).small().aria_label(label))
         };
-        v_flex()
+        let bar = v_flex()
+            .track_focus(&panel.focus)
+            .id("find-panel")
+            .overflow_x_scroll()
+            .flex_shrink_0()
             .px_2()
             .py_1()
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if let Some(p) = &s.regex
-                    && (p.query.read(cx).is_composing() || p.replacement.read(cx).is_composing())
-                {
+            .capture_action(cx.listener(|s, action: &input::Enter, w, cx| {
+                if s.composing(cx) {
                     return;
                 }
-                match e.keystroke.key.as_str() {
-                    "escape" => s.hide_regex(w, cx),
-                    "enter" => s.regex_action(
-                        if e.keystroke.modifiers.shift {
-                            Operation::Prev
-                        } else {
-                            Operation::Next
-                        },
-                        w,
-                        cx,
-                    ),
-                    _ => (),
+                cx.stop_propagation();
+                let Some(p) = &s.tabs[s.layout.active].search else {
+                    return;
+                };
+                if p.line.is_some() {
+                    return s.jump(w, cx);
                 }
-            }))
-            .child(
+                let op = if p.replacement.focus_handle(cx).is_focused(w) {
+                    Operation::Replace
+                } else if action.shift {
+                    Operation::Prev
+                } else {
+                    Operation::Next
+                };
+                s.search_action(op, w, cx);
+            }));
+        if let Some(line) = &panel.line {
+            let label = self.tr("跳转到行", "Go to Line");
+            return bar.child(
                 h_flex()
                     .gap_1()
-                    .child(if panel.running { "…" } else { ".*" })
-                    .child(input("rx-query", &panel.query))
-                    .child(button(
-                        "rx-prev",
-                        self.tr("上一个", "Previous"),
-                        Operation::Prev,
-                    ))
-                    .child(button(
-                        "rx-next",
-                        self.tr("下一个", "Next"),
-                        Operation::Next,
-                    ))
-                    .child(button(
-                        "rx-select",
-                        self.tr("全选匹配", "Select All"),
-                        Operation::Select,
-                    ))
+                    .child(label)
+                    .child(field("goto-line", line, label))
                     .child(
-                        ui::tool("rx-close", "x", self.tr("关闭", "Close"))
-                            .on_click(cx.listener(|s, _, w, cx| s.hide_regex(w, cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(input("rx-replacement", &panel.replacement))
-                    .child(button(
-                        "rx-replace",
-                        self.tr("替换选中", "Replace Selected"),
-                        Operation::Replace,
-                    ))
-                    .child(button(
-                        "rx-all",
-                        self.tr("全部替换", "Replace All"),
-                        Operation::ReplaceAll,
-                    )),
-            )
+                        Button::new("go")
+                            .small()
+                            .label(self.tr("跳转", "Go"))
+                            .on_click(cx.listener(|s, _, w, cx| s.jump(w, cx))),
+                    )
+                    .child(close),
+            );
+        }
+
+        let button = |id: &'static str, label: &'static str, op| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .on_click(cx.listener(move |s, _, w, cx| s.search_action(op, w, cx)))
+        };
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      hint: &'static str,
+                      option: fn(&mut Options) -> &mut bool| {
+            let mut options = panel.options;
+            let selected = *option(&mut options);
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .label(label)
+                .selected(selected)
+                .toggled(selected)
+                .tooltip(hint)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.composing(cx) {
+                        return;
+                    }
+                    if let Some(p) = &mut s.tabs[s.layout.active].search {
+                        p.cancel();
+                        *option(&mut p.options) = !selected;
+                        s.highlight(cx);
+                    }
+                }))
+        };
+        let state = self.tabs[self.layout.active].editor.read(cx);
+        let label = if panel.running {
+            "…".to_owned()
+        } else if panel.custom_preview(cx) {
+            String::new()
+        } else {
+            let ranges = state.search_session().matcher.matched_ranges();
+            let current = state.selected_range();
+            let index = ranges
+                .binary_search_by_key(&current.start, |r| r.start)
+                .ok()
+                .filter(|&i| ranges[i] == current)
+                .map_or(0, |i| i + 1);
+            format!("{index}/{}", ranges.len())
+        };
+        bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
+            cx.stop_propagation();
+            s.cycle_search(w, cx);
+        }))
+        .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| {
+            cx.stop_propagation();
+            s.cycle_search(w, cx);
+        }))
+        .child(
+            h_flex()
+                .gap_1()
+                .min_w(px(428.))
+                .child(self.tr("查找", "Find"))
+                .child(field("rx-query", &panel.query, self.tr("查找", "Find")))
+                .child(toggle(
+                    "rx-case",
+                    "Aa",
+                    self.tr("区分大小写", "Match Case"),
+                    |o| &mut o.case,
+                ))
+                .child(toggle(
+                    "rx-word",
+                    "ab",
+                    self.tr("全字匹配", "Whole Word"),
+                    |o| &mut o.word,
+                ))
+                .child(toggle(
+                    "rx-regex",
+                    ".*",
+                    self.tr("正则表达式", "Regular Expression"),
+                    |o| &mut o.regex,
+                ))
+                .child(label)
+                .child(button(
+                    "rx-prev",
+                    self.tr("上一个", "Previous"),
+                    Operation::Prev,
+                ))
+                .child(button(
+                    "rx-next",
+                    self.tr("下一个", "Next"),
+                    Operation::Next,
+                ))
+                .child(close),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .min_w(px(428.))
+                .child(self.tr("替换", "Replace"))
+                .child(field(
+                    "rx-replacement",
+                    &panel.replacement,
+                    self.tr("替换为", "Replace with"),
+                ))
+                .child(button(
+                    "rx-select",
+                    self.tr("全选匹配", "Select All"),
+                    Operation::Select,
+                ))
+                .child(button(
+                    "rx-replace",
+                    self.tr("替换选中", "Replace Selected"),
+                    Operation::Replace,
+                ))
+                .child(button(
+                    "rx-all",
+                    self.tr("全部替换", "Replace All"),
+                    Operation::ReplaceAll,
+                )),
+        )
     }
+}
+
+fn line_offset(text: &Rope, cursor: usize, input: &str) -> Option<usize> {
+    let input = input.trim();
+    let percent = input.ends_with('%');
+    let input = input.strip_suffix('%').unwrap_or(input);
+    let (number, column) = match input.split_once(':') {
+        Some((n, c)) => (n, c.parse::<usize>().ok()?),
+        None => (input, 0),
+    };
+    let current = text.offset_to_point(cursor).row as i64 + 1;
+    let lines = text.lines_len() as i64;
+    let mut target = if number.is_empty() {
+        current
+    } else {
+        number.parse::<i64>().ok()?
+    };
+    if percent {
+        target = (target as f64 / 100. * lines as f64).round() as i64;
+    }
+    if number.starts_with(['+', '-']) {
+        target = current.saturating_add(target);
+    }
+    let row = target.clamp(1, lines) as usize - 1;
+    let start = text.line_start_offset(row);
+    let offset = text.offset_to_offset_utf16(start).saturating_add(column);
+    Some(
+        text.offset_utf16_to_offset(
+            offset.min(text.offset_to_offset_utf16(text.line_end_offset(row))),
+        ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Operation::*, Outcome, run};
+    use super::{Rope, line_offset};
     #[test]
-    fn unicode_and_wrap() {
-        let text = "中文 1 中";
-        for op in [Next, Prev] {
-            let Some(Outcome::Select(ranges)) = run(text, "中", "", 0..3, op).unwrap() else {
-                panic!("expected one selection");
-            };
-            assert_eq!(ranges.len(), 1);
-            assert_eq!(ranges[0], 9..12);
-        }
-        assert_eq!(
-            run(text, "中", "", 0..3, Select).unwrap(),
-            Some(Outcome::Select(vec![0..3, 9..12]))
-        );
-    }
-    #[test]
-    fn captures_and_limits() {
-        for replacement in ["$1h", "$2", "${missing}"] {
-            assert!(run("07", "(07)", replacement, 0..2, ReplaceAll).is_err());
-        }
-        assert_eq!(
-            run("07", "(?P<hour>07)", "$$${hour}h", 0..2, Replace).unwrap(),
-            Some(Outcome::Replace(0..2, "$07h".into()))
-        );
-        assert_eq!(
-            run("a1 中3", r"(\w)(\d)", "$2$1", 0..0, ReplaceAll).unwrap(),
-            Some(Outcome::ReplaceAll("1a 3中".into(), 2))
-        );
-        assert_eq!(
-            run("abc", "b", "β", 1..2, Replace).unwrap(),
-            Some(Outcome::Replace(1..2, "β".into()))
-        );
-        assert!(run("abc", "(", "", 0..0, Next).is_err());
-        assert!(run(&"x".repeat(1025), "x", "", 0..0, Select).is_err());
+    fn jump_relative_percent_and_utf16() {
+        let text = Rope::from("a\nb\n中🙂文\nd");
+        assert_eq!(line_offset(&text, 2, "+1:3"), Some(11));
+        assert_eq!(line_offset(&text, 4, "-2"), Some(0));
+        assert_eq!(line_offset(&text, 1, "50%"), Some(2));
+        assert_eq!(line_offset(&text, 4, "9999:99"), Some(text.len()));
+        assert_eq!(line_offset(&text, 0, "??"), None);
     }
 }

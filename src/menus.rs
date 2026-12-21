@@ -5,9 +5,35 @@ use component::{
     menu::{PopupMenu, PopupMenuItem as Item},
 };
 
+use gpui_kit as gpui;
+
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = runepad, no_json)]
+pub(super) struct OpenRecent(pub PathBuf);
+
+fn display_path(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    if cfg!(windows) {
+        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        return name.trim_start_matches(r"\\?\").to_string();
+    }
+    name.into_owned()
+}
+
 pub(super) fn native(layout: &Layout, cx: &App) {
     let tr = |zh: &'static str, en: &'static str| if layout.locale == "en-US" { en } else { zh };
     use MenuItem as M;
+    let mut recent = layout
+        .recent
+        .iter()
+        .map(|p| M::action(display_path(p), OpenRecent(p.clone())))
+        .collect::<Vec<_>>();
+    if !recent.is_empty() {
+        recent.push(M::separator());
+    }
+    recent.push(M::action(tr("清空记录", "Clear Recent"), ClearRecent));
     cx.set_menus([
         Menu::new("Runepad").items([
             M::action(tr("设置", "Settings"), Preferences),
@@ -17,7 +43,9 @@ pub(super) fn native(layout: &Layout, cx: &App) {
         Menu::new(tr("文件", "File")).items([
             M::action(tr("新建", "New"), New),
             M::action(tr("打开…", "Open…"), Open),
+            M::submenu(Menu::new(tr("最近打开", "Open Recent")).items(recent)),
             M::action(tr("打开文件夹…", "Open Folder…"), Folder),
+            M::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
             M::separator(),
             M::action(tr("保存", "Save"), Save),
             M::action(tr("另存为…", "Save As…"), SaveAs),
@@ -58,7 +86,6 @@ pub(super) enum Panel {
     Edit,
     View,
     Format,
-    Settings,
     Tab(usize),
 }
 
@@ -71,9 +98,12 @@ impl Workspace {
             let Ok(s) = weak.read_with(cx, |s, _| {
                 (
                     s.layout.clone(),
-                    s.tabs
-                        .get(s.layout.active)
-                        .map(|t| (t.editor.clone(), comment_style(t.doc.path.as_deref()))),
+                    s.tabs.get(s.layout.active).map(|t| {
+                        (
+                            t.editor.clone(),
+                            comment_style(t.doc.path.as_deref(), t.scratch.as_ref()),
+                        )
+                    }),
                 )
             }) else {
                 return m;
@@ -103,22 +133,15 @@ impl Workspace {
                                 for path in &recents {
                                     let p = path.clone();
                                     m = m.item(item(
-                                        path.display()
-                                            .to_string()
-                                            .trim_start_matches(r"\\?\")
-                                            .to_string(),
+                                        display_path(path),
                                         &owner,
-                                        move |s, w, cx| s.open(vec![p.clone()], w, cx),
+                                        move |s, w, cx| s.open_recent(p.clone(), w, cx),
                                     ));
                                 }
                                 m.scrollable(true).separator().item(item(
                                     clear,
                                     &owner,
-                                    |s, _, cx| {
-                                        s.layout.recent.clear();
-                                        s.schedule(cx);
-                                        cx.notify()
-                                    },
+                                    |s, _, cx| s.clear_recent(cx),
                                 ))
                             },
                         )
@@ -163,6 +186,7 @@ impl Workspace {
                     )
                     .menu(tr("查找下一个", "Find Next"), Box::new(FindNext))
                     .menu(tr("查找上一个", "Find Previous"), Box::new(FindPrevious))
+                    .menu(tr("跳转到行", "Go to Line"), Box::new(search::GoToLine))
                     .separator()
                     .menu_with_disabled(
                         tr("切换注释", "Toggle Comment"),
@@ -228,107 +252,6 @@ impl Workspace {
                     }
                     m
                 }
-                Panel::Settings => {
-                    let mut m = m;
-                    for (mode, name) in [
-                        (Mode::System, tr("跟随系统", "System")),
-                        (Mode::Light, tr("浅色", "Light")),
-                        (Mode::Dark, tr("深色", "Dark")),
-                    ] {
-                        m = m.item(
-                            item(name, &weak, move |s, w, cx| {
-                                s.layout.mode = mode;
-                                s.settings_changed(w, cx)
-                            })
-                            .checked(layout.mode == mode),
-                        );
-                    }
-                    let groups = [
-                        (
-                            tr("编辑字体", "Editor Font"),
-                            vec![
-                                "Consolas",
-                                "Cascadia Mono",
-                                "JetBrains Mono",
-                                "Fira Code",
-                                "Courier New",
-                                "Menlo",
-                                "DejaVu Sans Mono",
-                                "monospace",
-                            ],
-                            layout.font_family.clone(),
-                        ),
-                        (
-                            tr("字号", "Font Size"),
-                            vec!["12", "13", "14", "15", "16", "18", "20", "24", "28", "32"],
-                            layout.font_size.to_string(),
-                        ),
-                        (
-                            tr("语法配色", "Syntax Palette"),
-                            vec![
-                                "default",
-                                "vscode-dark",
-                                "github-light",
-                                "dracula",
-                                "nord",
-                                "tokyo-night",
-                                "xcode-light",
-                            ],
-                            layout.syntax_theme.clone(),
-                        ),
-                        (
-                            tr("缩进空格", "Indent Width"),
-                            vec!["2", "4", "8"],
-                            layout.tab_size.unwrap_or(4).to_string(),
-                        ),
-                        (
-                            tr("界面语言", "Language"),
-                            vec!["zh-CN", "en-US"],
-                            layout.locale.clone(),
-                        ),
-                    ];
-                    m = m.separator();
-                    for (i, (title, options, current)) in groups.into_iter().enumerate() {
-                        let owner = weak.clone();
-                        m = m.submenu(title, w, cx, move |mut m, _, _| {
-                            for &v in &options {
-                                let name = match v {
-                                    "zh-CN" => "简体中文",
-                                    "en-US" => "English",
-                                    _ => v,
-                                };
-                                m = m.item(
-                                    item(name, &owner, move |s, w, cx| {
-                                        match i {
-                                            0 => s.layout.font_family = v.into(),
-                                            1 => s.layout.font_size = v.parse().unwrap_or(14),
-                                            2 => s.layout.syntax_theme = v.into(),
-                                            3 => s.layout.tab_size = v.parse().ok(),
-                                            _ => s.layout.locale = v.into(),
-                                        }
-                                        s.settings_changed(w, cx)
-                                    })
-                                    .checked(current == v),
-                                );
-                            }
-                            m.scrollable(true)
-                        });
-                    }
-                    m.separator().item(item(
-                        tr("恢复外观默认值", "Reset Appearance"),
-                        &weak,
-                        |s, w, cx| {
-                            let default = Layout::default();
-                            s.layout.mode = default.mode;
-                            s.layout.font_family = default.font_family;
-                            s.layout.font_size = default.font_size;
-                            s.layout.syntax_theme = default.syntax_theme;
-                            s.layout.line_numbers = None;
-                            s.layout.tab_size = None;
-                            s.settings_changed(w, cx)
-                        },
-                    ))
-                }
                 Panel::Tab(id) => {
                     let mut m = m;
                     for (i, label) in [
@@ -372,13 +295,25 @@ impl Workspace {
         })
     }
 
-    pub(super) fn comment(&mut self, w: &mut Window, cx: &mut Cx) {
-        use input::RopeExt;
+    pub(super) fn block_comment(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.composing(cx) {
             return;
         }
         let tab = &self.tabs[self.layout.active];
-        let Some(style) = comment_style(tab.doc.path.as_deref()) else {
+        let style = match syntax_language(tab.doc.path.as_deref(), tab.scratch.as_ref()) {
+            "rust" | "javascript" | "typescript" | "tsx" | "css" => CommentStyle::Block("/*", "*/"),
+            "html" | "markdown" => CommentStyle::Block("<!--", "-->"),
+            _ => return,
+        };
+        self.transform_comments(false, |value| style.toggle(value), w, cx);
+    }
+
+    pub(super) fn comment(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        let tab = &self.tabs[self.layout.active];
+        let Some(style) = comment_style(tab.doc.path.as_deref(), tab.scratch.as_ref()) else {
             return self.warn(
                 self.tr(
                     "此文件格式不支持注释。",
@@ -388,36 +323,7 @@ impl Workspace {
                 cx,
             );
         };
-        let changed = tab.editor.update(cx, |s, cx| {
-            let selected = s.selected_range();
-            let text = s.text();
-            let first = text.offset_to_position(selected.start).line as usize;
-            let mut last = text.offset_to_position(selected.end).line as usize;
-            if last > first && text.line_start_offset(last) == selected.end {
-                last -= 1
-            }
-            let start = text.line_start_offset(first);
-            let end = text.line_end_offset(last);
-            let block = text.slice(start..end).to_string();
-            let Some(replacement) = style.toggle(&block) else {
-                return false;
-            };
-            let len = replacement.len();
-            s.set_selected_range(start..end, cx);
-            s.replace_text_in_range(None, &replacement, w, cx);
-            s.set_selected_range(start..start + len, cx);
-            true
-        });
-        if !changed {
-            self.warn(
-                self.tr(
-                    "选区含冲突的注释标记，已保留原文。",
-                    "Conflicting comment delimiters. Text left unchanged.",
-                )
-                .into(),
-                cx,
-            );
-        }
+        self.transform_comments(true, |value| style.toggle(value), w, cx);
     }
 }
 
@@ -427,15 +333,16 @@ enum CommentStyle {
     Block(&'static str, &'static str),
 }
 
-fn comment_style(path: Option<&Path>) -> Option<CommentStyle> {
+fn comment_style(path: Option<&Path>, scratch: Option<&session::Scratch>) -> Option<CommentStyle> {
     // Syntax highlighting can be disabled on large files. The extension
     // remains meaningful even when the editor's active language is text.
     use CommentStyle::*;
-    match language(path, 0) {
+    match syntax_language(path, scratch) {
         "yaml" | "python" | "toml" => Some(Line("#")),
         "javascript" | "typescript" | "tsx" | "rust" => Some(Line("//")),
         "json"
             if path
+                .or_else(|| scratch.map(|m| Path::new(&m.name)))
                 .and_then(Path::extension)
                 .is_some_and(|e| e.eq_ignore_ascii_case("jsonc")) =>
         {
@@ -508,18 +415,18 @@ mod tests {
             ("test.md", "<!-- 中文 -->"),
             ("test.HTML", "<!-- 中文 -->"),
         ] {
-            let syntax = comment_style(Some(Path::new(path))).unwrap();
+            let syntax = comment_style(Some(Path::new(path)), None).unwrap();
             assert_eq!(syntax.toggle("中文").unwrap(), expected);
             for text in ["", "  中文", "空白\n\t第二行\n"] {
                 let commented = syntax.toggle(text).unwrap();
                 assert_eq!(syntax.toggle(&commented).unwrap(), text);
             }
         }
-        assert!(comment_style(Some(Path::new("标准.JSON"))).is_none());
-        assert!(comment_style(None).is_none());
-        let css = comment_style(Some(Path::new("a.css"))).unwrap();
+        assert!(comment_style(Some(Path::new("标准.JSON")), None).is_none());
+        assert!(comment_style(None, None).is_none());
+        let css = comment_style(Some(Path::new("a.css")), None).unwrap();
         assert!(css.toggle("/* a */ b /* c */").is_none());
-        let html = comment_style(Some(Path::new("a.html"))).unwrap();
+        let html = comment_style(Some(Path::new("a.html")), None).unwrap();
         assert!(html.toggle("a --> b").is_none());
     }
 }

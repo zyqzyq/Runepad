@@ -1,6 +1,7 @@
 //! Only Runepad's two keys are consumed. Database libraries can replay logs,
 //! create locks or compact a DB, so operate on a second, disposable copy.
-use super::{Layout, read_optional, storage};
+use super::super::valid_font;
+use super::{Layout, preferences, read_optional, storage};
 use serde::Deserialize;
 use std::{
     fs,
@@ -43,20 +44,30 @@ impl Preferences {
         })
     }
 
-    pub(super) fn apply(self, layout: &mut Layout) -> Result<(), String> {
+    pub(super) fn apply(self, layout: &mut Layout) -> bool {
+        let mut damaged = false;
         if let Some(value) = self.settings {
-            let s: Settings =
-                serde_json::from_str(&value).map_err(|e| format!("{SETTINGS}: {e}"))?;
-            if let Some(css) = s.editor_font_family
-                && let Some(name) = css.split(',').next()
-            {
-                let name = name.trim().trim_matches(['"', '\'']);
-                if !name.is_empty() && name.len() < 256 && !name.contains(char::is_control) {
-                    layout.font_family = name.to_owned();
+            let (s, invalid) =
+                preferences::<Settings>(serde_json::from_str(&value).unwrap_or_default());
+            damaged |= invalid;
+            if let Some(css) = s.editor_font_family {
+                let mut fonts = css
+                    .split(',')
+                    .map(|s| s.trim().trim_matches(['"', '\'']))
+                    .filter(|name| valid_font(name));
+                if let Some(first) = fonts.next() {
+                    layout.font_family = first.to_owned();
+                    layout.font_fallbacks = fonts.take(16).map(str::to_owned).collect();
+                } else {
+                    damaged = true;
                 }
             }
             if let Some(size) = s.editor_font_size {
-                layout.font_size = size;
+                if (8..=72).contains(&size) {
+                    layout.font_size = size;
+                } else {
+                    damaged = true;
+                }
             }
             if let Some(theme) = s.editor_syntax_theme {
                 layout.syntax_theme = theme;
@@ -66,15 +77,37 @@ impl Preferences {
             }
         }
         if let Some(value) = self.recent {
-            let items: Vec<PathBuf> =
-                serde_json::from_str(&value).map_err(|e| format!("{RECENT}: {e}"))?;
+            let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&value) else {
+                return true;
+            };
             layout.recent = items
                 .into_iter()
-                .filter(|p| !p.as_os_str().is_empty())
-                .take(15)
+                .filter_map(|item| match item.as_str() {
+                    Some(path) if !path.trim().is_empty() && !path.contains('\0') => {
+                        Some(PathBuf::from(path))
+                    }
+                    _ => {
+                        damaged = true;
+                        None
+                    }
+                })
                 .collect();
         }
-        Ok(())
+        damaged
+    }
+}
+
+// Keep keys independent even when the browser stored one invalid byte string.
+// Empty JSON input is invalid and triggers the same visible migration warning.
+fn read_keys(
+    mut get: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Preferences, String> {
+    match (get(SETTINGS), get(RECENT)) {
+        (Err(e), Err(_)) => Err(e),
+        (settings, recent) => Ok(Preferences {
+            settings: settings.unwrap_or_else(|_| Some(String::new())),
+            recent: recent.unwrap_or_else(|_| Some(String::new())),
+        }),
     }
 }
 
@@ -165,7 +198,7 @@ fn read_chromium(dir: &Path) -> Result<Preferences, String> {
     };
     let mut db = rusty_leveldb::DB::open(dir, opts).map_err(|e| e.to_string())?;
     let snapshot = db.get_snapshot();
-    let mut get = |name: &str| -> Result<Option<String>, String> {
+    let get = |name: &str| -> Result<Option<String>, String> {
         for origin in ["http://tauri.localhost", "https://tauri.localhost"] {
             let key = format!("_{origin}\0\x01{name}");
             if let Some(bytes) = db
@@ -181,10 +214,7 @@ fn read_chromium(dir: &Path) -> Result<Preferences, String> {
         }
         Ok(None)
     };
-    Ok(Preferences {
-        settings: get(SETTINGS)?,
-        recent: get(RECENT)?,
-    })
+    read_keys(get)
 }
 
 #[cfg(not(windows))]
@@ -264,8 +294,5 @@ pub(super) fn read(db: &Path, backup: &Path) -> Result<Preferences, String> {
             _ => Err(format!("Invalid WebKit value: {key}")),
         }
     };
-    Ok(Preferences {
-        settings: get(SETTINGS)?,
-        recent: get(RECENT)?,
-    })
+    read_keys(get)
 }

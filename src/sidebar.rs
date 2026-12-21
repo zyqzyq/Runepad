@@ -40,13 +40,15 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
     for e in fs::read_dir(dir).map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
         let Ok(kind) = e.file_type() else { continue };
-        if !kind.is_file() && !kind.is_dir() {
+        if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
             continue;
         }
         entries.push(Entry {
             path: e.path(),
             name: e.file_name().to_string_lossy().into_owned(),
-            dir: kind.is_dir(),
+            // The old tree exposed links as leaf entries. Do not auto-expand
+            // a target outside the root or follow cycles during restoration.
+            dir: kind.is_dir() && !kind.is_symlink(),
         });
     }
     entries.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
@@ -229,7 +231,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn sidebar(&self, cx: &mut Cx) -> impl IntoElement {
+    pub(super) fn sidebar(&self, width: Pixels, cx: &mut Cx) -> impl IntoElement {
         let palette = ui::Palette::new(cx);
         let handle = div()
             .id("sidebar-resize")
@@ -253,8 +255,10 @@ impl Workspace {
                 }),
             );
         let mut panel = v_flex()
+            .id("explorer-panel")
             .relative()
-            .w(px(self.layout.sidebar_width.clamp(180, 420) as f32))
+            .w(px(self.layout.sidebar_width.clamp(180, 420) as f32)
+                .min((width - px(240.)).max(px(140.))))
             .h_full()
             .flex_shrink_0()
             .bg(palette.chrome)
@@ -312,6 +316,8 @@ impl Workspace {
         );
         let weak = cx.weak_entity();
         panel
+            .role(Role::Tree)
+            .aria_label(self.tr("资源管理器", "Explorer"))
             .child(
                 uniform_list("file-tree", self.tree.rows.len(), move |range, _, cx| {
                     weak.update(cx, |this, cx| {
@@ -333,7 +339,15 @@ impl Workspace {
                                 };
                                 Some(
                                     h_flex()
-                                        .id(("entry", i))
+                                        .id(SharedString::from(format!("entry:{}", path.display())))
+                                        .role(Role::TreeItem)
+                                        .aria_label(entry.name.clone())
+                                        .aria_selected(selected)
+                                        .aria_level(*depth + 1)
+                                        .when(dir, |el| el.aria_expanded(is_open))
+                                        .focusable()
+                                        .tab_stop(true)
+                                        .focus_visible(move |s| s.bg(palette.selected))
                                         .h(px(27.))
                                         .pl(px(10. + *depth as f32 * 14.))
                                         .pr_2()
@@ -384,6 +398,17 @@ impl Workspace {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    #[cfg(unix)]
+    fn links_are_listed_without_descending_through_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::os::unix::fs::symlink(root, root.join("back")).unwrap();
+        let entries = read(root).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].dir);
+    }
 
     #[test]
     fn only_open_visible_folders_are_watched() {

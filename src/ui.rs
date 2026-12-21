@@ -1,7 +1,6 @@
 use super::*;
 use crate::menus::Panel;
-use component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
-use component::popover::Popover;
+use component::menu::{ContextMenuExt, DropdownMenu};
 use component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -30,6 +29,8 @@ gpui_kit::actions!(
         ResetZoom,
         Quit,
         Preferences,
+        ClearRecent,
+        CloseFolder,
         FindNext,
         FindPrevious
     ]
@@ -63,7 +64,8 @@ pub(super) fn bind(cx: &mut App) {
         primary!("=", &ZoomIn),
         primary!("-", &ZoomOut),
         primary!("0", &ResetZoom),
-        primary!("shift-l", &Appearance),
+        primary!("shift-alt-l", &Appearance),
+        primary!("f", &component::input::Search),
         primary!(",", &Preferences),
         primary!("g", &FindNext),
         primary!("shift-g", &FindPrevious),
@@ -119,7 +121,7 @@ pub(super) fn tool(id: &'static str, glyph: &'static str, hint: &'static str) ->
 }
 
 pub(super) fn file_icon(path: &Path) -> &'static str {
-    match language(Some(path), 0) {
+    match language(Some(path)) {
         "text" | "markdown" => "file-text",
         "json" | "toml" | "yaml" => "braces",
         _ => "file-code",
@@ -162,82 +164,18 @@ impl Workspace {
         cx.notify();
     }
 
-    fn find(&mut self, replace: bool, cx: &mut Cx) {
-        self.tabs[self.layout.active]
-            .editor
-            .update(cx, |s, cx| s.open_search(replace, cx));
-    }
-
-    fn find_match(&mut self, forward: bool, cx: &mut Cx) {
-        if self.composing(cx) {
-            return;
-        }
-        self.tabs[self.layout.active]
-            .editor
-            .update(cx, |state, cx| {
-                let session = state.search_session();
-                if session.query.is_empty() {
-                    state.open_search(false, cx);
-                    return;
-                }
-                let open = session.open;
-                let found = if forward {
-                    state.next_search_match(cx)
-                } else {
-                    state.previous_search_match(cx)
-                };
-                if !open && let Some(range) = found {
-                    state.set_selected_range(range, cx);
-                }
-                cx.notify();
-            });
-    }
-
-    // The gear and keyboard shortcut share the same menu and dismissal path.
-    // Keep its entity only while open so the next invocation rebuilds checks.
-    fn settings_button(&self, visible: Entity<bool>, cx: &Cx) -> Popover {
-        let build = self.menu(Panel::Settings, cx);
-        Popover::new("settings-popup")
-            .appearance(false)
-            .overlay_closable(false)
-            .anchor(Anchor::TopRight)
-            .trigger(tool("settings", "settings-2", self.tr("设置", "Settings")))
-            .open(*visible.read(cx))
-            .on_open_change(move |open, _, cx| {
-                visible.update(cx, |shown, cx| {
-                    *shown = *open;
-                    cx.notify();
-                });
-            })
-            .content(move |_, w, cx| {
-                let popover = cx.weak_entity();
-                let retained = w.use_keyed_state("settings-choices", cx, |w, cx| {
-                    let menu = PopupMenu::build(w, cx, &build);
-                    w.subscribe(&menu, cx, move |_, _: &DismissEvent, w, cx| {
-                        let _ = popover.update(cx, |state, cx| state.dismiss(w, cx));
-                    })
-                    .detach();
-                    let focus = menu.focus_handle(cx);
-                    w.defer(cx, move |w, cx| focus.focus(w, cx));
-                    menu
-                });
-                retained.read(cx).clone()
-            })
-    }
-
-    fn title_bar(
-        &self,
-        compact: bool,
-        p: Palette,
-        settings: Entity<bool>,
-        cx: &mut Cx,
-    ) -> impl IntoElement {
+    fn title_bar(&self, width: Pixels, p: Palette, cx: &mut Cx) -> impl IntoElement {
+        let compact = width < px(865.);
+        let narrow = width < px(660.);
         let glyph = match self.layout.mode {
             Mode::System => "monitor",
             Mode::Light => "sun",
             Mode::Dark => "moon",
         };
-        let hint = self.tr("切换主题  Ctrl+Shift+L", "Switch Theme  Ctrl+Shift+L");
+        let hint = self.tr(
+            "切换主题  Ctrl+Alt+Shift+L",
+            "Switch Theme  Ctrl+Alt+Shift+L",
+        );
         let menu = |id: &'static str, label: &'static str, panel| {
             Button::new(id)
                 .ghost()
@@ -247,6 +185,7 @@ impl Workspace {
         };
         TitleBar::new()
             .on_close_window(cx.listener(|s, _, w, cx| {
+                s.record_bounds(w);
                 if s.flush(cx) {
                     w.remove_window()
                 }
@@ -260,14 +199,16 @@ impl Workspace {
                     .flex_1()
                     .gap_1()
                     .pr_3()
-                    .child(icon("notebook-pen").size(px(19.)).text_color(p.accent))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .mr_2()
-                            .child("Runepad"),
-                    )
+                    .when(!narrow, |bar| {
+                        bar.child(icon("notebook-pen").size(px(19.)).text_color(p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .mr_2()
+                                    .child("Runepad"),
+                            )
+                    })
                     .child(menu("file", self.tr("文件", "File"), Panel::File))
                     .child(menu("edit", self.tr("编辑", "Edit"), Panel::Edit))
                     .child(menu("view", self.tr("视图", "View"), Panel::View))
@@ -298,7 +239,9 @@ impl Workspace {
                             )
                             .child(
                                 tool("find", "search", self.tr("查找  Ctrl+F", "Find  Ctrl+F"))
-                                    .on_click(cx.listener(|s, _, _, cx| s.find(false, cx))),
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.find(false, false, false, w, cx)
+                                    })),
                             )
                             .child(
                                 tool(
@@ -306,110 +249,121 @@ impl Workspace {
                                     "replace",
                                     self.tr("替换  Ctrl+R", "Replace  Ctrl+R"),
                                 )
-                                .on_click(cx.listener(|s, _, _, cx| s.find(true, cx))),
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.find(true, false, false, w, cx)),
+                                ),
                             )
                     })
                     .child(div().flex_1())
-                    .child(self.settings_button(settings, cx))
                     .child(
-                        tool(
-                            "wrap",
-                            "text-wrap",
-                            self.tr("自动换行  Alt+Z", "Wrap  Alt+Z"),
-                        )
-                        .on_click(cx.listener(|s, _, w, cx| s.toggle_wrap(w, cx))),
+                        tool("settings", "settings-2", self.tr("设置", "Settings"))
+                            .on_click(cx.listener(|s, _, w, cx| s.settings_dialog(w, cx))),
                     )
-                    .child(
-                        tool("mode", glyph, hint)
-                            .on_click(cx.listener(|s, _, w, cx| s.cycle_theme(w, cx))),
-                    ),
+                    .when(!narrow, |bar| {
+                        bar.child(
+                            tool(
+                                "wrap",
+                                "text-wrap",
+                                self.tr("自动换行  Alt+Z", "Wrap  Alt+Z"),
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle_wrap(w, cx))),
+                        )
+                        .child(
+                            tool("mode", glyph, hint)
+                                .on_click(cx.listener(|s, _, w, cx| s.cycle_theme(w, cx))),
+                        )
+                    }),
             )
     }
 
     fn tabs(&self, p: Palette, cx: &mut Cx) -> impl IntoElement {
         let background = cx.theme().background;
-        let strip = h_flex()
-            .id("tabs")
-            .track_scroll(&self.tab_scroll)
-            .overflow_x_scroll()
-            .h_full()
-            .min_w_0()
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                let active = i == self.layout.active;
-                let id = tab.id;
-                let name = if tab.doc.path.is_none() {
-                    format!("{} {}", self.tr("未命名", "Untitled"), id)
-                } else {
-                    tab.name()
-                };
-                let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
-                h_flex()
-                    .id(("tab", tab.id))
-                    .h_full()
-                    .flex_shrink_0()
-                    .px_3()
-                    .gap_2()
-                    .cursor_pointer()
-                    .border_r_1()
-                    .border_color(p.rule)
-                    .when(active, |el| el.bg(background))
-                    .when(!active, |el| {
-                        el.text_color(p.sub).hover(move |el| el.bg(p.hover))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.activate(i, w, cx)))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |s, _, w, cx| s.request_close(i, w, cx)),
-                    )
-                    .on_drag(DraggedTab(id, name.clone()), |value, _, _, cx| {
-                        cx.new(|_| value.clone())
-                    })
-                    .drag_over::<DraggedTab>(move |el, _, _, _| el.bg(p.selected))
-                    .on_drop(cx.listener(move |s, drag: &DraggedTab, w, cx| {
-                        if s.composing(cx) {
-                            return;
-                        }
-                        if let (Some(from), Some(to)) = (
-                            s.tabs.iter().position(|t| t.id == drag.0),
-                            s.tabs.iter().position(|t| t.id == id),
-                        ) {
-                            let moved = s.tabs.remove(from);
-                            s.tabs.insert(to, moved);
-                            s.activate(to, w, cx);
-                        }
-                    }))
-                    .child(icon(file_icon(path)).text_color(file_color(path, p)))
-                    .child(div().max_w(px(186.)).truncate().child(name))
-                    .when(tab.dirty, |el| {
-                        el.child(div().size(px(6.)).rounded_full().bg(p.accent))
-                    })
-                    .child(
-                        h_flex()
-                            .id(("close", tab.id))
-                            .size(px(18.))
-                            .rounded_sm()
-                            .justify_center()
-                            .text_color(p.sub)
-                            .hover(move |el| el.bg(p.rule))
-                            .child(icon("x").size(px(13.)))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                cx.stop_propagation();
-                                s.request_close(i, w, cx)
-                            })),
-                    )
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(2.))
-                                .bg(p.accent),
+        let strip =
+            h_flex()
+                .id("tabs")
+                .role(Role::TabList)
+                .aria_label(self.tr("打开的文档", "Open documents"))
+                .track_scroll(&self.tab_scroll)
+                .overflow_x_scroll()
+                .h_full()
+                .min_w_0()
+                .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                    let active = i == self.layout.active;
+                    let id = tab.id;
+                    let name = tab.name();
+                    let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
+                    h_flex()
+                        .id(("tab", tab.id))
+                        .role(Role::Tab)
+                        .aria_label(if tab.dirty {
+                            format!("{} · {}", name, self.tr("未保存", "Modified"))
+                        } else {
+                            name.clone()
+                        })
+                        .aria_selected(active)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |s| s.bg(p.selected))
+                        .h_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .cursor_pointer()
+                        .border_r_1()
+                        .border_color(p.rule)
+                        .when(active, |el| el.bg(background))
+                        .when(!active, |el| {
+                            el.text_color(p.sub).hover(move |el| el.bg(p.hover))
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| s.activate(i, w, cx)))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |s, _, w, cx| s.request_close(i, w, cx)),
                         )
-                    })
-                    .context_menu(self.menu(Panel::Tab(id), cx))
-            }));
+                        .on_drag(DraggedTab(id, name.clone()), |value, _, _, cx| {
+                            cx.new(|_| value.clone())
+                        })
+                        .drag_over::<DraggedTab>(move |el, _, _, _| el.bg(p.selected))
+                        .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| {
+                            s.reorder_tab(drag.0, id, cx)
+                        }))
+                        .child(icon(file_icon(path)).text_color(file_color(path, p)))
+                        .child(div().max_w(px(186.)).truncate().child(name))
+                        .when(tab.dirty, |el| {
+                            el.child(div().size(px(6.)).rounded_full().bg(p.accent))
+                        })
+                        .child(
+                            h_flex()
+                                .id(("close", tab.id))
+                                .role(Role::Button)
+                                .aria_label(format!("{} {}", self.tr("关闭", "Close"), tab.name()))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(move |s| s.bg(p.rule))
+                                .size(px(18.))
+                                .rounded_sm()
+                                .justify_center()
+                                .text_color(p.sub)
+                                .hover(move |el| el.bg(p.rule))
+                                .child(icon("x").size(px(13.)))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.request_close(i, w, cx)
+                                })),
+                        )
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(p.accent),
+                            )
+                        })
+                        .context_menu(self.menu(Panel::Tab(id), cx))
+                }));
         h_flex()
             .h(px(39.))
             .flex_shrink_0()
@@ -428,15 +382,42 @@ impl Workspace {
                     tool(
                         "previous",
                         "chevron-left",
-                        self.tr("上一标签", "Previous Tab"),
+                        self.tr("向左滚动", "Scroll Left"),
                     )
-                    .on_click(cx.listener(|s, _, w, cx| s.step(false, w, cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(false, cx))),
                 )
                 .child(
-                    tool("next", "chevron-right", self.tr("下一标签", "Next Tab"))
-                        .on_click(cx.listener(|s, _, w, cx| s.step(true, w, cx))),
+                    tool("next", "chevron-right", self.tr("向右滚动", "Scroll Right"))
+                        .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(true, cx))),
                 )
             })
+    }
+
+    fn scroll_tabs(&self, forward: bool, cx: &mut Cx) {
+        let amount = (self.tab_scroll.bounds().size.width * 0.7).max(px(160.));
+        let mut offset = self.tab_scroll.offset();
+        offset.x = (offset.x + if forward { -amount } else { amount })
+            .clamp(-self.tab_scroll.max_offset().x, px(0.));
+        self.tab_scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    pub(super) fn reorder_tab(&mut self, source: usize, target: usize, cx: &mut Cx) {
+        if source == target || self.composing(cx) {
+            return;
+        }
+        if let (Some(from), Some(to)) = (
+            self.tabs.iter().position(|t| t.id == source),
+            self.tabs.iter().position(|t| t.id == target),
+        ) {
+            let active = self.tabs[self.layout.active].id;
+            let moved = self.tabs.remove(from);
+            self.tabs.insert(to, moved);
+            self.layout.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(to);
+            self.tab_scroll.scroll_to_item(to);
+            self.schedule(cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn step(&mut self, forward: bool, w: &mut Window, cx: &mut Cx) {
@@ -452,7 +433,7 @@ impl Workspace {
         let t = &self.tabs[self.layout.active];
         let state = t.editor.read(cx);
         let pos = state.cursor_position();
-        let big = state.text().len() >= LARGE && state.language_name().as_ref() == "text";
+        let big = t.doc.large_on_disk || state.text().len() >= LARGE;
         let words = t
             .words
             .map(|n| format!("{n} {}", self.tr("词", "words")))
@@ -467,6 +448,8 @@ impl Workspace {
             self.tr("新文档", "New")
         };
         h_flex()
+            .id("editor-status")
+            .overflow_x_scroll()
             .flex_shrink_0()
             .h(px(27.))
             .border_t_1()
@@ -529,95 +512,138 @@ impl Render for Workspace {
         let editor = component::input::Editor::new(&tab.editor)
             .bordered(false)
             .appearance(false)
-            .font_family(self.layout.font_family.clone())
+            .font_family(self.editor_font.clone())
             .text_size(px(self.layout.font_size as f32))
             .px_2()
             .py_2()
             .h(relative(1.))
             .aria_label(self.tr("编辑区", "Editor"));
-        let settings = w.use_keyed_state("settings-visible", cx, |_, _| false);
-        let visible = settings.clone();
-        root.key_context("Runepad")
-            .on_action(cx.listener(|s, _: &crate::search::RegexFind, w, cx| s.show_regex(w, cx)))
-            .on_action(
-                cx.listener(|s, _: &crate::search::SelectMatches, w, cx| s.select_matches(w, cx)),
-            )
-            .on_action(move |_: &Preferences, _, cx| {
-                visible.update(cx, |open, cx| {
-                    *open = true;
-                    cx.notify();
-                });
+        let body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(self.store().is_some(), |el| el.child(self.tabs(p, cx)))
+            .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
+                el.child(self.search_bar(panel, cx))
             })
-            .on_action(cx.listener(|s, _: &FindNext, _, cx| s.find_match(true, cx)))
-            .on_action(cx.listener(|s, _: &FindPrevious, _, cx| s.find_match(false, cx)))
-            .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
-            .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
-            .on_action(cx.listener(|s, _: &Folder, w, cx| s.pick_folder(w, cx)))
-            .on_action(
-                cx.listener(|s, _: &Save, w, cx| s.save(s.layout.active, false, false, w, cx)),
-            )
-            .on_action(
-                cx.listener(|s, _: &SaveAs, w, cx| s.save(s.layout.active, true, false, w, cx)),
-            )
-            .on_action(cx.listener(|s, _: &Close, w, cx| s.request_close(s.layout.active, w, cx)))
-            .on_action(cx.listener(|s, _: &NextTab, w, cx| s.step(true, w, cx)))
-            .on_action(cx.listener(|s, _: &PrevTab, w, cx| s.step(false, w, cx)))
-            .on_action(cx.listener(|s, _: &Sidebar, _, cx| s.toggle_sidebar(cx)))
+            .when_some(self.notice.clone(), |el, msg| {
+                el.child(
+                    h_flex()
+                        .bg(p.selected)
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .child(icon("circle-alert"))
+                        .child(
+                            div()
+                                .id("notice-text")
+                                .min_w_0()
+                                .flex_1()
+                                .max_h(px(124.))
+                                .overflow_scroll()
+                                .child(msg),
+                        )
+                        .child(
+                            tool("dismiss", "x", self.tr("关闭提示", "Dismiss")).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.notice = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .key_context("RunepadBody")
+                    .min_h_0()
+                    .flex_1()
+                    .child(editor),
+            );
+        let root = self
+            .search_keys(root.key_context("Runepad"), cx)
+            .on_action(cx.listener(|s, _: &Preferences, w, cx| s.settings_dialog(w, cx)))
             .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))
             .on_action(cx.listener(|s, _: &Appearance, w, cx| s.cycle_theme(w, cx)))
-            .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
             .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
             .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
             .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
-            .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)))
-            .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                if s.flush(cx) {
-                    w.remove_window()
-                }
-            }))
-            .on_drop(
-                cx.listener(|s, paths: &ExternalPaths, w, cx| {
-                    s.open(paths.paths().to_vec(), w, cx)
-                }),
-            )
-            .child(self.title_bar(w.viewport_size().width < px(865.), p, settings, cx))
-            .child(
-                h_flex()
-                    .min_h_0()
-                    .flex_1()
-                    .w_full()
-                    .when(!self.layout.collapsed, |el| el.child(self.sidebar(cx)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.tabs(p, cx))
-                            .when_some(self.regex.as_ref(), |el, panel| {
-                                el.child(self.regex_bar(panel, cx))
-                            })
-                            .when_some(self.notice.clone(), |el, msg| {
-                                el.child(
-                                    h_flex()
-                                        .bg(p.selected)
-                                        .px_3()
-                                        .py_1()
-                                        .gap_2()
-                                        .child(icon("circle-alert"))
-                                        .child(div().flex_1().child(msg))
-                                        .child(
-                                            tool("dismiss", "x", self.tr("关闭提示", "Dismiss"))
-                                                .on_click(cx.listener(|s, _, _, cx| {
-                                                    s.notice = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            })
-                            .child(div().min_h_0().flex_1().child(editor)),
-                    ),
-            )
-            .child(self.status(p, cx))
+            .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)));
+        // Bind only editor actions and explicit single-target save/close.
+        // Regular file actions, recent menus, tab commands and drops stay below.
+        #[cfg(windows)]
+        if self.store().is_none() {
+            return root
+                .on_action(cx.listener(|s, _: &Save, w, cx| s.save_restricted(w, cx)))
+                .on_action(cx.listener(|s, _: &Close, w, cx| s.close_restricted(w, cx)))
+                .on_action(cx.listener(|s, _: &Quit, w, cx| s.close_restricted(w, cx)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .child(
+                            tool("save", "save", self.tr("保存  Ctrl+S", "Save  Ctrl+S"))
+                                .on_click(cx.listener(|s, _, w, cx| s.save_restricted(w, cx))),
+                        )
+                        .child(
+                            Button::new("edit")
+                                .ghost()
+                                .small()
+                                .label(self.tr("编辑", "Edit"))
+                                .dropdown_menu(self.menu(Panel::Edit, cx)),
+                        )
+                        .child(
+                            tool(
+                                "settings",
+                                "settings-2",
+                                self.tr("临时设置", "Temporary Settings"),
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.settings_dialog(w, cx))),
+                        )
+                        .child(self.tr(
+                            "管理员 · 仅限原目标",
+                            "Administrator · Original destination only",
+                        )),
+                )
+                .child(body)
+                .child(self.status(p, cx));
+        }
+        root.on_action(
+            cx.listener(|s, a: &menus::OpenRecent, w, cx| s.open_recent(a.0.clone(), w, cx)),
+        )
+        .on_action(cx.listener(|s, _: &ClearRecent, _, cx| s.clear_recent(cx)))
+        .on_action(cx.listener(|s, _: &CloseFolder, _, cx| s.close_folder(cx)))
+        .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
+        .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
+        .on_action(cx.listener(|s, _: &Folder, w, cx| s.pick_folder(w, cx)))
+        .on_action(cx.listener(|s, _: &Save, w, cx| s.save(s.layout.active, false, false, w, cx)))
+        .on_action(cx.listener(|s, _: &SaveAs, w, cx| s.save(s.layout.active, true, false, w, cx)))
+        .on_action(cx.listener(|s, _: &Close, w, cx| s.request_close(s.layout.active, w, cx)))
+        .on_action(cx.listener(|s, _: &NextTab, w, cx| s.step(true, w, cx)))
+        .on_action(cx.listener(|s, _: &PrevTab, w, cx| s.step(false, w, cx)))
+        .on_action(cx.listener(|s, _: &Sidebar, _, cx| s.toggle_sidebar(cx)))
+        .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
+        .on_action(cx.listener(|s, _: &Quit, w, cx| {
+            s.record_bounds(w);
+            if s.flush(cx) {
+                w.remove_window()
+            }
+        }))
+        .on_drop(
+            cx.listener(|s, paths: &ExternalPaths, w, cx| s.open(paths.paths().to_vec(), w, cx)),
+        )
+        .child(self.title_bar(w.viewport_size().width, p, cx))
+        .child(
+            h_flex()
+                .min_h_0()
+                .flex_1()
+                .w_full()
+                .when(!self.layout.collapsed, |el| {
+                    el.child(self.sidebar(w.viewport_size().width, cx))
+                })
+                .child(body),
+        )
+        .child(self.status(p, cx))
     }
 }
 

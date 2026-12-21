@@ -77,31 +77,37 @@ function Confirm-Drafts($State) {
     Assert-Workflow ($null -ne $State.tabs[1].draft -and $State.tabs[1].draft -ceq '' -and
         $State.tabs[1].doc.eol -ceq 'CRLF' -and $State.tabs[1].doc.fingerprint -cmatch '^[0-9a-f]{64}$') 'Intentionally empty draft and verified file identity recovered'
     Assert-Workflow ($State.tabs[2].draft -ceq $updated -and $State.tabs[2].doc.encoding -ceq 'UTF-16 LE') 'Deleted file retained as a draft with reloaded content'
+    Assert-Workflow ($State.tabs[3].draft -ceq 'v0.6.4 draft' -and $null -eq $State.tabs[3].doc.fingerprint) 'Timestamp-only legacy draft retained without a write permit'
 }
 
 $original = Join-Path $files '清空草稿.txt'
+$unverified = Join-Path $files '旧版本地稿.txt'
 $watched = Join-Path $files '被监听文件.txt'
 $first = Join-Path $files '转发 A.txt'
 $second = Join-Path $files '转发 B.md'
 $last = Join-Path $files '重启后.txt'
 $draft = "中文草稿🌲`n第二行"
 $updated = "外部修订📝`n最后一行"
-foreach ($path in $original,$watched,$first,$second,$last) { [IO.File]::WriteAllText($path,'original') }
+foreach ($path in $original,$unverified,$first,$second,$last) { [IO.File]::WriteAllText($path,'original') }
+[IO.File]::WriteAllBytes($watched, [byte[]](0x63,0x61,0x66,0xe9))
 $originalHash = (Get-FileHash -LiteralPath $original).Hash
 $seed = @{
     version = 2
-    activeIndex = 2
+    activeIndex = 3
+    windowState = @{ x = 40; y = 40; width = 920; height = 610; maximized = $true }
     theme = 'dark'
     sidebarWidth = 276
     tabs = @(
         @{ isNew = $true; isDirty = $true; content = $draft; encoding = 'UTF-16 BE'; lineEnding = 'LF' }
         @{ filepath = $original; isDirty = $true; content = ''; encoding = 'UTF-8'; lineEnding = 'CRLF'; diskFingerprint = $originalHash.ToLowerInvariant() }
-        @{ filepath = $watched; isDirty = $false; encoding = 'UTF-8'; lineEnding = 'LF' }
+        @{ filepath = $watched; isDirty = $false; encoding = 'Windows-1252'; lineEnding = 'LF' }
+        @{ filepath = $unverified; isDirty = $true; content = 'v0.6.4 draft'; encoding = 'UTF-8'; lineEnding = 'LF'
+           diskModifiedMs = ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc($unverified)).ToUnixTimeMilliseconds() }
     )
 }
 $preferences = @{
     'runepad:settings' = @{ editorFontSize = 17; editorFontFamily = 'Consolas'; locale = 'en-US'; editorSyntaxTheme = 'nord' }
-    'runepad:recent-files' = @($original)
+    'runepad:recent-files' = @($null, $original, $original, 42)
 }
 $legacyHashes = @{}
 foreach ($entry in @{
@@ -116,25 +122,33 @@ foreach ($entry in @{
 
 try {
     $leader = Start-IsolatedRunepad
-    $initial = Wait-RunepadState $leader 'v2 primary imported and three editors opened' {
+    $initial = Wait-RunepadState $leader 'v2 primary imported with a timestamp-only draft active and no spurious conflict dialog' {
         param($s,$title)
-        $title.Contains([IO.Path]::GetFileName($watched)) -and $s.tabs.Count -eq 3 -and
-            $s.layout.active -eq 2 -and $null -ne $s.tabs[2].doc.fingerprint
+        $title.Contains([IO.Path]::GetFileName($unverified)) -and $s.tabs.Count -eq 4 -and
+            $s.layout.active -eq 3 -and $null -ne $s.tabs[2].doc.fingerprint
     }
     Assert-Workflow ($initial.layout.mode -ceq 'Dark' -and $initial.layout.sidebar_width -eq 276 -and
         $initial.layout.locale -ceq 'en-US' -and $initial.layout.font_size -eq 17 -and
-        $initial.layout.syntax_theme -ceq 'nord' -and $initial.layout.recent[0] -ceq $original) 'Legacy settings and recent files imported'
+        $initial.layout.syntax_theme -ceq 'nord' -and $initial.layout.recent.Count -eq 1 -and
+        $initial.layout.recent[0] -ceq $original) 'Legacy settings imported despite malformed recent entries'
+    Assert-Workflow ($initial.layout.window.maximized -and !$initial.layout.window.physical) 'Maximized legacy window restored in logical coordinates'
     $sender = Start-IsolatedRunepad -Paths @('--open-with-runepad',$first,$second,$second)
     Assert-Workflow ($sender.WaitForExit(18000) -and $sender.ExitCode -eq 0) 'Forwarding process exited successfully'
     $null = Wait-RunepadState $leader 'Unicode paths with spaces forwarded, deduplicated and activated in original window' {
         param($s,$title)
-        $s.tabs.Count -eq 5 -and $s.layout.active -eq 4 -and
-            $s.tabs[3].doc.path.EndsWith($first) -and $s.tabs[4].doc.path.EndsWith($second) -and
+        $s.tabs.Count -eq 6 -and $s.layout.active -eq 5 -and
+            $s.tabs[4].doc.path.EndsWith($first) -and $s.tabs[5].doc.path.EndsWith($second) -and
             $title.Contains([IO.Path]::GetFileName($second))
     }
 
     # An atomic replacement must update a non-active tab without user input.
     $replacement = Join-Path $files 'replacement.tmp'
+    [IO.File]::WriteAllText($replacement,"`e[32m中文日志`e[0m")
+    [IO.File]::Move($replacement,$watched,$true)
+    $null = Wait-RunepadState $leader 'Windows-1252 to BOM-less UTF-8 ANSI log re-detected on external replace' {
+        param($s)
+        $s.tabs[2].doc.encoding -ceq 'UTF-8' -and $null -eq $s.tabs[2].draft
+    }
     [IO.File]::WriteAllText($replacement,$updated.Replace("`n","`r`n"),[Text.Encoding]::Unicode)
     [IO.File]::Move($replacement,$watched,$true)
     $null = Wait-RunepadState $leader 'External replacement reloaded with new encoding, EOL and fingerprint' {
@@ -158,14 +172,15 @@ try {
     Confirm-Drafts ([IO.File]::ReadAllText($session) | ConvertFrom-Json)
 
     $restart = Start-IsolatedRunepad -Paths @($last)
-    $null = Wait-RunepadState $restart 'Restart restored the session and opened a sixth document' {
+    $null = Wait-RunepadState $restart 'Restart restored the session and opened a seventh document' {
         param($s,$title)
-        $title.Contains([IO.Path]::GetFileName($last)) -and $s.tabs.Count -eq 6 -and
-            $s.layout.active -eq 5 -and $s.tabs[5].doc.path.EndsWith($last)
+        $title.Contains([IO.Path]::GetFileName($last)) -and $s.tabs.Count -eq 7 -and
+            $s.layout.active -eq 6 -and $s.tabs[6].doc.path.EndsWith($last)
     }
     Close-IsolatedRunepad $restart
     Confirm-Drafts ([IO.File]::ReadAllText($session) | ConvertFrom-Json)
-    Assert-Workflow ((Get-FileHash -LiteralPath $original).Hash -eq $originalHash -and ![IO.File]::Exists($watched)) 'Neither draft was written to its original path'
+    Assert-Workflow ((Get-FileHash -LiteralPath $original).Hash -eq $originalHash -and
+        [IO.File]::ReadAllText($unverified) -ceq 'original' -and ![IO.File]::Exists($watched)) 'No draft was written to its original path'
     $backups = @(Get-ChildItem -LiteralPath (Join-Path $profileDir 'legacy-backups') -Directory)
     Assert-Workflow ($backups.Count -eq 1) 'Legacy data imported exactly once'
     foreach ($name in $legacyHashes.Keys) {

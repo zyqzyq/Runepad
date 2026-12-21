@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -15,7 +15,23 @@ pub use encoding::ENCODINGS;
 use encoding::encode_file_content as encode;
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || same_file::is_same_file(a, b).unwrap_or(false)
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // Opening an untrusted path for an identity check could wait for a
+        // FIFO writer. stat follows symlinks and also identifies hard links.
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) else {
+            return false;
+        };
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 /// A legacy draft can only inherit a write permit when the exact original
@@ -35,6 +51,10 @@ const CONFLICT: &str = "File changed or disappeared on disk. Save As to a differ
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
+    /// Derived from the actual bytes at read/write or from metadata on draft
+    /// recovery. This hint never authorizes a write and is not persisted.
+    #[serde(skip)]
+    pub large_on_disk: bool,
     pub path: Option<PathBuf>,
     pub encoding: String,
     pub eol: String,
@@ -45,6 +65,7 @@ pub struct Document {
 impl Default for Document {
     fn default() -> Self {
         Self {
+            large_on_disk: false,
             path: None,
             encoding: "UTF-8".into(),
             eol: "LF".into(),
@@ -85,7 +106,9 @@ fn fingerprint(bytes: &[u8]) -> String {
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
-    if text.bytes().any(|b| matches!(b, 0..=8 | 11 | 14..=31)) {
+    // Console logs contain ANSI escape sequences, bell-terminated OSC
+    // titles and backspace progress indicators. Keep these as literal text.
+    if text.bytes().any(|b| matches!(b, 0..=6 | 14..=26 | 28..=31)) {
         return Err("Binary data or unsupported control characters.".into());
     }
 
@@ -100,6 +123,36 @@ pub fn read_as(path: &Path, label: Option<&str>) -> Result<(Document, String), S
     let path = canonical(path)?;
     let bytes = read_bytes(&path)?;
     decode(&path, &bytes, label)
+}
+
+/// A saved encoding belongs to a particular version of the file. Keep a
+/// manual override for those exact bytes, but re-detect external rewrites
+/// just as we would on first open. A permissive single-byte decoder can
+/// otherwise silently reinterpret an entirely valid UTF-8 replacement.
+pub fn restore_clean(old: &Document) -> Result<(Document, String), String> {
+    let path = canonical(old.path.as_deref().ok_or("Missing path.")?)?;
+    let bytes = read_bytes(&path)?;
+    if old
+        .fingerprint
+        .as_ref()
+        .is_some_and(|hash| *hash == fingerprint(&bytes))
+    {
+        decode(&path, &bytes, Some(&old.encoding)).or_else(|_| decode(&path, &bytes, None))
+    } else {
+        decode_changed(&path, &bytes, &old.encoding)
+    }
+}
+
+fn decode_changed(path: &Path, bytes: &[u8], previous: &str) -> Result<(Document, String), String> {
+    // BOM-less UTF-16 is only supported via explicit selection. If auto
+    // detection rejects the new bytes, try the user's last choice.
+    decode(path, bytes, None).or_else(|error| {
+        if previous.ends_with("(no BOM)") {
+            decode(path, bytes, Some(previous))
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Watchers also report our own saves, often multiple times. Check the
@@ -117,9 +170,7 @@ pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String
     {
         return Ok(None);
     }
-    decode(path, &bytes, Some(&old.encoding))
-        .or_else(|_| decode(path, &bytes, None))
-        .map(Some)
+    decode_changed(path, &bytes, &old.encoding).map(Some)
 }
 
 fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, String), String> {
@@ -132,6 +183,7 @@ fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, S
         return Err("Cannot round-trip the detected encoding without data loss.".into());
     }
     let doc = Document {
+        large_on_disk: bytes.len() >= crate::LARGE,
         path: Some(path.to_owned()),
         encoding,
         eol: paths::detect_line_ending(&text),
@@ -165,6 +217,16 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
         return Err(CONFLICT.into()); // e.g. the original path became a symlink
     }
     let original = doc.path.as_ref() == Some(&path);
+    if !original
+        && let Some(source) = doc.path.as_deref()
+        && (same_file(source, &path)
+            || (doc.fingerprint.is_none()
+                && paths::validate_path_for_write(path_str(source)?).as_deref() == Ok(&path)))
+    {
+        // Save As to a hard link or a previously missing legacy path must
+        // not sidestep the original's byte-level write permit.
+        return Err(CONFLICT.into());
+    }
     let expected = if original {
         Expected::Existing(doc.fingerprint.clone().ok_or(CONFLICT)?)
     } else {
@@ -185,13 +247,56 @@ impl Target {
         }
         Ok(self)
     }
+
+    #[cfg(windows)]
+    fn approved_document(&self, doc: &Document) -> Document {
+        Document {
+            path: Some(self.path.clone()),
+            fingerprint: match &self.expected {
+                Expected::Existing(hash) => Some(hash.clone()),
+                _ => None,
+            },
+            ..doc.clone()
+        }
+    }
+
+    /// Reconstruct only the target approved before elevation. Absence is a
+    /// create-only requirement, never permission to inspect and overwrite.
+    #[cfg(windows)]
+    pub fn from_handoff(doc: &Document) -> Result<Self, String> {
+        let path = doc.path.as_deref().ok_or("Missing target")?;
+        if !path.is_absolute() || paths::validate_path_for_write(path_str(path)?)? != path {
+            return Err(CONFLICT.into());
+        }
+        let expected = match &doc.fingerprint {
+            Some(hash) if fingerprint(&read_bytes(path)?) == *hash => {
+                Expected::Existing(hash.clone())
+            }
+            None if !path.try_exists().map_err(|e| e.to_string())? => Expected::Missing,
+            _ => return Err(CONFLICT.into()),
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            confirm: false,
+            expected,
+        })
+    }
 }
 
-pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, String> {
-    let path = target.path;
-    if paths::validate_path_for_write(path_str(&path)?)? != path {
-        return Err(CONFLICT.into());
+#[derive(Debug)]
+pub enum SaveError {
+    Failed(String),
+    #[cfg(windows)]
+    PermissionDenied(Document),
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
     }
+}
+
+pub(super) fn encoded_document(doc: &Document, text: &str) -> Result<Vec<u8>, String> {
     validate_text(text)?;
     if doc.eol == "Mixed" {
         return Err("Mixed line endings. Choose LF, CRLF or CR before saving.".into());
@@ -207,9 +312,24 @@ pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, Str
     if encoding::decode_as(&bytes, &doc.encoding)?.0 != normalized {
         return Err("This text will not reopen losslessly. Try UTF-8.".into());
     }
-    replace(&path, &bytes, target.expected, || Ok(()))?;
+    Ok(bytes)
+}
+
+pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, SaveError> {
+    if paths::validate_path_for_write(path_str(&target.path)?)? != target.path {
+        return Err(SaveError::Failed(CONFLICT.into()));
+    }
+    let bytes = encoded_document(doc, text)?;
+    if let Err(error) = replace(&target.path, &bytes, &target.expected, || Ok(())) {
+        #[cfg(windows)]
+        if error.kind() == ErrorKind::PermissionDenied {
+            return Err(SaveError::PermissionDenied(target.approved_document(doc)));
+        }
+        return Err(SaveError::Failed(error.to_string()));
+    }
     Ok(Document {
-        path: Some(path),
+        large_on_disk: bytes.len() >= crate::LARGE,
+        path: Some(target.path),
         fingerprint: Some(fingerprint(&bytes)),
         ..doc.clone()
     })
@@ -230,58 +350,99 @@ pub fn atomic_write_checked(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    replace(path, bytes, Expected::Recovery, verify)
+    replace(path, bytes, &Expected::Recovery, verify).map_err(|e| e.to_string())
 }
 
 fn replace(
     path: &Path,
     bytes: &[u8],
-    expected: Expected,
+    expected: &Expected,
     verify: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> io::Result<()> {
     let previous = match fs::symlink_metadata(path) {
-        Ok(_) if matches!(expected, Expected::Missing) => return Err(CONFLICT.into()),
+        Ok(_) if matches!(expected, Expected::Missing) => return Err(io::Error::other(CONFLICT)),
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => Some(meta),
-        Ok(_) => return Err("Destination is read-only or not a regular file.".into()),
+        Ok(_) => {
+            return Err(io::Error::other(
+                "Destination is read-only or not a regular file.",
+            ));
+        }
         Err(e) if e.kind() == ErrorKind::NotFound && matches!(expected, Expected::Existing(_)) => {
-            return Err(CONFLICT.into());
+            return Err(io::Error::other(CONFLICT));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(e),
     };
-    let parent = path.parent().ok_or("Invalid destination.")?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    temp.write_all(bytes).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid destination."))?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
     #[cfg(unix)]
     if let Some(meta) = &previous {
-        temp.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(|e| e.to_string())?;
+        temp.as_file().set_permissions(meta.permissions())?;
     }
-    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.as_file().sync_all()?;
     // Check as late as possible. This narrows the race with external writers,
     // but a fingerprint check and a filesystem rename are not one transaction.
-    if let Expected::Existing(expected) = expected
-        && (fingerprint(&read_bytes(path)?) != expected || canonical(path)? != path)
+    if let Expected::Existing(hash) = expected
+        && fingerprint(&read_bytes(path).map_err(io::Error::other)?) != *hash
     {
-        return Err(CONFLICT.into());
+        return Err(io::Error::other(CONFLICT));
     }
-    verify()?;
+    if !matches!(expected, Expected::Recovery)
+        && paths::validate_path_for_write(path_str(path).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?
+            != path
+    {
+        return Err(io::Error::other(CONFLICT));
+    }
+    verify().map_err(io::Error::other)?;
     if previous.is_some() {
         temp.persist(path)
     } else {
         temp.persist_noclobber(path)
     }
     .map(|_| ())
-    .map_err(|e| e.error.to_string())
+    .map_err(|e| e.error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn comparing_fifo_aliases_never_opens_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let alias = dir.path().join("alias");
+        let other = dir.path().join("other");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::os::unix::fs::symlink(&pipe, &alias).unwrap();
+        fs::write(&other, b"other").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((same_file(&pipe, &alias), same_file(&other, &pipe)));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            (true, false)
+        );
+    }
+
     fn save(doc: &Document, path: &Path, text: &str) -> Result<Document, String> {
-        write(doc, select(doc, path)?.inspect()?, text)
+        write(doc, select(doc, path)?.inspect()?, text).map_err(|error| match error {
+            SaveError::Failed(message) => message,
+            #[cfg(windows)]
+            SaveError::PermissionDenied(_) => "Access denied".into(),
+        })
     }
 
     #[test]
@@ -379,6 +540,87 @@ mod tests {
     }
 
     #[test]
+    fn ansi_console_control_sequences_are_preserved_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("console.log");
+        let log = "\x1b]0;测试\x07\x1b[31mERROR\x1b[0m 0\x081\r\n";
+        fs::write(&path, log).unwrap();
+        let (doc, text) = read(&path).unwrap();
+        assert_eq!(text, log.replace("\r\n", "\n"));
+        save(&doc, &path, &text).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), log.as_bytes());
+        assert!(save(&doc, &path, "\x1b[0m\0").is_err());
+        assert_eq!(fs::read(&path).unwrap(), log.as_bytes());
+    }
+
+    #[test]
+    fn disk_threshold_is_independent_of_decoded_text_and_updates_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.json");
+        let doc = Document {
+            encoding: "UTF-16 LE".into(),
+            ..Document::default()
+        };
+        let text = " ".repeat(crate::LARGE / 2 - 1);
+        assert!(save(&doc, &path, &text).unwrap().large_on_disk);
+        let (old, body) = read(&path).unwrap();
+        assert_eq!(body.len(), text.len());
+        assert_eq!(crate::document_language(&old, None, body.len()), "text");
+        let new = save(&old, &path, "{}").unwrap();
+        assert!(!new.large_on_disk);
+        assert_eq!(crate::document_language(&new, None, 2), "json");
+    }
+
+    #[test]
+    fn limits_apply_after_encoding_bom_and_newline_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundary");
+        let mut doc = Document {
+            encoding: "UTF-8-BOM".into(),
+            eol: "CRLF".into(),
+            ..Document::default()
+        };
+        let mut body = "a".repeat(MAX_BYTES as usize - 5);
+        body.push('\n');
+        doc = save(&doc, &path, &body).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_BYTES);
+        assert_eq!(read(&path).unwrap().1, body);
+        body.push('x');
+        assert_eq!(save(&doc, &path, &body).unwrap_err(), SIZE_ERROR);
+        assert!(read_changed(&doc).unwrap().is_none());
+
+        doc.encoding = "UTF-16 LE".into();
+        assert_eq!(
+            save(&doc, &path, &"a".repeat(MAX_BYTES as usize / 2)).unwrap_err(),
+            SIZE_ERROR
+        );
+        assert!(read_changed(&doc).unwrap().is_none());
+        doc.encoding = "Windows-1252".into();
+        let text = "€".repeat(MAX_BYTES as usize / 3 + 1);
+        assert!(text.len() > MAX_BYTES as usize);
+        let next = save(&doc, &path, &text).unwrap();
+        assert_eq!(restore_clean(&next).unwrap().1, text);
+    }
+
+    #[test]
+    fn unverified_drafts_cannot_replace_originals_via_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.txt");
+        let alias = dir.path().join("alias.txt");
+        let draft = Document {
+            path: Some(path.clone()),
+            ..Document::default()
+        };
+        assert!(select(&draft, &path).is_err());
+        fs::write(&path, b"disk").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(select(&draft, &path).is_err());
+        assert!(select(&draft, &alias).is_err());
+        save(&draft, &dir.path().join("safe.txt"), "draft").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"disk");
+    }
+
+    #[test]
     fn explicit_legacy_decode_survives_ambiguous_detection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test..data");
@@ -436,6 +678,37 @@ mod tests {
         assert_eq!(body, "aaa");
         fs::remove_file(&path).unwrap();
         assert!(read_changed(&doc).is_err());
+    }
+
+    #[test]
+    fn restore_and_watch_detect_encoding_changes_even_when_old_codec_can_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.txt");
+        for (label, bytes) in [
+            ("GBK", &b"\xd6\xd0\xce\xc4"[..]),
+            ("Windows-1252", b"\xa3x"),
+            ("UTF-16 LE", b"\xff\xfex\0"),
+            ("UTF-16 BE", b"\0x"),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let (old, original) = read_as(&path, Some(label)).unwrap();
+            let (same, body) = restore_clean(&old).unwrap();
+            assert_eq!(same.encoding, old.encoding);
+            assert_eq!(body, original);
+            fs::write(&path, "中文").unwrap();
+            for (next, text) in [
+                read_changed(&old).unwrap().unwrap(),
+                restore_clean(&old).unwrap(),
+            ] {
+                assert_eq!(next.encoding, "UTF-8");
+                assert_eq!(text, "中文");
+                assert!(read_changed(&next).unwrap().is_none());
+            }
+        }
+        fs::write(&path, b"a\0").unwrap();
+        let old = read_as(&path, Some("UTF-16 LE")).unwrap().0;
+        fs::write(&path, b"b\0").unwrap();
+        assert_eq!(read_changed(&old).unwrap().unwrap().1, "b");
     }
 
     #[test]
