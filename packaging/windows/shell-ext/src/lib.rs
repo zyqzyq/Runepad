@@ -104,10 +104,14 @@ impl IClassFactory_Impl for ExplorerCommandFactory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> Result<()> {
-        if riid.is_null() || ppvobject.is_null() {
+        if ppvobject.is_null() {
             return Err(E_POINTER.into());
         }
+        // SAFETY: COM supplies a writable output slot for this call.
         unsafe { *ppvobject = std::ptr::null_mut() };
+        if riid.is_null() {
+            return Err(E_POINTER.into());
+        }
 
         if !punkouter.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
@@ -115,6 +119,7 @@ impl IClassFactory_Impl for ExplorerCommandFactory_Impl {
 
         ACTIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
         let command: IExplorerCommand = ExplorerCommand.into();
+        // SAFETY: COM supplies a readable IID and a separate output slot.
         // Dropping the command handles the unsuccessful QI case as well.
         unsafe { command.query(riid, ppvobject) }.ok()
     }
@@ -129,27 +134,37 @@ impl IClassFactory_Impl for ExplorerCommandFactory_Impl {
     }
 }
 
+/// Returns the class factory for the Runepad Explorer command.
+///
+/// # Safety
+/// Non-null `rclsid` and `riid` must point to readable, aligned GUIDs for the
+/// duration of the call. A non-null `ppv` must point to a separate, aligned,
+/// exclusively writable interface pointer slot. On success the caller owns one
+/// COM reference and must release it.
 #[no_mangle]
 #[allow(non_snake_case)]
-pub extern "system" fn DllGetClassObject(
+pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> windows_core::HRESULT {
-    unsafe {
-        if ppv.is_null() || riid.is_null() {
-            return E_POINTER;
-        }
-        *ppv = std::ptr::null_mut();
-
-        if rclsid.is_null() || *rclsid != CLSID_RUNEPAD_CONTEXT_MENU {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-
-        ACTIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
-        let factory: IClassFactory = ExplorerCommandFactory.into();
-        factory.query(riid, ppv)
+    if ppv.is_null() {
+        return E_POINTER;
     }
+    // SAFETY: the caller guarantees a writable slot. Clear it on every failure.
+    unsafe { *ppv = std::ptr::null_mut() };
+    if riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: short-circuiting excludes null, and the caller guarantees validity.
+    if rclsid.is_null() || unsafe { *rclsid } != CLSID_RUNEPAD_CONTEXT_MENU {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+
+    ACTIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
+    let factory: IClassFactory = ExplorerCommandFactory.into();
+    // SAFETY: both pointers are non-null and meet the COM contract above.
+    unsafe { factory.query(riid, ppv) }
 }
 
 #[no_mangle]
