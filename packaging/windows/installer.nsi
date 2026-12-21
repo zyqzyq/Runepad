@@ -34,6 +34,7 @@ SetCompressor /SOLID lzma
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Runepad"
 !define PROGID "Runepad Text File"
 !define APP "Software\zyqzyq\Runepad"
+!define MSI_UPGRADE_CODE "{27C94636-C55D-52CA-AE3C-5DAA45D60DA1}"
 
 !include /CHARSET=UTF8 "installer-pages.nsh"
 
@@ -154,6 +155,8 @@ Section "Install"
     !insertmacro RemoveRunepad
     Goto finish
   ${EndIf}
+  ; Recheck after the wizard. Keep removal available on mixed installations.
+  Call RequireNoMsi
   ${If} $InstalledVersion == ""
     ; A new destination must not overwrite unrelated files or an uninstaller.
     ${If} ${FileExists} "$INSTDIR\runepad.exe"

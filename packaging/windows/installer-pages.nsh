@@ -43,6 +43,10 @@ LangString IncorrectInstall ${LANG_ENGLISH} "Use the Runepad uninstaller registe
 LangString IncorrectInstall ${LANG_SIMPCHINESE} "请通过 Windows 设置中注册的 Runepad 卸载程序操作。"
 LangString UnsupportedSystem ${LANG_ENGLISH} "Runepad x64 requires 64-bit Windows."
 LangString UnsupportedSystem ${LANG_SIMPCHINESE} "Runepad x64 需要 64 位 Windows。"
+LangString MsiPresent ${LANG_ENGLISH} "Windows Installer already manages Runepad. Use the MSI to upgrade. To switch installers, back up your drafts, close Runepad and uninstall the MSI in Windows Settings first."
+LangString MsiPresent ${LANG_SIMPCHINESE} "检测到 Runepad 的 MSI 安装。请使用 MSI 升级。如需改用此安装包，请先备份草稿、退出 Runepad，并在 Windows 设置中卸载 MSI 版。"
+LangString MsiCheckFailed ${LANG_ENGLISH} "Unable to check for an existing Runepad MSI. Check Windows Installer and retry."
+LangString MsiCheckFailed ${LANG_SIMPCHINESE} "无法确认是否已安装 Runepad 的 MSI 版。请检查 Windows Installer 后重试。"
 
 !macro FailSetup message
   ${IfNot} ${Silent}
@@ -52,6 +56,18 @@ LangString UnsupportedSystem ${LANG_SIMPCHINESE} "Runepad x64 需要 64 位 Wind
   SetErrorLevel 1
   Quit
 !macroend
+
+Function RequireNoMsi
+  ; The x64 MSI uses a new ProductCode per build. Only ERROR_NO_MORE_ITEMS
+  ; rules out a registered product in the v0.6.4 UpgradeCode family.
+  StrCpy $0 ""
+  System::Call 'msi::MsiEnumRelatedProductsW(w "${MSI_UPGRADE_CODE}", i 0, i 0, w .r1) i.r0'
+  ${If} $0 == 0
+    !insertmacro FailSetup "$(MsiPresent)"
+  ${ElseIf} $0 != 259
+    !insertmacro FailSetup "$(MsiCheckFailed)"
+  ${EndIf}
+FunctionEnd
 
 ; Request exclusive write access without changing any bytes. Never terminate
 ; the editor to unlock the file, even in silent or passive mode.
@@ -110,6 +126,9 @@ Function .onInit
     !insertmacro FailSetup "$(Newer)"
   ${EndIf}
   done:
+  ${If} $InstalledVersion == ""
+    Call RequireNoMsi
+  ${EndIf}
 FunctionEnd
 
 Function Maintenance

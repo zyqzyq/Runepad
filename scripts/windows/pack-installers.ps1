@@ -67,6 +67,9 @@ if ($upgradeCode -ne '{27C94636-C55D-52CA-AE3C-5DAA45D60DA1}' -or $maxVersion -n
     [long]$appSize -ne (Get-Item -LiteralPath $Exe).Length) {
     throw 'Unexpected MSI upgrade identity, version or executable.'
 }
+if ((Get-Content -LiteralPath $nsis) -notcontains "!define MSI_UPGRADE_CODE `"$upgradeCode`"") {
+    throw 'NSIS must detect the same UpgradeCode as the linked MSI.'
+}
 & $MakeNsis /WX "/DRUNEPAD_EXE=$Exe" "/DRUNEPAD_OUT=$setup" $nsis
 if ($LASTEXITCODE) { throw 'NSIS compilation failed.' }
 if ((Get-Item -LiteralPath $setup).VersionInfo.ProductVersion -ne $version) { throw 'Unexpected NSIS version.' }

@@ -40,11 +40,13 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 使用 NSIS 3 和 [WiX 3.14.1](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm) 构建两种 x64 安装器。将工具加入 PATH 或用 `-MakeNsis`、`-WixBin` 指定 makensis.exe 和包含 candle.exe、light.exe 的目录。在 PowerShell 中运行 `./scripts/windows/pack-installers.ps1 -Exe target/release/runepad.exe -OutputDir dist`。仅需 NSIS 时可以先创建 dist 目录，再运行 `makensis packaging/windows/installer.nsi`。
 
-脚本复制同一个 EXE 到独立暂存目录，输出其 SHA-256，并以只读模式核对 MSI 的 UpgradeCode、升级版本上界及主程序大小。NSIS 以警告视为错误的模式编译，核对安装器版本。通过检查只代表安装器可以生成，仍须验证升级和卸载。
+脚本复制同一个 EXE 到独立暂存目录，输出其 SHA-256，并以只读模式核对 MSI 的 UpgradeCode、升级版本上界及主程序大小。NSIS 的 MSI 检测代码必须使用相同的 UpgradeCode。NSIS 以警告视为错误的模式编译，核对安装器版本。通过检查只代表安装器可以生成，仍须验证升级和卸载。
 
 #### NSIS 用户安装
 
-[安装器](../packaging/windows/installer.nsi) 沿用旧版 Runepad 卸载项、文件类、经典右键命令和 36 个可选关联。[中英文向导](../packaging/windows/installer-pages.nsh) 新装时可选择目录，默认 `%LOCALAPPDATA%\Programs\Runepad`。识别到旧版会沿用其目录，提供原地更新、重装和卸载，拒绝降级。完成时可启动应用并创建桌面链接。已有快捷方式予以保留，卸载只清理指向当前程序的链接，保留草稿、会话和偏好。
+[安装器](../packaging/windows/installer.nsi) 沿用旧版 Runepad 卸载项、文件类、经典右键命令和 36 个可选关联。[中英文向导](../packaging/windows/installer-pages.nsh) 新装时可选择目录，默认 `%LOCALAPPDATA%\Programs\Runepad`。识别到旧版 NSIS 会沿用其目录，提供原地更新、重装和卸载，拒绝降级。完成时可启动应用并创建桌面链接。已有快捷方式予以保留，卸载只清理指向当前程序的链接，保留草稿、会话和偏好。
+
+**已安装 MSI 时请优先用 MSI 升级。** NSIS 写入前通过 [Windows Installer](https://learn.microsoft.com/windows/win32/api/msi/nf-msi-msienumrelatedproductsw) 按 UpgradeCode 检查。检测到相关产品或检查失败都会停止安装，交互模式提示原因，静默与进度模式返回非零退出码。安装器不会自动卸载 MSI。若确需切换，先保存重要文件、退出应用并[备份旧版和新版数据](MIGRATION.md)，在 Windows 设置中卸载 MSI，再安装 NSIS。机器级卸载会影响其他账户，请先核对。若此前已混装，仍可通过原 NSIS 卸载器清理用户安装。
 
 | 参数 | 行为 |
 |---|---|
@@ -60,7 +62,7 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 [MSI](../packaging/windows/installer.wxs) 沿用 v0.6.4 x64 的 UpgradeCode `27C94636-C55D-52CA-AE3C-5DAA45D60DA1`，用 WiX MajorUpgrade 和更高的三段版本升级。相同版本的不同包会被拦截。交互升级会在目录页预填旧 MSI 的 `InstallDir`，完成时可启动应用。原 Tauri 安装目录保存在当前用户注册表中，首次无人值守迁移自选路径须显式传入 `INSTALLDIR`，后续版本记录到计算机注册表。此安排避免普通用户修改机器级静默安装目标。
 
-两种安装方式应分别在干净机及已有同类型旧版的隔离机上测试，不混装。覆盖自选路径、编辑器运行中取消和重试、快捷方式、文件关联、卸载项、保留草稿、同版本重装或拦截、低版本拒绝和高版本升级。检查新装不会替换用户的默认打开方式。
+两种安装方式应分别在干净机及已有同类型旧版的隔离机上测试，不混装。覆盖自选路径、编辑器运行中取消和重试、快捷方式、文件关联、卸载项、保留草稿、同版本重装或拦截、低版本拒绝和高版本升级。检查新装不会替换用户的默认打开方式。另在已安装 v0.6.4 MSI 的虚拟机测试 NSIS 交互、`/S`、`/P` 与 `/UPDATE`，确认被拦截时程序、快捷方式、卸载项和数据原样保留。按上面的步骤切换后，核对恢复结果和安装归属。
 
 ## macOS 与 Linux
 
@@ -71,4 +73,4 @@ bash scripts/package-unix.sh
 
 - macOS 需要 Xcode、Metal 工具、CMake 和 jq。按架构生成 DMG、App TAR.GZ 和审核 ZIP，保留 `com.zyqzyq.runepad` Bundle ID、图标和旧版的 36 个扩展名。脚本检查 plist、二进制架构、磁盘映像及本地 ad hoc 签名。对外分发另需 Developer ID 签名、公证和 Gatekeeper 验证。
 - Linux x64 依赖见工作流的 apt 清单。脚本保留包名 `runepad` 和 `Runepad.desktop`，校验桌面条目，生成 DEB、RPM 和 AppImage。AppImage 单独引入约 1 MiB 的 [type2-runtime 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108) 启动器，下载时校验固定 SHA-256，内含[许可与第三方依赖声明](https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE)。正式发行前复核其静态链接依赖及对应源码分发要求。AppImage 仍依赖系统图形栈和动态库。需在有桌面和可用 GPU 的机器上检查 X11、Wayland、文件选择器、字体和多路径打开。
-- 脚本核对 macOS 的 Bundle ID、版本、可执行文件名及压缩包内主程序。Linux 检查 DEB 的包名、版本和解包后的主程序，核对 RPM 的包名、版本、架构及桌面文件路径，并比对 AppImage 解包后的主程序。上述两平台脚本在当前 Windows 环境仅做过 Bash 语法检查和 plist XML 读取，未进行跨平台编译、安装或运行。
+- macOS 两个任务各自执行 `lipo "$binary" -verify_arch "$machine"`，使用原生架构名 `arm64` 或 `x86_64`。脚本核对 Bundle ID、两项版本和可执行文件名，分别解开 ZIP 和 TAR.GZ，检查可执行权限、签名及主程序字节，再创建并校验 DMG。Linux 检查 DEB 的包名、版本和解包后的主程序，核对 RPM 的包名、版本、架构及桌面文件路径，并比对 AppImage 解包后的主程序。以对应架构的 CI 结果确认打包，安装和桌面行为另行验收。

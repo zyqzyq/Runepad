@@ -11,12 +11,14 @@ mkdir -p "$out"
 stage=$(mktemp -d "$(cd "$target" && pwd)/bundle.XXXXXXXX")
 case "$(uname -s)" in
 Darwin)
-    case "$(uname -m)" in
+    machine=$(uname -m)
+    case "$machine" in
         arm64) arch=aarch64 ;;
         x86_64) arch=x64 ;;
         *) echo "Unsupported macOS architecture" >&2; exit 1 ;;
     esac
-    lipo -verify_arch "$(uname -m)" "$binary"
+    # lipo consumes all arguments after -verify_arch as architecture names.
+    lipo "$binary" -verify_arch "$machine"
     app="$stage/dmg/Runepad.app"
     contents="$app/Contents"
     mkdir -p "$contents/MacOS" "$contents/Resources"
@@ -26,14 +28,23 @@ Darwin)
     plutil -lint "$contents/Info.plist"
     test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = com.zyqzyq.runepad
     test "$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")" = "$version"
+    test "$(plutil -extract CFBundleVersion raw "$contents/Info.plist")" = "$version"
     test "$(plutil -extract CFBundleExecutable raw "$contents/Info.plist")" = runepad
     # Local test signature only. Distribution requires Developer ID and notarization.
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
-    ditto -c -k --keepParent "$app" "$out/Runepad-$version-macOS-$(uname -m).zip"
+    zip="$out/Runepad-$version-macOS-$machine.zip"
+    ditto -c -k --keepParent "$app" "$zip"
     archive="$out/Runepad_${arch}.app.tar.gz"
-    tar -C "$stage/dmg" -czf "$archive" Runepad.app
-    tar -xzOf "$archive" Runepad.app/Contents/MacOS/runepad | cmp - "$contents/MacOS/runepad"
+    tar -czf "$archive" -C "$stage/dmg" Runepad.app
+    mkdir "$stage/check-tar" "$stage/check-zip"
+    tar -xzf "$archive" -C "$stage/check-tar"
+    ditto -x -k "$zip" "$stage/check-zip"
+    for copy in "$stage/check-tar/Runepad.app" "$stage/check-zip/Runepad.app"; do
+        test -x "$copy/Contents/MacOS/runepad"
+        cmp "$copy/Contents/MacOS/runepad" "$contents/MacOS/runepad"
+        codesign --verify --strict "$copy"
+    done
     ln -s /Applications "$stage/dmg/Applications"
     dmg="Runepad_${version}_${arch}.dmg"
     hdiutil create -volname Runepad -srcfolder "$stage/dmg" -format UDZO "$stage/$dmg"
