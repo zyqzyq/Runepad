@@ -79,6 +79,74 @@ fn multi_line_edits_are_single_transactions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn undoing_a_comment_does_not_select_a_line(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "test.js", "a中b");
+    app.key(cx, "right");
+    app.shortcut(cx, "/");
+    assert_eq!(app.selections(cx), vec![4..4]);
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "a中b");
+    assert_eq!(app.selections(cx), vec![1..1]);
+}
+
+#[gpui_kit::test]
+fn comment_does_not_merge_with_typing(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "test.rs", "");
+    app.input(cx, "x");
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "// x");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "x");
+    assert_eq!(app.selections(cx), vec![1..1]);
+    app.shortcut(cx, "z");
+    assert!(app.text(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn comment_keeps_the_caret_and_shared_rows(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "test.rs", "  中🙂ab\n xyz");
+    select(&app, cx, &[5..5, 2..2, 13..13]);
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "  // 中🙂ab\n // xyz");
+    assert_eq!(app.selections(cx), vec![8..8, 5..5, 19..19]);
+    app.shortcut(cx, "/");
+    assert_eq!(app.selections(cx), vec![5..5, 2..2, 13..13]);
+    assert_eq!(app.text(cx), "  中🙂ab\n xyz");
+}
+
+#[gpui_kit::test]
+fn comment_maps_a_reversed_range_ending_at_the_next_line(cx: &mut TestAppContext) {
+    let original = " a\n\n   b\nc";
+    let app = language_doc(cx, "test.py", original);
+    let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.clone());
+    cx.update(|cx| {
+        editor.update(cx, |s, cx| {
+            s.set_selected_range_with_direction(1..9, true, cx)
+        });
+    });
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), " # a\n\n #   b\nc");
+    assert_eq!(app.selections(cx), vec![3..13]);
+    assert!(cx.update(|cx| editor.read(cx).is_selection_reversed()));
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), original);
+    assert_eq!(app.selections(cx), vec![1..9]);
+    assert!(cx.update(|cx| editor.read(cx).is_selection_reversed()));
+}
+
+#[gpui_kit::test]
+fn block_comment_by_line_leaves_a_caret_inside_the_code(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "test.css", "  a {}");
+    app.key(cx, "end");
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "  /* a {} */");
+    assert_eq!(app.selections(cx), vec![9..9]);
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "  a {}");
+    assert_eq!(app.selections(cx), vec![6..6]);
+}
+
+#[gpui_kit::test]
 fn multiple_comments_and_syntax_indents_are_atomic(cx: &mut TestAppContext) {
     let initial = "{\na();\n\nbbb();\n}";
     let app = Fixture::with_tab(
@@ -92,10 +160,17 @@ fn multiple_comments_and_syntax_indents_are_atomic(cx: &mut TestAppContext) {
     select(&app, cx, &[2..3, 8..11]);
     app.shortcut(cx, "/");
     assert_eq!(app.text(cx), "{\n// a();\n\n// bbb();\n}");
+    assert_eq!(app.selections(cx), vec![5..6, 14..17]);
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), initial);
     select(&app, cx, &[2..3, 8..11]);
     app.key(cx, "alt-shift-a");
+    assert_eq!(app.text(cx), "{\n/* a */();\n\n/* bbb */();\n}");
+    assert_eq!(app.selections(cx), vec![5..6, 17..20]);
+    app.key(cx, "alt-shift-a");
+    assert_eq!(app.selections(cx), vec![2..3, 8..11]);
+    assert_eq!(app.text(cx), initial);
+    app.shortcut(cx, "z");
     assert_eq!(app.text(cx), "{\n/* a */();\n\n/* bbb */();\n}");
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), initial);

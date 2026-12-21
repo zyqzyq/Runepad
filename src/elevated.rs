@@ -420,8 +420,12 @@ impl Workspace {
         self.tabs[0].saving = true;
         cx.notify();
         let work = cx.background_spawn(async move {
-            let destination = target(&home()?, &doc)?;
-            storage::write(&doc, destination, &text.to_string()).map(|written| (written, text))
+            let home = home()?;
+            let destination = target(&home, &doc)?;
+            storage::write_checked(&doc, destination, &text.to_string(), |path| {
+                session::is_internal_for_handoff(&home, path)
+            })
+            .map(|written| (written, text))
         });
         cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;

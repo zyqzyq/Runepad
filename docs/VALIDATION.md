@@ -78,7 +78,7 @@
 
 - [首次长测](validation/sustained.md)每轮 420 次输入，共 1,260 次。输入同步 P95 为 0.461 ms，最大 0.829 ms。帧回调 P95 为 49.84 ms，最大 239.32 ms。该次缺少窗口活动记录，未定位全部异常，不将其从记录中移除。
 - [增加窗口记录后的第二次长测](validation/active.md)保留全部 1,260 个样本，帧回调 P95 为 20.91 ms，最大 36.63 ms。其中操作开始和回调时都在活动窗口的 1,198 个样本 P95 为 17.64 ms，最大 23.96 ms。其余 62 个样本 P95 为 34.53 ms。此轮同步编辑 P95 为 0.380 ms，最大 0.582 ms。两次长测之间仅增加测量信息，不能把两次的差异归因于代码优化。
-- [逐次数据](validation/active.json)中三轮 checkpointDuringEdits 均为 true。两次长测的[首次恢复](validation/sustained-recovery.json)和[复测恢复](validation/active-recovery.json)分别逐字节核对三份 10,486,181 字节草稿，并用普通版重启其中一份，验证原文件和来源快照未改动。原件已达 10 MiB，继续编辑的正文只用于恢复测试，不能直接写出超限文件。
+- [逐次数据](validation/active.json)中三轮 checkpointDuringEdits 均为 true。两次长测的[首次恢复](validation/sustained-recovery.json)和[复测恢复](validation/active-recovery.json)分别逐字节核对三份 10,486,181 字节草稿，并用普通版重启其中一份，验证原文件和来源快照未改动。当时的构建无法直接写出超限文件。本轮已恢复超限保存能力，见[平迁核对清单](GPUI-PARITY.md)。
 
 一次回调耗时包含帧调度和绘制。16.67 ms 是 60 Hz 的参考间隔，超出并不直接等于显示丢帧。尚未测物理键盘到屏幕的延迟、低配设备、长单行、开启自动换行时的中文大文件性能或重启后的真正冷启动。
 

@@ -1,5 +1,6 @@
 //! CodeMirror commands not already provided by Kit. Bind them only inside
 //! the editor so a shortcut cannot edit a document from a panel's text box.
+mod comments;
 mod edits;
 mod indentation;
 mod markdown;

@@ -38,15 +38,15 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// bytes are still on disk. Never substitute today's hash on a mismatch.
 pub fn legacy_fingerprint(path: &Path, sha: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let bytes = read_bytes(&canonical(path).ok()?).ok()?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    digest
+    let mut legacy = Sha256::new();
+    let hash = hash_file(&canonical(path).ok()?, |chunk| legacy.update(chunk)).ok()?;
+    format!("{:x}", legacy.finalize())
         .eq_ignore_ascii_case(sha)
-        .then(|| fingerprint(&bytes))
+        .then_some(hash)
 }
 
-const MAX_BYTES: u64 = 10 * 1024 * 1024;
-const SIZE_ERROR: &str = "File exceeds the 10 MiB limit.";
+pub const OPEN_LIMIT: u64 = 10 * 1024 * 1024;
+const SIZE_ERROR: &str = "文件超过 10 MiB 打开上限。File exceeds the 10 MiB open limit.";
 const CONFLICT: &str = "File changed or disappeared on disk. Save As to a different file.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +55,8 @@ pub struct Document {
     /// recovery. This hint never authorizes a write and is not persisted.
     #[serde(skip)]
     pub large_on_disk: bool,
+    #[serde(skip)]
+    pub over_open_limit: bool,
     pub path: Option<PathBuf>,
     pub encoding: String,
     pub eol: String,
@@ -66,6 +68,7 @@ impl Default for Document {
     fn default() -> Self {
         Self {
             large_on_disk: false,
+            over_open_limit: false,
             path: None,
             encoding: "UTF-8".into(),
             eol: "LF".into(),
@@ -87,15 +90,15 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     if !metadata.is_file() {
         return Err("Expected a regular file.".into());
     }
-    if metadata.len() > MAX_BYTES {
+    if metadata.len() > OPEN_LIMIT {
         return Err(SIZE_ERROR.into());
     }
     // The file can grow between metadata and read.
     let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
     File::open(path)
-        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .and_then(|f| f.take(OPEN_LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
+    if bytes.len() as u64 > OPEN_LIMIT {
         return Err(SIZE_ERROR.into());
     }
     Ok(bytes)
@@ -103,6 +106,41 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
 
 fn fingerprint(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
+}
+
+// Comparing a previously saved version does not open it in the editor. Bound
+// the read to the initial length, even if another process keeps appending.
+fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<String, String> {
+    fn stamp(meta: fs::Metadata) -> Result<(u64, std::time::SystemTime), String> {
+        if !meta.is_file() {
+            return Err(CONFLICT.into());
+        }
+        Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+    }
+    let initial = stamp(fs::symlink_metadata(path).map_err(|e| e.to_string())?)?;
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if stamp(file.metadata().map_err(|e| e.to_string())?)? != initial {
+        return Err(CONFLICT.into());
+    }
+    let mut input = file.take(initial.0);
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = blake3::Hasher::new();
+    while input.limit() > 0 {
+        let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(CONFLICT.into());
+        }
+        hash.update(&buffer[..n]);
+        observe(&buffer[..n]);
+    }
+    if stamp(fs::symlink_metadata(path).map_err(|e| e.to_string())?)? != initial {
+        return Err(CONFLICT.into());
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn disk_fingerprint(path: &Path) -> Result<String, String> {
+    hash_file(path, |_| {})
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
@@ -162,6 +200,15 @@ pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String
     if canonical(path)? != path {
         return Err(CONFLICT.into());
     }
+    if let Some(hash) = &old.fingerprint
+        && fs::metadata(path).map_err(|e| e.to_string())?.len() > OPEN_LIMIT
+    {
+        return if *hash == disk_fingerprint(path)? {
+            Ok(None)
+        } else {
+            Err(SIZE_ERROR.into())
+        };
+    }
     let bytes = read_bytes(path)?;
     if old
         .fingerprint
@@ -184,6 +231,7 @@ fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, S
     }
     let doc = Document {
         large_on_disk: bytes.len() >= crate::LARGE,
+        over_open_limit: false,
         path: Some(path.to_owned()),
         encoding,
         eol: paths::detect_line_ending(&text),
@@ -217,17 +265,19 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
         return Err(CONFLICT.into()); // e.g. the original path became a symlink
     }
     let original = doc.path.as_ref() == Some(&path);
+    let alias = !original && doc.path.as_deref().is_some_and(|p| same_file(p, &path));
     if !original
+        && doc.fingerprint.is_none()
         && let Some(source) = doc.path.as_deref()
-        && (same_file(source, &path)
-            || (doc.fingerprint.is_none()
-                && paths::validate_path_for_write(path_str(source)?).as_deref() == Ok(&path)))
+        && paths::validate_path_for_write(path_str(source)?).as_deref() == Ok(&path)
     {
         // Save As to a hard link or a previously missing legacy path must
         // not sidestep the original's byte-level write permit.
         return Err(CONFLICT.into());
     }
-    let expected = if original {
+    // Replacing a verified hard link must use the original fingerprint, never
+    // a new permit derived from bytes written by another process.
+    let expected = if original || alias {
         Expected::Existing(doc.fingerprint.clone().ok_or(CONFLICT)?)
     } else {
         Expected::Missing
@@ -243,7 +293,13 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
 impl Target {
     pub fn inspect(mut self) -> Result<Self, String> {
         if self.confirm {
-            self.expected = Expected::Existing(fingerprint(&read_bytes(&self.path)?));
+            let current = disk_fingerprint(&self.path)?;
+            if let Expected::Existing(hash) = &self.expected
+                && *hash != current
+            {
+                return Err(CONFLICT.into());
+            }
+            self.expected = Expected::Existing(current);
         }
         Ok(self)
     }
@@ -269,9 +325,7 @@ impl Target {
             return Err(CONFLICT.into());
         }
         let expected = match &doc.fingerprint {
-            Some(hash) if fingerprint(&read_bytes(path)?) == *hash => {
-                Expected::Existing(hash.clone())
-            }
+            Some(hash) if disk_fingerprint(path)? == *hash => Expected::Existing(hash.clone()),
             None if !path.try_exists().map_err(|e| e.to_string())? => Expected::Missing,
             _ => return Err(CONFLICT.into()),
         };
@@ -306,21 +360,45 @@ pub(super) fn encoded_document(doc: &Document, text: &str) -> Result<Vec<u8>, St
     }
     let normalized = paths::normalize_line_endings(text, Some(&doc.eol));
     let bytes = encode(&normalized, &doc.encoding)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(SIZE_ERROR.into());
-    }
     if encoding::decode_as(&bytes, &doc.encoding)?.0 != normalized {
         return Err("This text will not reopen losslessly. Try UTF-8.".into());
     }
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, SaveError> {
+    write_checked(doc, target, text, |_| false)
+}
+
+pub fn write_checked(
+    doc: &Document,
+    target: Target,
+    text: &str,
+    reserved: impl FnOnce(&Path) -> bool,
+) -> Result<Document, SaveError> {
     if paths::validate_path_for_write(path_str(&target.path)?)? != target.path {
         return Err(SaveError::Failed(CONFLICT.into()));
     }
     let bytes = encoded_document(doc, text)?;
-    if let Err(error) = replace(&target.path, &bytes, &target.expected, || Ok(())) {
+    // An unrelated target may have become a link to a session file or to
+    // the original since selection. Refuse even if the bytes happen to match.
+    let verify = || {
+        if reserved(&target.path) {
+            return Err(CONFLICT.into());
+        }
+        if let Expected::Existing(hash) = &target.expected
+            && doc.fingerprint.as_ref() != Some(hash)
+            && doc
+                .path
+                .as_deref()
+                .is_some_and(|p| same_file(p, &target.path))
+        {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
+    };
+    if let Err(error) = replace(&target.path, &bytes, &target.expected, verify) {
         #[cfg(windows)]
         if error.kind() == ErrorKind::PermissionDenied {
             return Err(SaveError::PermissionDenied(target.approved_document(doc)));
@@ -329,6 +407,7 @@ pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, Sav
     }
     Ok(Document {
         large_on_disk: bytes.len() >= crate::LARGE,
+        over_open_limit: bytes.len() as u64 > OPEN_LIMIT,
         path: Some(target.path),
         fingerprint: Some(fingerprint(&bytes)),
         ..doc.clone()
@@ -386,7 +465,7 @@ fn replace(
     // Check as late as possible. This narrows the race with external writers,
     // but a fingerprint check and a filesystem rename are not one transaction.
     if let Expected::Existing(hash) = expected
-        && fingerprint(&read_bytes(path).map_err(io::Error::other)?) != *hash
+        && disk_fingerprint(path).map_err(io::Error::other)? != *hash
     {
         return Err(io::Error::other(CONFLICT));
     }
@@ -572,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_apply_after_encoding_bom_and_newline_conversion() {
+    fn open_limit_applies_to_encoded_bytes_but_allows_repeat_saves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("boundary");
         let mut doc = Document {
@@ -580,26 +659,101 @@ mod tests {
             eol: "CRLF".into(),
             ..Document::default()
         };
-        let mut body = "a".repeat(MAX_BYTES as usize - 5);
+        let mut body = "a".repeat(OPEN_LIMIT as usize - 5);
         body.push('\n');
         doc = save(&doc, &path, &body).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_BYTES);
+        assert_eq!(fs::metadata(&path).unwrap().len(), OPEN_LIMIT);
+        assert!(!doc.over_open_limit);
         assert_eq!(read(&path).unwrap().1, body);
         body.push('x');
-        assert_eq!(save(&doc, &path, &body).unwrap_err(), SIZE_ERROR);
+        doc = save(&doc, &path, &body).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), OPEN_LIMIT + 1);
+        assert!(doc.over_open_limit);
+        assert_eq!(read(&path).unwrap_err(), SIZE_ERROR);
+        assert_eq!(restore_clean(&doc).unwrap_err(), SIZE_ERROR);
+        assert_eq!(read_as(&path, Some("UTF-8")).unwrap_err(), SIZE_ERROR);
         assert!(read_changed(&doc).unwrap().is_none());
 
         doc.encoding = "UTF-16 LE".into();
-        assert_eq!(
-            save(&doc, &path, &"a".repeat(MAX_BYTES as usize / 2)).unwrap_err(),
-            SIZE_ERROR
-        );
+        doc = save(&doc, &path, &"a".repeat(OPEN_LIMIT as usize / 2)).unwrap();
+        assert!(doc.over_open_limit);
+        assert_eq!(fs::metadata(&path).unwrap().len(), OPEN_LIMIT + 2);
         assert!(read_changed(&doc).unwrap().is_none());
+        #[cfg(windows)]
+        assert!(Target::from_handoff(&doc).is_ok());
         doc.encoding = "Windows-1252".into();
-        let text = "€".repeat(MAX_BYTES as usize / 3 + 1);
-        assert!(text.len() > MAX_BYTES as usize);
+        let text = "€".repeat(OPEN_LIMIT as usize / 3 + 1);
+        assert!(text.len() > OPEN_LIMIT as usize);
         let next = save(&doc, &path, &text).unwrap();
+        assert!(!next.over_open_limit);
         assert_eq!(restore_clean(&next).unwrap().1, text);
+    }
+
+    #[test]
+    fn oversize_save_as_rechecks_all_bytes_including_the_tail() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over.txt");
+        let mut text = "x".repeat(OPEN_LIMIT as usize + 1);
+        let doc = save(&Document::default(), &path, &text).unwrap();
+        let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+        assert_eq!(legacy_fingerprint(&path, &sha), doc.fingerprint);
+        let other = Document::default();
+        let approved = select(&other, &path).unwrap().inspect().unwrap();
+        assert!(approved.confirm);
+        text.pop();
+        text.push('y');
+        fs::write(&path, &text).unwrap();
+        assert!(legacy_fingerprint(&path, &sha).is_none());
+        assert!(read_changed(&doc).is_err());
+        assert!(save(&doc, &path, "local").is_err());
+        assert!(write(&other, approved, "stale").is_err());
+        assert_eq!(fs::read(&path).unwrap(), text.as_bytes());
+        assert!(save(&other, &path, &text).unwrap().over_open_limit);
+    }
+
+    #[test]
+    fn save_as_refuses_a_late_hard_link_to_reserved_or_unverified_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.txt");
+        let other = dir.path().join("other.txt");
+        fs::write(&path, "disk").unwrap();
+        for draft in [false, true] {
+            let doc = Document {
+                path: draft.then(|| path.clone()),
+                ..Document::default()
+            };
+            fs::write(&other, "disk").unwrap();
+            let target = select(&doc, &other).unwrap().inspect().unwrap();
+            fs::remove_file(&other).unwrap();
+            fs::hard_link(&path, &other).unwrap();
+            assert!(
+                write_checked(&doc, target, "mine", |p| !draft && same_file(p, &path)).is_err()
+            );
+            assert!(same_file(&path, &other));
+            assert_eq!(fs::read(&path).unwrap(), b"disk");
+            fs::remove_file(&other).unwrap();
+        }
+    }
+
+    #[test]
+    fn verified_hard_link_requires_confirmation_and_replaces_only_the_selected_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.txt");
+        let alias = dir.path().join("link.txt");
+        let doc = save(&Document::default(), &path, "first").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        let target = select(&doc, &alias).unwrap().inspect().unwrap();
+        assert!(target.confirm);
+        fs::write(&path, "external").unwrap();
+        assert!(write(&doc, target, "new").is_err());
+        assert!(save(&doc, &alias, "new").is_err());
+        let current = read(&path).unwrap().0;
+        let saved = save(&current, &alias, "new").unwrap();
+        assert_eq!(saved.path, Some(alias.canonicalize().unwrap()));
+        assert_eq!(fs::read(&alias).unwrap(), b"new");
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(!same_file(&path, &alias));
     }
 
     #[test]
@@ -715,13 +869,9 @@ mod tests {
     fn recovery_can_exceed_document_limit() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("recovery").join("session.json");
-        let text = "a".repeat(MAX_BYTES as usize + 1);
+        let text = "a".repeat(OPEN_LIMIT as usize + 1);
         atomic_write(&path, text.as_bytes()).expect("recovery");
         assert_eq!(read(&path).expect_err("size"), SIZE_ERROR);
-        assert_eq!(
-            save(&Document::default(), &path, &text).expect_err("size"),
-            SIZE_ERROR
-        );
         atomic_write(&path, b"new").expect("replace");
         assert_eq!(fs::read(&path).expect("recovery"), b"new");
     }

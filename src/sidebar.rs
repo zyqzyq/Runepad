@@ -30,6 +30,7 @@ pub(super) struct Tree {
     rows: Vec<(Entry, usize)>,
     generation: u64,
     root: Option<PathBuf>,
+    root_request: u64,
     requests: HashMap<PathBuf, u64>,
     serial: u64,
 }
@@ -56,6 +57,14 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 impl Tree {
+    // A directory can disappear between notifications (e.g. during a
+    // rename). Drop cached entries and stale reads, but remember expansion
+    // until the user collapses it or switches to another root.
+    fn invalidate(&mut self, path: &Path) {
+        self.entries.retain(|p, _| !p.starts_with(path));
+        self.requests.retain(|p, _| !p.starts_with(path));
+    }
+
     pub(super) fn visible_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.root.iter().cloned().chain(
             self.rows
@@ -72,7 +81,7 @@ impl Tree {
             if let Some(entry) = self.entries.get(parent).and_then(|v| v.get(i)) {
                 self.rows.push((entry.clone(), depth));
                 stack.push((parent, i + 1, depth));
-                if self.open.contains(&entry.path) {
+                if entry.dir && self.open.contains(&entry.path) {
                     stack.push((&entry.path, 0, depth + 1));
                 }
             }
@@ -93,13 +102,16 @@ impl Workspace {
     }
 
     pub(super) fn load_dir(&mut self, path: PathBuf, root: bool, cx: &mut Cx) {
-        if root {
-            self.tree.generation += 1;
-        }
         let generation = self.tree.generation;
         self.tree.serial += 1;
         let serial = self.tree.serial;
-        self.tree.requests.insert(path.clone(), serial);
+        // A failed switch must leave in-flight reads for the current tree
+        // alive. A watcher refresh of the same path is a separate request.
+        if root {
+            self.tree.root_request = serial;
+        } else {
+            self.tree.requests.insert(path.clone(), serial);
+        }
         let task = cx.background_spawn(async move {
             let result = storage::canonical(&path).and_then(|resolved| {
                 if !root && resolved != path {
@@ -113,15 +125,22 @@ impl Workspace {
         cx.spawn(async move |weak, cx| {
             let (path, res) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.tree.generation != generation
-                    || this.tree.requests.get(&path) != Some(&serial)
-                {
+                if this.tree.generation != generation {
                     return;
                 }
-                this.tree.requests.remove(&path);
+                if root {
+                    if this.tree.root_request != serial {
+                        return;
+                    }
+                } else if this.tree.requests.get(&path) == Some(&serial) {
+                    this.tree.requests.remove(&path);
+                } else {
+                    return;
+                }
                 match res {
                     Ok((resolved, items)) => {
                         if root {
+                            this.tree.generation += 1;
                             let restore = this.layout.root.as_ref() == Some(&path)
                                 || this.layout.root.as_ref() == Some(&resolved);
                             this.layout.root = Some(resolved.clone());
@@ -170,13 +189,7 @@ impl Workspace {
                                 .iter()
                                 .filter(|e| e.dir && !current.contains(&e.path))
                             {
-                                this.tree.open.retain(|p| !p.starts_with(&removed.path));
-                                this.tree
-                                    .entries
-                                    .retain(|p, _| !p.starts_with(&removed.path));
-                                this.tree
-                                    .requests
-                                    .retain(|p, _| !p.starts_with(&removed.path));
+                                this.tree.invalidate(&removed.path);
                             }
                         }
                         this.rebuild_tree(cx);
@@ -185,8 +198,13 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        this.tree.open.remove(&path);
-                        this.rebuild_tree(cx);
+                        // The saved root may be temporarily offline at startup.
+                        // Its expansion list is still in layout, not yet in
+                        // tree.open. A failed read is not a user collapse.
+                        if !root {
+                            this.tree.invalidate(&path);
+                            this.rebuild_tree(cx);
+                        }
                         this.warn(format!("{} · {e}", path.display()), cx);
                     }
                 }
@@ -213,8 +231,7 @@ impl Workspace {
             self.load_dir(path, false, cx);
         } else {
             // Re-read after a collapse, since hidden directories aren't watched.
-            self.tree.entries.retain(|p, _| !p.starts_with(&path));
-            self.tree.requests.retain(|p, _| !p.starts_with(&path));
+            self.tree.invalidate(&path);
         }
         self.rebuild_tree(cx);
     }

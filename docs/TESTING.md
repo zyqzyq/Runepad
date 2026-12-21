@@ -27,6 +27,8 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 用 `cargo test --release --locked --features ui-tests -- search::engine search_parity syntax_parity markdown` 复测查找、选区映射、折叠、语法导航、缩进和 Markdown。用 `cargo test --release --locked instance::tests::` 复测中文路径、空激活及 Windows 回执删除期间的访问错误。Explorer 扩展的独立 Clippy 和链接器检查见[打包说明](PACKAGING.md)。
 
+用 `cargo test --release --locked --features ui-tests -- files::ui_tests comment escape scratch_ tab_arrows unavailable_folder` 复查重启、占位只读、硬链接、重开脏稿、普通选区、草稿顺序、目录暂时消失和标签滚动。用 `cargo test --release --locked -- oversize open_limit hard_link session_lock` 核对超限指纹、原子替换目标和持有重复句柄时的会话锁。
+
 ## 普通 Release 的真实窗口
 
 在干净的 PowerShell 7.2+ 终端运行。以下示例显式指定输出目录。所有验证文件位于临时目录，运行结束后保留证据。
@@ -135,7 +137,8 @@ python ./bench/summarize.py "$work/web-pair" --json "$work/web-pair.json"
 | 日常编辑 | 多标签重排、关闭左右或其他标签、取消保存、撤销到保存点，检查各标签正文、选区、滚动和撤销历史。退出重启后核对草稿与视图，撤销记录仅在打开的标签内保留。 |
 | 查找与格式 | 测大小写、整词、正则捕获、非法表达式、多行恢复、折叠和多选。后台搜索时继续输入或切换文档，过期结果不得覆盖新修订。 |
 | 文件异常 | 修改有未保存编辑的文件、外部删除、原子替换、只读、存储不足、另存覆盖前再次改动。应保留用户内容并明确提示，关闭失败时窗口保持可恢复。 |
-| 容量与低配 | 恰好 1 MiB、10 MiB 和超限一个字节，长单行、CJK 混排、100 个以上标签。验证语法降级、滚动长尾和磁盘容量限制。使用低内存、集显和远程桌面复测。 |
+| 容量 | 打开恰好 10 MiB 的合成文本，加一个字节后保存、再次保存、另存和覆盖确认。检查超限提示、关闭重开限制、后续编辑的草稿恢复。另测 BOM、UTF-16 和 CRLF 使写出结果越界，外部仅改动文件尾时不得覆盖。 |
+| 低配 | 恰好 1 MiB、长单行、CJK 混排、100 个以上标签。验证语法降级和滚动长尾。使用低内存、集显和远程桌面复测。 |
 | 系统集成 | Windows 验证单实例、受保护测试文件、UAC 取消、资源管理器多选、默认程序、NSIS 卸载和同身份 MSIX 升级。macOS 验证 Finder 打开与 Command 菜单。Linux 分别检查 X11、Wayland 和文件选择器。 |
 
 产物验证见[打包指南](PACKAGING.md)。CI 通过后仍须记录上述场景的实际环境、观察结果及未测项。

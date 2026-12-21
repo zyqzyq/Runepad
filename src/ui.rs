@@ -364,6 +364,53 @@ impl Workspace {
                         })
                         .context_menu(self.menu(Panel::Tab(id), cx))
                 }));
+        let (left, right) = self.tab_arrows;
+        let scroll = self.tab_scroll.clone();
+        let owner = cx.weak_entity();
+        let arrows = h_flex()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, _, cx| {
+                // The strip has now laid out and clamped its offset. Account
+                // for the space the buttons themselves occupy, so they also
+                // disappear when the tabs would fit without them.
+                let width: Pixels = bounds.iter().map(|b| b.size.width).sum();
+                let max = scroll.max_offset().x;
+                let offset = scroll.offset().x;
+                let overflow = max > width + px(1.);
+                let next = (
+                    overflow && offset < px(0.),
+                    overflow && max + offset > px(1.),
+                );
+                if next != (left, right) {
+                    let owner = owner.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if !left && !right && next.0 {
+                                // Keep the active tab in view as the strip narrows.
+                                s.tab_scroll.scroll_to_item(s.layout.active);
+                            }
+                            s.tab_arrows = next;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .when(left, |el| {
+                el.child(
+                    tool(
+                        "previous",
+                        "chevron-left",
+                        self.tr("向左滚动", "Scroll Left"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(false, cx))),
+                )
+            })
+            .when(right, |el| {
+                el.child(
+                    tool("next", "chevron-right", self.tr("向右滚动", "Scroll Right"))
+                        .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(true, cx))),
+                )
+            });
         h_flex()
             .h(px(39.))
             .flex_shrink_0()
@@ -377,20 +424,7 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, w, cx| s.new_tab(w, cx))),
             )
             .child(div().flex_1())
-            .when(self.tabs.len() > 3, |el| {
-                el.child(
-                    tool(
-                        "previous",
-                        "chevron-left",
-                        self.tr("向左滚动", "Scroll Left"),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(false, cx))),
-                )
-                .child(
-                    tool("next", "chevron-right", self.tr("向右滚动", "Scroll Right"))
-                        .on_click(cx.listener(|s, _, _, cx| s.scroll_tabs(true, cx))),
-                )
-            })
+            .child(arrows)
     }
 
     fn scroll_tabs(&self, forward: bool, cx: &mut Cx) {
@@ -438,7 +472,9 @@ impl Workspace {
             .words
             .map(|n| format!("{n} {}", self.tr("词", "words")))
             .unwrap_or("…".into());
-        let label = if t.saving {
+        let label = if t.placeholder() {
+            self.tr("未加载 · 只读", "Unavailable · Read only")
+        } else if t.saving {
             self.tr("正在保存", "Saving")
         } else if t.dirty {
             self.tr("未保存", "Modified")
@@ -463,13 +499,25 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .child(
-                        icon(if t.dirty { "pen-line" } else { "check" })
-                            .size(px(13.))
-                            .text_color(p.accent),
+                        icon(if t.placeholder() {
+                            "circle-alert"
+                        } else if t.dirty {
+                            "pen-line"
+                        } else {
+                            "check"
+                        })
+                        .size(px(13.))
+                        .text_color(p.accent),
                     )
                     .child(label),
             )
-            .when(big, |el| {
+            .when(t.doc.over_open_limit, |el| {
+                el.child(div().text_color(p.folder).child(self.tr(
+                    "超过 10 MiB，关闭后可能无法重开",
+                    "Over 10 MiB, may not reopen after closing",
+                )))
+            })
+            .when(big && !t.doc.over_open_limit, |el| {
                 el.child(
                     div()
                         .text_color(p.folder)
@@ -510,6 +558,7 @@ impl Render for Workspace {
             return root.items_center().justify_center().child("Runepad");
         };
         let editor = component::input::Editor::new(&tab.editor)
+            .readonly(tab.placeholder())
             .bordered(false)
             .appearance(false)
             .font_family(self.editor_font.clone())
@@ -560,12 +609,17 @@ impl Render for Workspace {
                     .flex_1()
                     .child(editor),
             );
-        let root = self
-            .search_keys(root.key_context("Runepad"), cx)
+        // Kit blocks native input in read-only mode. Workspace commands can
+        // also edit programmatically (line operations, comments and replace).
+        let root = root
+            .key_context("Runepad")
+            .when(!tab.placeholder(), |root| {
+                self.search_keys(root, cx)
+                    .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
+            })
             .on_action(cx.listener(|s, _: &Preferences, w, cx| s.settings_dialog(w, cx)))
             .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))
             .on_action(cx.listener(|s, _: &Appearance, w, cx| s.cycle_theme(w, cx)))
-            .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
             .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
             .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
             .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)));

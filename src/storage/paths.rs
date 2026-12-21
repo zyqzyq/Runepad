@@ -48,8 +48,7 @@ pub fn validate_path_for_write(path: &str) -> Result<PathBuf, String> {
     if std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .ok()
-        .as_ref()
-        == Some(&resolved)
+        .is_some_and(|exe| super::same_file(&exe, &resolved))
     {
         return Err("Access to this path is not allowed.".to_string());
     }

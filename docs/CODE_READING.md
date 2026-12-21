@@ -39,7 +39,7 @@
 沿 [files.rs](../src/files.rs) 的 `save_next` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write`、`replace`。
 
 1. 原路径要有预期指纹。另存为既有文件时，先读取目标指纹再要求确认。`pending_save` 帮助避免保存过程中重复打开或写入同一目标。
-2. [paths.rs](../src/storage/paths.rs) 处理路径和换行，[encoding.rs](../src/storage/encoding.rs) 处理编码及 BOM。存盘前验证编码往返和 10 MiB 磁盘字节上限。
+2. [paths.rs](../src/storage/paths.rs) 处理路径和换行，[encoding.rs](../src/storage/encoding.rs) 处理编码及 BOM。打开时限制 10 MiB，存盘前验证编码往返与磁盘指纹。超限写入后提示重开限制。
 3. 在目标所在目录写临时文件并同步，替换前复核指纹和路径。新文件使用 `persist_noclobber` 防止抢占。已有文件的最终检查和重命名之间仍有竞争窗口。
 4. 回到 `save_next` 更新保存基线。写入期间又有输入时，已写的快照与当前内容属于不同修订，标签继续显示修改状态。`run_batch` 用稳定 ID 串行处理全部保存和批量关闭。
 

@@ -285,6 +285,20 @@ impl Workspace {
             return;
         }
         if self.watch.unavailable.contains(&tab.id) {
+            if tab.placeholder() {
+                self.warn(
+                    format!(
+                        "{} · {}",
+                        tab.name(),
+                        self.tr(
+                            "文件未加载，标签只读。请从磁盘重新加载。",
+                            "File unavailable. This tab is read only. Reload it from disk.",
+                        )
+                    ),
+                    cx,
+                );
+                return;
+            }
             self.warn(
                 self.tr(
                     "磁盘文件不可读。请重试加载或另存到其他位置。",
@@ -408,7 +422,11 @@ impl Workspace {
         self.watch.reads.insert(id, token);
         let old = tab.doc.clone();
         let label = encoding.map(str::to_owned);
+        let store = self.store().cloned();
         let work = cx.background_spawn(async move {
+            if store.is_some_and(|s| s.is_internal(&path)) {
+                return Err("会话保留路径。Reserved session path.".into());
+            }
             if !explicit {
                 return storage::read_changed(&old);
             }

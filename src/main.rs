@@ -41,7 +41,6 @@ const LARGE: usize = 1024 * 1024;
 
 struct Tab {
     id: usize,
-    scratch_number: usize,
     scratch: Option<session::Scratch>,
     search: Option<search::Panel>,
     commands: search::Commands,
@@ -58,6 +57,12 @@ struct Tab {
 }
 
 impl Tab {
+    // A missing clean reference has no body. A recovered draft may also lack
+    // a fingerprint, but must stay editable, even when deliberately empty.
+    fn placeholder(&self) -> bool {
+        !self.dirty && self.doc.path.is_some() && self.doc.fingerprint.is_none()
+    }
+
     // A close can beat the debounced file watcher. Keep the open copy if
     // the last known file is gone, unreadable or has just been truncated.
     fn protect_missing(&mut self, cx: &App) {
@@ -73,26 +78,13 @@ impl Tab {
     }
 
     fn name(&self) -> String {
-        if let Some(meta) = &self.scratch {
-            return meta.name.clone();
-        }
         self.doc
             .path
             .as_ref()
-            .and_then(|p| p.file_name())
+            .map(|p| p.file_name().unwrap_or(p.as_os_str()))
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                let name = if &*component::locale() == "en-US" {
-                    "Untitled"
-                } else {
-                    "未命名"
-                };
-                if self.scratch_number == 0 {
-                    name.into()
-                } else {
-                    format!("{name}-{}", self.scratch_number)
-                }
-            })
+            .or_else(|| self.scratch.as_ref().map(|m| m.name.clone()))
+            .unwrap_or_default()
     }
     fn saved(&self, cx: &App) -> Saved<Rope> {
         let editor = self.editor.read(cx);
@@ -172,7 +164,7 @@ struct Workspace {
     editor_font: SharedString,
     tabs: Vec<Tab>,
     next_id: usize,
-    next_scratch: usize,
+    next_scratch: u64,
     access: Access,
     generation: u64,
     checkpoint_due: Option<Instant>,
@@ -182,6 +174,7 @@ struct Workspace {
     watch: watch::Monitor,
     _bounds: Subscription,
     tab_scroll: ScrollHandle,
+    tab_arrows: (bool, bool),
     notice: Option<String>,
     loading: bool,
     _appearance: Subscription,
@@ -248,6 +241,21 @@ impl Workspace {
             }
         });
         let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
+        // Reserve all existing labels first. Older sessions may mix tabs with
+        // and without names, in any order after dragging or closing tabs.
+        let next_scratch = layout
+            .scratch
+            .values()
+            .filter_map(|meta| match meta.name.as_str() {
+                "未命名" | "Untitled" => Some(0),
+                name => name
+                    .strip_prefix("未命名-")
+                    .or_else(|| name.strip_prefix("Untitled-"))?
+                    .parse::<u32>()
+                    .ok(),
+            })
+            .max()
+            .map_or(0, |n| u64::from(n) + 1);
         let mut this = Self {
             _bounds: bounds,
             watch: Default::default(),
@@ -257,14 +265,14 @@ impl Workspace {
             layout,
             tabs: vec![],
             next_id: 0,
-            next_scratch: 0,
+            next_scratch,
             generation: 0,
             checkpoint_due: None,
             pending_save: None,
             debounce: None,
             tree: Default::default(),
             tab_scroll: ScrollHandle::new(),
-
+            tab_arrows: (false, false),
             loading: true,
             _appearance: appearance,
         };
@@ -295,18 +303,24 @@ impl Workspace {
         self.next_id += 1;
         let id = self.next_id;
         let pos = restored.map_or((0, 0), |(_, p)| p);
-        let scratch = restored
-            .and_then(|(index, _)| self.layout.scratch.remove(&index))
-            .filter(|m| doc.path.is_none() && m.valid());
-        if let Some(meta) = &scratch
-            && let Some((prefix, n)) = meta.name.rsplit_once('-')
-            && matches!(prefix, "未命名" | "Untitled")
-            && let Ok(n) = n.parse::<u32>()
-        {
-            self.next_scratch = self.next_scratch.max(n as usize);
-        }
-        let scratch_number = self.next_scratch;
-        self.next_scratch += usize::from(doc.path.is_none());
+        let scratch = doc.path.is_none().then(|| {
+            restored
+                .and_then(|(index, _)| self.layout.scratch.remove(&index))
+                .filter(session::Scratch::valid)
+                .unwrap_or_else(|| {
+                    let prefix = self.tr("未命名", "Untitled");
+                    let number = self.next_scratch;
+                    self.next_scratch += 1;
+                    session::Scratch {
+                        name: if number == 0 {
+                            prefix.into()
+                        } else {
+                            format!("{prefix}-{number}")
+                        },
+                        language: String::new(),
+                    }
+                })
+        });
         let lang = document_language(&doc, scratch.as_ref(), text.len());
         let editor = cx.new(|cx| {
             EditorState::new(w, cx)
@@ -387,7 +401,6 @@ impl Workspace {
         });
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
-            scratch_number,
             scratch,
             search: None,
             commands: search::Commands::new(editor.read(cx)),

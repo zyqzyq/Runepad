@@ -318,9 +318,17 @@ struct State {
 pub struct Store {
     home: PathBuf,
     file: PathBuf,
-    _lock: File,
+    lock: File,
     committed: Mutex<State>,
     legacy: Option<legacy::Source>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a duplicate until exec. Release
+        // ownership now so an immediate restart can acquire the same profile.
+        let _ = self.lock.unlock();
+    }
 }
 
 fn read_optional(file: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
@@ -423,7 +431,7 @@ impl Store {
             file: home.join(CURRENT),
             legacy: legacy::Source::discover(&home),
             home,
-            _lock: lock,
+            lock,
             committed: Mutex::default(),
         })
     }
@@ -609,6 +617,19 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn session_lock_lasts_until_drop_even_with_a_duplicate_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        let duplicate = store.lock.try_clone().unwrap();
+        assert!(Store::open(home.path()).is_err());
+        drop(store);
+        let reopened = Store::open(home.path()).unwrap();
+        drop(duplicate);
+        assert!(Store::open(home.path()).is_err());
+        drop(reopened);
     }
 
     #[test]

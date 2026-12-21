@@ -7,32 +7,27 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 
-struct Fixture {
-    window: WindowHandle<Root>,
-    view: Entity<Workspace>,
-    _home: tempfile::TempDir,
+pub(super) struct Fixture {
+    pub(super) window: WindowHandle<Root>,
+    pub(super) view: Entity<Workspace>,
+    pub(super) _home: tempfile::TempDir,
 }
 
 impl Fixture {
-    fn new(cx: &mut TestAppContext, initial: &str) -> Self {
+    pub(super) fn new(cx: &mut TestAppContext, initial: &str) -> Self {
         Self::with_tab(cx, Document::default(), Some(initial.to_owned()))
     }
 
-    fn with_tab(cx: &mut TestAppContext, doc: Document, draft: Option<String>) -> Self {
+    pub(super) fn with_tab(cx: &mut TestAppContext, doc: Document, draft: Option<String>) -> Self {
         Self::restore(cx, Layout::default(), doc, draft)
     }
 
-    fn restore(
+    pub(super) fn restore(
         cx: &mut TestAppContext,
         layout: Layout,
         doc: Document,
         draft: Option<String>,
     ) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let owner = instance::Instance::acquire(home.path(), &[])
-            .unwrap()
-            .unwrap();
-        let store = Arc::new(Store::open(home.path()).unwrap());
         let saved = Snapshot {
             version: 1,
             layout,
@@ -42,11 +37,24 @@ impl Fixture {
                 position: (0, 0),
             }],
         };
+        Self::with_snapshot(cx, saved)
+    }
+
+    pub(super) fn with_snapshot(cx: &mut TestAppContext, saved: Snapshot<String>) -> Self {
         cx.update(|cx| {
             gpui_kit::init(cx);
             ui::bind(cx);
             search::bind(cx);
         });
+        Self::open(cx, saved)
+    }
+
+    fn open(cx: &mut TestAppContext, saved: Snapshot<String>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let owner = instance::Instance::acquire(home.path(), &[])
+            .unwrap()
+            .unwrap();
+        let store = Arc::new(Store::open(home.path()).unwrap());
         let mut view = None;
         let window = cx.add_window(|w, cx| {
             let (_, urls) = async_channel::unbounded();
@@ -64,17 +72,17 @@ impl Fixture {
         fixture
     }
 
-    fn render(&self, cx: &mut TestAppContext) {
+    pub(super) fn render(&self, cx: &mut TestAppContext) {
         cx.update_window(self.window.into(), |_, w, cx| w.render_frame(cx))
             .unwrap();
     }
 
-    fn key(&self, cx: &mut TestAppContext, key: &str) {
+    pub(super) fn key(&self, cx: &mut TestAppContext, key: &str) {
         cx.simulate_keystrokes(self.window.into(), key);
         self.render(cx);
     }
 
-    fn text(&self, cx: &mut TestAppContext) -> String {
+    pub(super) fn text(&self, cx: &mut TestAppContext) -> String {
         cx.update(|cx| {
             let s = self.view.read(cx);
             s.tabs[s.layout.active].editor.read(cx).text().to_string()
@@ -172,6 +180,123 @@ fn recent_files_are_limited_and_missing_entries_are_removed(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn unavailable_folder_retains_expansion_until_refresh(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("offline");
+    let child = root.join("child");
+    let nested = child.join("nested");
+    let layout = Layout {
+        root: Some(root.clone()),
+        expanded: vec![child.clone(), nested.clone()],
+        ..Default::default()
+    };
+    let app = Fixture::restore(cx, layout, Document::default(), None);
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.notice.is_some());
+            assert!(s.flush(cx));
+            let saved = s.store().unwrap().load().unwrap();
+            assert_eq!(saved.layout.expanded, [child.clone(), nested.clone()]);
+        });
+    });
+    std::fs::create_dir_all(&nested).unwrap();
+    cx.update(|cx| {
+        app.view
+            .update(cx, |s, cx| s.load_dir(root.clone(), true, cx))
+    });
+    cx.run_until_parked();
+    let dirs = [root, child, nested].map(|p| p.canonicalize().unwrap());
+    let visible = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update(|cx| app.view.read(cx).tree.visible_dirs().collect::<Vec<_>>())
+    };
+    assert_eq!(visible(cx), dirs);
+    // A watcher refresh between two renames should drop the cached entries,
+    // then restore them when the real directory is listed again.
+    let hidden = dirs[0].join("tmp");
+    std::fs::rename(&dirs[1], &hidden).unwrap();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            s.load_dir(dirs[1].clone(), false, cx);
+            s.load_dir(dirs[0].clone(), false, cx);
+        })
+    });
+    assert_eq!(visible(cx), dirs[..1]);
+    std::fs::rename(hidden, &dirs[1]).unwrap();
+    cx.update(|cx| {
+        app.view
+            .update(cx, |s, cx| s.load_dir(dirs[0].clone(), false, cx))
+    });
+    assert_eq!(visible(cx), dirs);
+    cx.update(|cx| {
+        app.view
+            .update(cx, |s, cx| s.load_dir(dirs[0].clone(), true, cx))
+    });
+    assert_eq!(visible(cx), dirs);
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.layout.expanded, dirs[1..]);
+            s.close_folder(cx);
+            assert!(s.layout.expanded.is_empty());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn tab_arrows_follow_actual_overflow_and_scroll_direction(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, ScrollDelta, ScrollEvent, point, px, size};
+    let app = Fixture::new(cx, "first");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.new_tab(w, cx);
+            s.new_tab(w, cx);
+            for (i, tab) in s.tabs.iter_mut().enumerate() {
+                tab.scratch.as_mut().unwrap().name = format!("a-long-file-name-for-the-tabs-{i}");
+            }
+            s.activate(0, w, cx);
+        });
+    })
+    .unwrap();
+    let arrows = |cx: &mut TestAppContext| {
+        // One frame measures the strip, the next renders its controls.
+        app.render(cx);
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, _| {
+            (
+                w.try_find("previous").is_some(),
+                w.try_find("next").is_some(),
+            )
+        })
+        .unwrap()
+    };
+    cx.simulate_window_resize(app.window.into(), size(px(440.), px(480.)));
+    assert_eq!(arrows(cx), (false, true));
+    cx.update_window(app.window.into(), |_, w, cx| w.click("next", cx))
+        .unwrap();
+    assert_eq!(arrows(cx), (true, true));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.dispatch_event(
+            ScrollEvent {
+                position: app.view.read(cx).tab_scroll.bounds().center(),
+                delta: ScrollDelta::Lines(point(0., 100.)),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(arrows(cx), (false, true));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.new_tab(w, cx));
+    })
+    .unwrap();
+    assert_eq!(arrows(cx), (true, false));
+    cx.simulate_window_resize(app.window.into(), size(px(1800.), px(480.)));
+    assert_eq!(arrows(cx), (false, false));
+}
+
+#[gpui_kit::test]
 fn moving_an_inactive_tab_preserves_focus_and_both_undo_stacks(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "first");
     let ids = cx
@@ -232,16 +357,52 @@ fn scratch_metadata_follows_the_tab_through_reordering_and_checkpoint(cx: &mut T
     cx.update(|cx| {
         app.view.update(cx, |s, cx| {
             assert_eq!(s.tabs[0].name(), "未命名-7");
-            assert_eq!(s.tabs[1].scratch_number, 8);
+            assert_eq!(s.tabs[1].name(), s.tr("未命名-8", "Untitled-8"));
             s.reorder_tab(s.tabs[0].id, s.tabs[1].id, cx);
             assert!(s.flush(cx));
             let saved = s.store().unwrap().load().unwrap();
-            assert_eq!(saved.layout.scratch.len(), 1);
+            assert_eq!(saved.layout.scratch.len(), 2);
+            assert_eq!(saved.layout.scratch[&0].name, s.tabs[0].name());
             assert_eq!(saved.layout.scratch[&1].name, "未命名-7");
             assert_eq!(saved.layout.scratch[&1].language, "python");
             assert_eq!(saved.tabs[1].draft.as_deref(), Some("# 变量 = 1"));
             assert!(saved.tabs[1].doc.path.is_none());
         });
+    });
+}
+
+#[gpui_kit::test]
+fn native_scratch_names_survive_reorder_restart_and_new_tabs(cx: &mut TestAppContext) {
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "en-US".into(),
+            ..Default::default()
+        },
+        Document::default(),
+        Some("first".into()),
+    );
+    app.shortcut(cx, "n");
+    app.input(cx, "second");
+    app.shortcut(cx, "n");
+    let saved = cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            s.reorder_tab(s.tabs[2].id, s.tabs[0].id, cx);
+            assert!(s.flush(cx));
+            s.store().unwrap().load().unwrap()
+        })
+    });
+    let reopened = Fixture::open(cx, saved);
+    assert_eq!(reopened.text(cx), "");
+    reopened.shortcut(cx, "n");
+    cx.update(|cx| {
+        let s = reopened.view.read(cx);
+        assert_eq!(
+            s.tabs.iter().map(super::Tab::name).collect::<Vec<_>>(),
+            ["Untitled-2", "Untitled", "Untitled-1", "Untitled-3"]
+        );
+        assert_eq!(s.tabs[1].editor.read(cx).text().to_string(), "first");
+        assert_eq!(s.tabs[2].editor.read(cx).text().to_string(), "second");
     });
 }
 
@@ -473,7 +634,7 @@ fn unverified_legacy_draft_survives_startup_watcher_and_checkpoint(cx: &mut Test
 }
 
 impl Fixture {
-    fn shortcut(&self, cx: &mut TestAppContext, key: &str) {
+    pub(super) fn shortcut(&self, cx: &mut TestAppContext, key: &str) {
         let main = if cfg!(target_os = "macos") {
             "cmd"
         } else {
@@ -484,14 +645,14 @@ impl Fixture {
         self.render(cx);
     }
 
-    fn input(&self, cx: &mut TestAppContext, text: &str) {
+    pub(super) fn input(&self, cx: &mut TestAppContext, text: &str) {
         cx.update_window(self.window.into(), |_, w, cx| w.input(text, cx))
             .unwrap();
         cx.run_until_parked();
         self.render(cx);
     }
 
-    fn selections(&self, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> {
+    pub(super) fn selections(&self, cx: &mut TestAppContext) -> Vec<std::ops::Range<usize>> {
         cx.update(|cx| {
             let s = self.view.read(cx);
             s.tabs[s.layout.active]

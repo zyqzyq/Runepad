@@ -1,7 +1,7 @@
 //! CodeMirror compares NFKD text, lowercasing after decomposition. The editor
 //! and every returned range still refer to the original UTF-8, never a
-//! normalized copy. A match inside a decomposed character can be selected
-//! and highlighted, but must not replace any part of that character.
+//! normalized copy. Require both ends to fall on source character boundaries
+//! so every previewed or selected match can also be replaced safely.
 use super::{Capture, Error, Operation, Options, whole_word};
 use std::collections::VecDeque;
 use unicode_normalization::UnicodeNormalization;
@@ -12,14 +12,12 @@ pub(super) fn matches<'a>(
     options: Options,
     op: Operation,
 ) -> impl Iterator<Item = Result<Capture<'a>, Error>> + 'a {
-    let normalized = needle.nfkd().collect::<String>();
-    let pattern: Vec<_> = if options.case {
-        normalized
-    } else {
-        normalized.to_lowercase()
+    // Apply the same per-scalar normalization on both sides. Lowercasing
+    // a whole query can introduce context-dependent forms (Greek sigma).
+    let mut pattern = Vec::new();
+    for ch in needle.chars() {
+        normalize(ch, options.case, &mut pattern);
     }
-    .chars()
-    .collect();
     // KMP prefix links let reverse navigation include overlaps. Only keep the
     // last pattern-length source offsets, even in a multi-megabyte document.
     let mut prefix = vec![0; pattern.len()];
@@ -36,17 +34,7 @@ pub(super) fn matches<'a>(
     let mut units = Vec::new();
     text.char_indices().filter_map(move |(start, ch)| {
         units.clear();
-        if ch.is_ascii() {
-            units.push(if options.case {
-                ch
-            } else {
-                ch.to_ascii_lowercase()
-            });
-        } else if options.case {
-            units.extend(ch.nfkd());
-        } else {
-            units.extend(ch.nfkd().flat_map(char::to_lowercase));
-        }
+        normalize(ch, options.case, &mut units);
         for (ix, &unit) in units.iter().enumerate() {
             if offsets.len() == pattern.len() {
                 offsets.pop_front();
@@ -61,17 +49,30 @@ pub(super) fn matches<'a>(
             }
             n = prefix[n - 1];
             let (from, aligned) = *offsets.front()?;
+            if !aligned || ix + 1 != units.len() {
+                // Keep the KMP suffix. For example, the first "ii" in
+                // "ﬁii" starts inside the ligature, the second is valid.
+                continue;
+            }
             let range = from..start + ch.len_utf8();
             if options.word && !whole_word(text, &range) {
                 continue;
             }
-            let precise = aligned && ix + 1 == units.len();
-            if !overlap || !precise {
+            if !overlap {
                 n = 0;
             }
-            // As in SearchCursor, return at most one hit per source code point.
-            return Some(Ok(Capture::Literal(range, precise)));
+            return Some(Ok(Capture::Literal(range)));
         }
         None
     })
+}
+
+fn normalize(ch: char, case: bool, units: &mut Vec<char>) {
+    if ch.is_ascii() {
+        units.push(if case { ch } else { ch.to_ascii_lowercase() });
+    } else if case {
+        units.extend(ch.nfkd());
+    } else {
+        units.extend(ch.nfkd().flat_map(char::to_lowercase));
+    }
 }

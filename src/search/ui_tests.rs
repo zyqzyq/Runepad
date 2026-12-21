@@ -39,6 +39,21 @@ fn undo_selection_retains_two_hundred_changes_in_one_revision(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn escape_collapses_an_ordinary_selection_at_its_active_end(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a中🙂");
+    app.shortcut(cx, "a");
+    app.key(cx, "escape");
+    assert_eq!(app.selections(cx), vec![8..8]);
+    app.key(cx, "shift-left");
+    app.key(cx, "shift-left");
+    assert_eq!(app.selections(cx), vec![1..8]);
+    app.key(cx, "escape");
+    assert_eq!(app.selections(cx), vec![1..1]);
+    app.input(cx, "!");
+    assert_eq!(app.text(cx), "a!中🙂");
+}
+
+#[gpui_kit::test]
 fn preview_spans_long_regex_without_clipping_or_false_end(cx: &mut TestAppContext) {
     let doc = format!("前{}\n尾", "中".repeat(50_000));
     let app = Fixture::new(cx, &doc);
@@ -64,7 +79,10 @@ fn preview_and_replacement_keep_original_unicode_offsets(cx: &mut TestAppContext
     assert_eq!(preview(&app, cx), vec![4..7, 8..10]);
     app.shortcut(cx, "a");
     app.input(cx, "f");
-    assert_eq!(preview(&app, cx), vec![4..7, 8..9]);
+    assert_eq!(preview(&app, cx), vec![8..9]);
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![8..9]);
     app.key(cx, "tab");
     app.input(cx, "X");
     cx.update_window(app.window.into(), |_, w, cx| w.click("rx-all", cx))
@@ -72,7 +90,7 @@ fn preview_and_replacement_keep_original_unicode_offsets(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(app.text(cx), "Ａ ﬁ Xi é e");
     app.render(cx);
-    assert_eq!(preview(&app, cx), vec![4..7]);
+    assert!(preview(&app, cx).is_empty());
     app.key(cx, "escape");
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), original);

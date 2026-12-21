@@ -178,7 +178,33 @@ try {
             $s.layout.active -eq 6 -and $s.tabs[6].doc.path.EndsWith($last)
     }
     Close-IsolatedRunepad $restart
-    Confirm-Drafts ([IO.File]::ReadAllText($session) | ConvertFrom-Json)
+    $closed = [IO.File]::ReadAllText($session) | ConvertFrom-Json
+    Confirm-Drafts $closed
+
+    # Seed a separate restart only after verifying the untouched checkpoint.
+    # Both ranges are still in bounds after a same-size external rewrite.
+    foreach ($i in 4,5) {
+        $closed.tabs[$i].position = @(0,1)
+        $closed.layout.views[$i].selections = ConvertFrom-Json -NoEnumerate '[[{"start":1,"end":5},true]]'
+    }
+    [IO.File]::WriteAllText($session, ($closed | ConvertTo-Json -Compress -Depth 20))
+    [IO.File]::WriteAllText($first, 'external')
+    $viewCheck = Start-IsolatedRunepad
+    $null = Wait-RunepadState $viewCheck 'External rewrite recognized during a separate restart' {
+        param($s,$title)
+        $title.Contains([IO.Path]::GetFileName($last)) -and
+            $s.tabs[4].doc.fingerprint -cne $closed.tabs[4].doc.fingerprint
+    }
+    Close-IsolatedRunepad $viewCheck
+    $restored = [IO.File]::ReadAllText($session) | ConvertFrom-Json
+    Confirm-Drafts $restored
+    $changed = $restored.layout.views[4].selections[0]
+    $unchanged = $restored.layout.views[5].selections[0]
+    Assert-Workflow ($changed[0].start -eq 0 -and $changed[0].end -eq 0 -and
+        $restored.tabs[4].doc.fingerprint -cne $closed.tabs[4].doc.fingerprint -and
+        $restored.tabs[4].position[1] -eq 0) 'Restart discarded stale selection and cursor after same-size external rewrite'
+    Assert-Workflow ($unchanged[0].start -eq 1 -and $unchanged[0].end -eq 5 -and $unchanged[1] -and
+        $restored.tabs[5].doc.fingerprint -ceq $closed.tabs[5].doc.fingerprint) 'Restart preserved reversed selection for unchanged bytes'
     Assert-Workflow ((Get-FileHash -LiteralPath $original).Hash -eq $originalHash -and
         [IO.File]::ReadAllText($unverified) -ceq 'original' -and ![IO.File]::Exists($watched)) 'No draft was written to its original path'
     $backups = @(Get-ChildItem -LiteralPath (Join-Path $profileDir 'legacy-backups') -Directory)

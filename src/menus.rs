@@ -301,7 +301,7 @@ impl Workspace {
             "html" | "markdown" => CommentStyle::Block("<!--", "-->"),
             _ => return,
         };
-        self.transform_comments(false, |value| style.toggle(value), w, cx);
+        self.transform_comments(false, style, w, cx);
     }
 
     pub(super) fn comment(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -319,12 +319,12 @@ impl Workspace {
                 cx,
             );
         };
-        self.transform_comments(true, |value| style.toggle(value), w, cx);
+        self.transform_comments(true, style, w, cx);
     }
 }
 
-#[derive(Clone, Copy)]
-enum CommentStyle {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CommentStyle {
     Line(&'static str),
     Block(&'static str, &'static str),
 }
@@ -350,79 +350,23 @@ fn comment_style(path: Option<&Path>, scratch: Option<&session::Scratch>) -> Opt
     }
 }
 
-impl CommentStyle {
-    fn toggle(self, block: &str) -> Option<String> {
-        let (open, close) = match self {
-            Self::Line(marker) => return Some(toggle(block, marker)),
-            Self::Block(open, close) => (open, close),
-        };
-        if let Some(body) = block.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
-            if body.contains(close) || body.contains(open) {
-                return None;
-            }
-            let body = body.strip_prefix(' ').unwrap_or(body);
-            return Some(body.strip_suffix(' ').unwrap_or(body).to_owned());
-        }
-        if block.contains(close) || block.contains(open) || (open == "<!--" && block.contains("--"))
-        {
-            return None;
-        }
-        Some(format!("{open} {block} {close}"))
-    }
-}
-
-fn toggle(block: &str, marker: &str) -> String {
-    let remove = block
-        .split('\n')
-        .all(|l| l.trim_start().starts_with(marker));
-    block
-        .split('\n')
-        .map(|line| {
-            let body = line.trim_start();
-            let indent = &line[..line.len() - body.len()];
-            if remove {
-                let rest = &body[marker.len()..];
-                format!("{indent}{}", rest.strip_prefix(' ').unwrap_or(rest))
-            } else {
-                format!("{indent}{marker} {body}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Path, comment_style, toggle};
-    #[test]
-    fn comment_roundtrip() {
-        for text in ["", "  空白\n\t第二行\n", "fn main() {}"] {
-            assert_eq!(toggle(&toggle(text, "//"), "//"), text);
-        }
-    }
+    use super::{CommentStyle::*, Path, comment_style};
 
     #[test]
     fn comments_respect_file_syntax() {
         for (path, expected) in [
-            ("test.jsonc", "// 中文"),
-            ("test.py", "# 中文"),
-            ("test.tsx", "// 中文"),
-            ("test.css", "/* 中文 */"),
-            ("test.md", "<!-- 中文 -->"),
-            ("test.HTML", "<!-- 中文 -->"),
+            ("test.jsonc", Line("//")),
+            ("test.py", Line("#")),
+            ("test.tsx", Line("//")),
+            ("test.css", Block("/*", "*/")),
+            ("test.md", Block("<!--", "-->")),
+            ("test.HTML", Block("<!--", "-->")),
         ] {
-            let syntax = comment_style(Some(Path::new(path)), None).unwrap();
-            assert_eq!(syntax.toggle("中文").unwrap(), expected);
-            for text in ["", "  中文", "空白\n\t第二行\n"] {
-                let commented = syntax.toggle(text).unwrap();
-                assert_eq!(syntax.toggle(&commented).unwrap(), text);
-            }
+            assert_eq!(comment_style(Some(Path::new(path)), None), Some(expected));
         }
         assert!(comment_style(Some(Path::new("标准.JSON")), None).is_none());
         assert!(comment_style(None, None).is_none());
-        let css = comment_style(Some(Path::new("a.css")), None).unwrap();
-        assert!(css.toggle("/* a */ b /* c */").is_none());
-        let html = comment_style(Some(Path::new("a.html")), None).unwrap();
-        assert!(html.toggle("a --> b").is_none());
     }
 }

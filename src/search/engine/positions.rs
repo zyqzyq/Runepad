@@ -1,4 +1,4 @@
-//! Map the two boundaries of each selection while building Replace All.
+//! Map the two boundaries of each selection while building an edit.
 //! Keep only the offsets requested by the editor, not an entry per change.
 use std::ops::Range;
 
@@ -8,7 +8,7 @@ struct Boundary {
     index: usize,
 }
 
-pub(super) struct Map {
+pub(in crate::search) struct Map {
     pending: Vec<Boundary>,
     mapped: Vec<usize>,
     source: usize,
@@ -16,17 +16,17 @@ pub(super) struct Map {
 }
 
 impl Map {
-    pub(super) fn new(selections: &[(Range<usize>, bool)]) -> Self {
+    pub(in crate::search) fn new(selections: &[(Range<usize>, bool)], caret_after: bool) -> Self {
         let mut pending = Vec::with_capacity(2 * selections.len());
         for (i, (range, _)) in selections.iter().enumerate() {
             pending.push(Boundary {
                 offset: range.start,
-                right: !range.is_empty(),
+                right: !range.is_empty() || caret_after,
                 index: 2 * i,
             });
             pending.push(Boundary {
                 offset: range.end,
-                right: false,
+                right: range.is_empty() && caret_after,
                 index: 2 * i + 1,
             });
         }
@@ -39,7 +39,7 @@ impl Map {
         }
     }
 
-    pub(super) fn track(&mut self, original: Range<usize>, edited: Range<usize>) {
+    pub(in crate::search) fn track(&mut self, original: Range<usize>, edited: Range<usize>) {
         while let Some(b) = self.pending.last() {
             if b.offset > original.end {
                 break;
@@ -59,7 +59,7 @@ impl Map {
         self.output = edited.end;
     }
 
-    pub(super) fn finish(mut self, selections: &mut [(Range<usize>, bool)]) {
+    pub(in crate::search) fn finish(mut self, selections: &mut [(Range<usize>, bool)]) {
         for b in self.pending {
             self.mapped[b.index] = self.output + (b.offset - self.source);
         }
@@ -79,7 +79,7 @@ fn maps_direction_and_cursor_with_insertions_and_overlapping_endpoints() {
         (6..9, false),
         (7..7, false),
     ];
-    let mut map = Map::new(&ranges);
+    let mut map = Map::new(&ranges, false);
     map.track(0..5, 0..2);
     map.track(7..7, 4..8);
     map.finish(&mut ranges);

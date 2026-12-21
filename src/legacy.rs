@@ -441,6 +441,7 @@ impl OldSession {
             tabs.push(Saved {
                 doc: Document {
                     large_on_disk: false,
+                    over_open_limit: false,
                     path,
                     encoding: t.encoding,
                     eol: if t.line_ending == "CRLF" {

@@ -12,10 +12,17 @@ use std::{
 const LIMIT: u64 = 1024 * 1024;
 
 pub struct Instance {
-    _owner: File,
+    owner: File,
     watcher: Option<RecommendedWatcher>,
     inbox: PathBuf,
     wake: async_channel::Receiver<()>,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // As for session.lock, do not wait for inherited descriptors to close.
+        let _ = self.owner.unlock();
+    }
 }
 
 impl Instance {
@@ -72,7 +79,7 @@ impl Instance {
         })
         .ok();
         Ok(Some(Self {
-            _owner: lock,
+            owner: lock,
             watcher,
             inbox,
             wake,

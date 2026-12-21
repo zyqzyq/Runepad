@@ -5,7 +5,8 @@ struct Loaded {
     doc: Document,
     text: String,
     dirty: bool,
-    pos: (u32, u32),
+    // Positions and view offsets are only meaningful for the saved body.
+    pos: Option<(u32, u32)>,
     unavailable: Option<String>,
 }
 
@@ -25,40 +26,57 @@ impl Loaded {
             doc,
             text,
             dirty: false,
-            pos: (0, 0),
+            pos: None,
             unavailable: None,
         })
     }
 
-    fn restore(tab: Saved<String>) -> Result<Self, String> {
+    fn restore(tab: Saved<String>, store: &Store) -> Result<Self, String> {
+        let mut pos = Some(tab.position);
         let (doc, text, dirty) = match (tab.draft, tab.doc.path.as_deref()) {
             (Some(text), path) => {
-                let large = path
+                let len = path
                     .and_then(|p| std::fs::metadata(p).ok())
-                    .is_some_and(|m| m.is_file() && m.len() >= LARGE as u64);
+                    .filter(|m| m.is_file())
+                    .map_or(0, |m| m.len());
                 (
                     Document {
-                        large_on_disk: large,
+                        large_on_disk: len >= LARGE as u64,
+                        over_open_limit: len > storage::OPEN_LIMIT,
                         ..tab.doc
                     },
                     text,
                     true,
                 )
             }
-            (None, Some(_)) => {
-                match storage::restore_clean(&tab.doc) {
-                    Ok((doc, text)) => (doc, text, false),
+            (None, Some(path)) => {
+                let loaded = if store.is_internal(path) {
+                    Err("会话保留路径。Reserved session path.".into())
+                } else {
+                    storage::restore_clean(&tab.doc)
+                };
+                match loaded {
+                    Ok((doc, text)) => {
+                        if doc.fingerprint != tab.doc.fingerprint
+                            || doc.encoding != tab.doc.encoding
+                        {
+                            pos = None;
+                        }
+                        (doc, text, false)
+                    }
                     Err(error) => {
                         // Keep a missing clean tab as a retryable reference. Never
                         // give its empty placeholder a permit to overwrite disk.
                         return Ok(Self {
                             doc: Document {
                                 fingerprint: None,
+                                over_open_limit: std::fs::metadata(path)
+                                    .is_ok_and(|m| m.is_file() && m.len() > storage::OPEN_LIMIT),
                                 ..tab.doc
                             },
                             text: String::new(),
                             dirty: false,
-                            pos: tab.position,
+                            pos: None,
                             unavailable: Some(error),
                         });
                     }
@@ -70,9 +88,23 @@ impl Loaded {
             doc,
             text,
             dirty,
-            pos: tab.position,
+            pos,
             unavailable: None,
         })
+    }
+}
+
+// Keep the requested name even on read errors. An already open tab can
+// still be focused and checked if its file was removed or grew past 10 MiB.
+struct Opened {
+    path: PathBuf,
+    result: Result<Loaded, String>,
+}
+
+impl Opened {
+    fn read(path: PathBuf, pending: Option<&Path>) -> Self {
+        let result = Loaded::from_disk(&path).and_then(|t| t.check_pending(pending));
+        Self { path, result }
     }
 }
 
@@ -89,11 +121,17 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        let Some(store) = self.store().cloned() else {
+            return;
+        };
         let work = cx.background_spawn(async move {
-            let restored = tabs.into_iter().map(Loaded::restore).collect::<Vec<_>>();
+            let restored = tabs
+                .into_iter()
+                .map(|tab| Loaded::restore(tab, &store))
+                .collect::<Vec<_>>();
             let opened = paths
                 .into_iter()
-                .map(|p| Loaded::from_disk(&p))
+                .map(|p| Opened::read(p, None))
                 .collect::<Vec<_>>();
             (restored, opened)
         });
@@ -109,9 +147,16 @@ impl Workspace {
                                 active = this.tabs.len();
                             }
                             let missing = t.unavailable;
-                            this.append(t.doc, t.text, t.dirty, Some((i, t.pos)), w, cx);
-                            if let Some(view) = views.get(i)
-                                && missing.is_none()
+                            this.append(
+                                t.doc,
+                                t.text,
+                                t.dirty,
+                                Some((i, t.pos.unwrap_or_default())),
+                                w,
+                                cx,
+                            );
+                            if t.pos.is_some()
+                                && let Some(view) = views.get(i)
                                 && let Some(tab) = this.tabs.last()
                             {
                                 tab.editor.update(cx, |s, cx| {
@@ -184,10 +229,20 @@ impl Workspace {
         .detach();
     }
 
-    fn accept_files(&mut self, batch: Vec<Result<Loaded, String>>, w: &mut Window, cx: &mut Cx) {
+    fn open_tab(&self, path: &Path) -> Option<usize> {
+        let key = session::recent_key(path);
+        self.tabs.iter().position(|t| {
+            t.doc
+                .path
+                .as_ref()
+                .is_some_and(|p| session::recent_key(p) == key)
+        })
+    }
+
+    fn accept_files(&mut self, batch: Vec<Opened>, w: &mut Window, cx: &mut Cx) {
         let mut active = None;
-        for res in batch {
-            match res.and_then(|t| t.check_pending(self.pending_save.as_deref())) {
+        for Opened { path, result } in batch {
+            match result.and_then(|t| t.check_pending(self.pending_save.as_deref())) {
                 Ok(t) => {
                     if t.doc
                         .path
@@ -207,18 +262,13 @@ impl Workspace {
                     if let Some(path) = &t.doc.path {
                         self.remember(path, cx);
                     }
-                    // A fresh open may refer to a hard link of an existing
-                    // document. Focus it without replacing its editor or draft.
-                    // Restored drafts are appended separately above.
+                    // Atomic saves replace one directory entry. A different
+                    // hard link must keep its own name, even for identical bytes.
                     if let Some(path) = &t.doc.path
-                        && let Some(i) = self.tabs.iter().position(|tab| {
-                            tab.doc
-                                .path
-                                .as_deref()
-                                .is_some_and(|p| storage::same_file(p, path))
-                        })
+                        && let Some(i) = self.open_tab(path)
                     {
                         active = Some(i);
+                        self.read_again(i, false, None, w, cx);
                         continue;
                     }
                     if self.tabs.len() == 1
@@ -234,6 +284,10 @@ impl Workspace {
                     active = Some(self.tabs.len());
                     self.append(t.doc, t.text, false, None, w, cx);
                 }
+                Err(_) if let Some(i) = self.open_tab(&path) => {
+                    active = Some(i);
+                    self.read_again(i, false, None, w, cx);
+                }
                 Err(e) => self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx),
             }
         }
@@ -247,41 +301,22 @@ impl Workspace {
         if self.loading || self.composing(cx) {
             return;
         }
-        let key = session::recent_key(&path);
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.doc
-                .path
-                .as_ref()
-                .is_some_and(|p| session::recent_key(p) == key)
-        }) {
+        if let Some(index) = self.open_tab(&path) {
             self.activate(index, w, cx);
+            self.read_again(index, false, None, w, cx);
             return;
         }
         let pending = self.pending_save.clone();
-        let work = cx.background_spawn(async move {
-            let result = Loaded::from_disk(&path);
-            (path, result)
-        });
+        let work = cx.background_spawn(async move { Opened::read(path, pending.as_deref()) });
         cx.spawn_in(w, async move |weak, cx| {
-            let (path, result) = work.await;
+            let opened = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if result.is_err()
-                    && !this.tabs.iter().any(|t| {
-                        t.doc
-                            .path
-                            .as_ref()
-                            .is_some_and(|p| session::recent_key(p) == key)
-                    })
-                {
-                    this.layout.recent.retain(|p| p != &path);
+                if opened.result.is_err() && this.open_tab(&opened.path).is_none() {
+                    this.layout.recent.retain(|p| p != &opened.path);
                     menus::native(&this.layout, cx);
                     this.schedule(cx);
                 }
-                this.accept_files(
-                    vec![result.and_then(|t| t.check_pending(pending.as_deref()))],
-                    w,
-                    cx,
-                );
+                this.accept_files(vec![opened], w, cx);
             });
         })
         .detach();
@@ -300,7 +335,7 @@ impl Workspace {
         let work = cx.background_spawn(async move {
             paths
                 .into_iter()
-                .map(|p| Loaded::from_disk(&p)?.check_pending(pending.as_deref()))
+                .map(|p| Opened::read(p, pending.as_deref()))
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(w, async move |weak, cx| {
@@ -351,15 +386,17 @@ impl Workspace {
         let encoding = label.to_owned();
         let pending = self.pending_save.clone();
         let task = cx.background_spawn(async move {
-            let (doc, text) = storage::read_as(&path, Some(&encoding))?;
-            Loaded {
-                doc,
-                text,
-                dirty: false,
-                pos: (0, 0),
-                unavailable: None,
-            }
-            .check_pending(pending.as_deref())
+            let result = storage::read_as(&path, Some(&encoding)).and_then(|(doc, text)| {
+                Loaded {
+                    doc,
+                    text,
+                    dirty: false,
+                    pos: None,
+                    unavailable: None,
+                }
+                .check_pending(pending.as_deref())
+            });
+            Opened { path, result }
         });
         cx.spawn_in(w, async move |weak, cx| {
             let entry = task.await;
@@ -394,6 +431,7 @@ impl Workspace {
         let id = tab.id;
         tab.baseline = Some(baseline);
         tab.doc = doc;
+        let oversized = tab.doc.over_open_limit;
         tab.scratch = None;
         tab.dirty = tab.revision != rev;
         let state = tab.editor.read(cx);
@@ -406,12 +444,21 @@ impl Workspace {
                 s.set_indent_guides(lang != "text", w, cx);
             });
         }
+        let settled = !tab.dirty && !composing;
         if tab.dirty {
             tab.revision += 1;
             self.count_words(id, w, cx);
-            return false;
         }
-        !composing
+        if oversized {
+            self.warn(
+                format!("{} · {}", self.tabs[index].name(), self.tr(
+                "已保存，文件超过 10 MiB，关闭后可能无法用 Runepad 重新打开。",
+                "Saved. This file exceeds 10 MiB and may not reopen in Runepad after closing.",
+            )),
+                cx,
+            );
+        }
+        settled
     }
 
     fn save_next(
@@ -444,7 +491,7 @@ impl Workspace {
             return;
         }
         let doc = tab.doc.clone();
-        if !tab.dirty && doc.path.is_some() && doc.fingerprint.is_none() {
+        if tab.placeholder() {
             // A clean, unavailable tab is a placeholder, not an empty file.
             return self.warn(
                 self.tr(
@@ -497,10 +544,11 @@ impl Workspace {
         }
         if self.tabs.iter().any(|t| {
             t.id != tab.id
-                && t.doc
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| storage::same_file(p, &target.path))
+                && t.doc.path.as_deref().is_some_and(|p| {
+                    p == target.path
+                        || (doc.path.as_ref() != Some(&target.path)
+                            && storage::same_file(p, &target.path))
+                })
         }) {
             return self.warn(
                 self.tr(
@@ -511,6 +559,7 @@ impl Workspace {
                 cx,
             );
         }
+        let store = store.clone();
         self.pending_save = Some(target.path.clone());
         let tab = &mut self.tabs[index];
         let (id, rev) = (tab.id, tab.revision);
@@ -532,7 +581,9 @@ impl Workspace {
                     match approved {
                         Some(doc) => {
                             cx.background_spawn(async move {
-                                storage::write(&doc, target, &text.to_string())
+                                storage::write_checked(&doc, target, &text.to_string(), |path| {
+                                    store.is_internal(path)
+                                })
                             })
                             .await
                         }
@@ -588,7 +639,9 @@ impl Workspace {
                         if let Some(path) = path {
                             this.remember(&path, cx);
                         }
-                        this.notice = None;
+                        if batch.is_none() && !this.tabs[index].doc.over_open_limit {
+                            this.notice = None;
+                        }
                         if close && settled && !this.composing(cx) {
                             this.remove(index, w, cx);
                         } else {
@@ -712,6 +765,16 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.layout.active) else {
             return;
         };
+        if tab.placeholder() {
+            return self.warn(
+                self.tr(
+                    "文件未加载，无法转换格式。请先从磁盘重新加载。",
+                    "File unavailable. Reload it before converting the format.",
+                )
+                .into(),
+                cx,
+            );
+        }
         if tab.saving || tab.editor.read(cx).is_composing() {
             return self.warn(
                 self.tr(
@@ -790,7 +853,10 @@ fn approve_save(
 #[cfg(test)]
 mod tests {
     use super::Loaded;
-    use crate::{session::Saved, storage};
+    use crate::{
+        session::{Saved, Store},
+        storage,
+    };
 
     #[test]
     fn closing_before_watch_events_still_detects_removed_and_truncated_files() {
@@ -836,11 +902,14 @@ mod tests {
         std::fs::write(&path, "original").unwrap();
         let (doc, _) = storage::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let loaded = Loaded::restore(Saved {
-            doc,
-            draft: None,
-            position: (4, 0),
-        })
+        let loaded = Loaded::restore(
+            Saved {
+                doc,
+                draft: None,
+                position: (4, 0),
+            },
+            &Store::open(dir.path()).unwrap(),
+        )
         .unwrap();
         assert!(loaded.unavailable.is_some());
         std::fs::write(&path, "externally recreated").unwrap();
@@ -854,11 +923,14 @@ mod tests {
         std::fs::write(&file, "disk").unwrap();
         let (doc, _) = storage::read(&file).unwrap();
         std::fs::write(&file, "external").unwrap();
-        let loaded = Loaded::restore(Saved {
-            doc,
-            draft: Some(String::new()),
-            position: (0, 0),
-        })
+        let loaded = Loaded::restore(
+            Saved {
+                doc,
+                draft: Some(String::new()),
+                position: (0, 0),
+            },
+            &Store::open(dir.path()).unwrap(),
+        )
         .unwrap();
         assert!(loaded.dirty && loaded.text.is_empty());
         let target = storage::select(&loaded.doc, &file)
@@ -868,3 +940,6 @@ mod tests {
         assert!(storage::write(&loaded.doc, target, &loaded.text).is_err());
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;

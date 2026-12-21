@@ -3,6 +3,7 @@
 mod literal;
 mod pattern;
 mod positions;
+pub(super) use positions::Map;
 use std::ops::Range;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -67,7 +68,7 @@ pub(super) fn unquote(raw: &str) -> String {
 }
 
 enum Capture<'a> {
-    Literal(Range<usize>, bool),
+    Literal(Range<usize>),
     Linear(regex::Captures<'a>),
     Extended(fancy_regex::Captures<'a, str>),
 }
@@ -75,7 +76,7 @@ enum Capture<'a> {
 impl Capture<'_> {
     fn range(&self, index: usize) -> Option<Range<usize>> {
         match self {
-            Self::Literal(range, _) => (index == 0).then(|| range.clone()),
+            Self::Literal(range) => (index == 0).then(|| range.clone()),
             Self::Linear(cap) => cap.get(index).map(|m| m.range()),
             Self::Extended(cap) => cap.get(index).map(|m| m.range()),
         }
@@ -371,7 +372,7 @@ pub(super) fn run_mapped(
         vec![Part::Text(&replacement)]
     };
     let mut selected = Vec::new();
-    let mut positions = (op == Operation::ReplaceAll).then(|| positions::Map::new(selections));
+    let mut positions = (op == Operation::ReplaceAll).then(|| Map::new(selections, false));
     let mut output = String::new();
     let mut last = 0;
     let mut total = 0;
@@ -382,11 +383,6 @@ pub(super) fn run_mapped(
         let cap = cap?;
         let Some(range) = cap.range(0) else { continue };
         if options.regex && options.word && !whole_word(text, &range) {
-            continue;
-        }
-        if matches!(op, Operation::Replace | Operation::ReplaceAll)
-            && matches!(cap, Capture::Literal(_, false))
-        {
             continue;
         }
         total += 1;
@@ -651,7 +647,7 @@ mod tests {
         let text = "é e\u{301} e Ｅ ﬁ";
         assert_eq!(
             run(text, "e", "", 0..0, Select, Options::default()).unwrap(),
-            Some(Outcome::Select(vec![0..2, 3..4, 7..8, 9..12]))
+            Some(Outcome::Select(vec![3..4, 7..8, 9..12]))
         );
         for (query, result, count) in [
             ("é", "X X e Ｅ ﬁ", 2),
@@ -663,7 +659,7 @@ mod tests {
                 Some(Outcome::ReplaceAll(result.into(), count))
             );
         }
-        for op in [Replace, ReplaceAll] {
+        for op in [Preview, Next, Prev, Select, Replace, ReplaceAll] {
             assert_eq!(
                 run("ﬁ", "f", "X", 0..3, op, Options::default()).unwrap(),
                 None
@@ -685,6 +681,33 @@ mod tests {
             None
         );
         assert_eq!(run("Ｅ", "E", "x", 0..0, ReplaceAll, RX).unwrap(), None);
+    }
+
+    #[test]
+    fn preview_only_counts_replaceable_unicode_matches() {
+        let options = Options::default();
+        for (text, query, ranges, result) in [
+            ("ﬁii ii", "ii", vec![3..5, 6..8], "ﬁX X"),
+            ("fﬁ ff ﬀ", "ff", vec![5..7, 8..11], "fﬁ X X"),
+            ("ﬁ ﬁfi", "fi", vec![0..3, 4..7, 7..9], "X XX"),
+            ("é Ｅ e", "e", vec![3..6, 7..8], "é X X"),
+            ("ΟΣ οσ", "ΟΣ", vec![0..4, 5..9], "X X"),
+        ] {
+            for op in [Preview, Select] {
+                assert_eq!(
+                    run(text, query, "", 0..0, op, options).unwrap(),
+                    Some(Outcome::Select(ranges.clone()))
+                );
+            }
+            assert_eq!(
+                run(text, query, "", 0..0, Next, options).unwrap(),
+                Some(Outcome::Select(vec![ranges[0].clone()]))
+            );
+            assert_eq!(
+                run(text, query, "X", 0..0, ReplaceAll, options).unwrap(),
+                Some(Outcome::ReplaceAll(result.to_owned(), ranges.len()))
+            );
+        }
     }
 
     #[test]

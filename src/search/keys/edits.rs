@@ -51,7 +51,8 @@ impl Changes {
         let (Some(first), Some(last)) = (self.edits.first(), self.edits.last()) else {
             return;
         };
-        if self.edits.len() <= engine::MAX_SELECTIONS
+        if self.edits.len() > 1
+            && self.edits.len() <= engine::MAX_SELECTIONS
             && self
                 .edits
                 .windows(2)
@@ -69,8 +70,10 @@ impl Changes {
             );
             s.replace(first.1.clone(), w, cx);
         } else {
-            // Different replacement strings are one bounded span, since Kit
-            // doesn't expose its heterogeneous batch operation publicly.
+            // Kit's public API accepts one explicit span. Do not temporarily
+            // select it: Undo would restore the entire line instead of the
+            // original selection. Reassert the caret first to end any
+            // ongoing typing transaction, even for a one-character line.
             let span = first.0.start..last.0.end;
             let mut value = String::with_capacity(last.2 - span.start);
             let mut cursor = span.start;
@@ -79,8 +82,20 @@ impl Changes {
                 value.push_str(&part);
                 cursor = range.end;
             }
-            s.set_selected_range(span, cx);
-            s.replace(value, w, cx);
+            if span.is_empty() {
+                // Use a silent atomic insertion to avoid pair completion.
+                s.set_selected_range(span, cx);
+                s.replace(value, w, cx);
+            } else {
+                let range = s.text().offset_to_offset_utf16(span.start)
+                    ..s.text().offset_to_offset_utf16(span.end);
+                s.set_selected_range_with_direction(
+                    s.selected_range(),
+                    s.is_selection_reversed(),
+                    cx,
+                );
+                s.replace_text_in_range(Some(range), &value, w, cx);
+            }
         }
         s.set_selections(selections, cx);
     }
@@ -303,49 +318,5 @@ impl Workspace {
             }
             changes.apply(s, selections, w, cx);
         });
-    }
-
-    pub(crate) fn transform_comments(
-        &mut self,
-        by_line: bool,
-        transform: impl Fn(&str) -> Option<String>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let editor = &self.tabs[self.layout.active].editor;
-        let state = editor.read(cx);
-        let text = state.text();
-        let mut selections = state.selections();
-        if by_line {
-            selections = blocks(text, &selections)
-                .into_iter()
-                .map(|b| {
-                    (
-                        text.line_start_offset(b.first)..text.line_end_offset(b.last),
-                        false,
-                    )
-                })
-                .collect();
-        }
-        let mut ordered: Vec<_> = selections.iter_mut().collect();
-        ordered.sort_by_key(|(range, _)| range.start);
-        let mut changes = Changes::default();
-        for (range, _) in ordered {
-            let Some(value) = transform(&text.slice(range.clone()).to_string()) else {
-                return self.warn(
-                    self.tr(
-                        "选区含冲突的注释标记，已保留原文。",
-                        "Conflicting comment delimiters. Text left unchanged.",
-                    )
-                    .into(),
-                    cx,
-                );
-            };
-            let start = changes.map(range.start);
-            let len = value.len();
-            changes.push(range.clone(), value);
-            *range = start..start + len;
-        }
-        editor.update(cx, |s, cx| changes.apply(s, selections, w, cx));
     }
 }
