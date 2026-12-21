@@ -25,6 +25,8 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview restricted_workspace` 复查草稿重排、保存时撤销、跨标签预览和 Windows 管理员编辑边界。最后一项仅在 Windows 编译，不会请求 UAC。
 
+用 `cargo test --release --locked --features ui-tests -- search::engine search_parity syntax_parity markdown` 复测查找、选区映射、折叠、语法导航、缩进和 Markdown。用 `cargo test --release --locked instance::tests::` 复测中文路径、空激活及 Windows 回执删除期间的访问错误。Explorer 扩展的独立 Clippy 和链接器检查见[打包说明](PACKAGING.md)。
+
 ## 普通 Release 的真实窗口
 
 在干净的 PowerShell 7.2+ 终端运行。以下示例显式指定输出目录。所有验证文件位于临时目录，运行结束后保留证据。

@@ -10,6 +10,14 @@
 
 在仓库根目录使用 PowerShell 7、Visual Studio C++ 工具和 Windows SDK。应用图标位于 [packaging](../packaging)。由 GPUI 内置清单声明 PerMonitorV2 和 asInvoker，重复嵌入清单会引发 CVT1100。独立的 [Explorer DLL](../packaging/windows/shell-ext) 通过 COM 传递选中文件，用参数列表启动同目录 Runepad。它有独立 Cargo.lock，并沿用原 ExplorerCommand 的 CLSID。
 
+MSVC 目标通过[构建脚本](../packaging/windows/shell-ext/build.rs)向链接器传入[模块定义文件](../packaging/windows/shell-ext/runepad_context_menu.def)。`DllCanUnloadNow` 和 `DllGetClassObject` 标为 `PRIVATE`，保留按名称查询的 DLL 导出，同时从导入库移除这两个入口。可用以下命令检查扩展，并将链接警告视作错误。用 `dumpbin /exports` 检查该构建的 DLL，另用 `dumpbin /linkermember:1` 确认其导入库不再列出这两个入口及对应的 `__imp_` 符号。
+
+```powershell
+cargo fmt --manifest-path packaging/windows/shell-ext/Cargo.toml --all --check
+cargo clippy --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --target-dir target/shell-ext --target x86_64-pc-windows-msvc --release --no-deps -- -D warnings
+cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --target-dir target/shell-ext --target x86_64-pc-windows-msvc --release --lib -- -D warnings -C link-arg=/WX
+```
+
 运行 `./scripts/windows/close-uia.ps1 -Exe target/release/runepad.exe -Rounds 20 -MiB 5` 可从临时目录独立启动客户端，反复在 UI Automation 查询区域期间关闭窗口，校验退出码、中文草稿与文件恢复状态。查看临时目录内的 results.json。如果 ChildReads 始终为零，只能确认根窗口属性可查询，仍需配合 Narrator 检查实际无障碍树。
 
 ### MSIX
