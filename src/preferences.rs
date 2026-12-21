@@ -230,10 +230,12 @@ impl Workspace {
         cx.notify();
     }
 
-    // Preserve the legacy theme IDs. Only syntax accents change, so each
-    // palette retains the shell's contrast and selection colors.
+    // Theme::change reloads the Kit theme even when the mode hasn't changed.
+    // Apply shell, inputs and editor surfaces after each reload.
     pub(super) fn color_syntax(&self, cx: &mut App) {
+        let p = ui::Palette::new(cx);
         let dark = cx.theme().is_dark();
+        let c = |light, night| Hsla::from(rgb(if dark { night } else { light }));
         let colors = match (self.layout.syntax_theme.as_str(), dark) {
             ("dracula", true) => ["#ff79c6", "#f1fa8c", "#50fa7b", "#bd93f9", "#8290be"],
             ("dracula", false) => ["#a11976", "#855900", "#067644", "#7741b1", "#62729e"],
@@ -247,10 +249,39 @@ impl Workspace {
             ("xcode-light", true) => ["#fc5fa3", "#fc6a5d", "#67b7a4", "#d0bf69", "#87959c"],
             ("vscode-dark", true) => ["#569cd6", "#ce9178", "#dcdcaa", "#b5cea8", "#78a867"],
             ("vscode-dark", false) => ["#0000cf", "#a31515", "#795e26", "#098658", "#008000"],
-            _ => return,
+            (_, true) => ["#c1a4ff", "#93dbb6", "#82c1ff", "#ffbf85", "#93a7bd"],
+            (_, false) => ["#774ab1", "#15714e", "#135da6", "#a44a18", "#607589"],
         };
         Theme::update(cx, |t| {
+            t.background = p.paper;
+            t.foreground = p.ink;
+            t.border = p.rule;
+            t.muted = p.chrome;
+            t.muted_foreground = p.sub;
+            t.accent = p.hover;
+            t.accent_foreground = p.ink;
+            t.popover = p.paper;
+            t.popover_foreground = p.ink;
+            t.list_hover = p.hover;
+            t.list_active = p.selected;
+            t.primary = p.accent;
+            t.primary_hover = c(0x005f73, 0x79e3ef);
+            t.primary_active = c(0x005063, 0x35bccf);
+            t.primary_foreground = p.paper;
+            t.button_primary = t.primary;
+            t.button_primary_hover = t.primary_hover;
+            t.button_primary_active = t.primary_active;
+            t.button_primary_foreground = t.primary_foreground;
+            t.caret = p.accent;
+            t.ring = p.accent;
+            t.selection = c(0x80d9eb, 0x308ca6).opacity(0.45);
             let theme = Arc::make_mut(&mut t.highlight_theme);
+            theme.style.editor_background = Some(p.paper);
+            theme.style.editor_foreground = Some(p.ink);
+            theme.style.editor_gutter_background = Some(p.paper);
+            theme.style.editor_active_line = Some(c(0xf0f8fa, 0x202f40));
+            theme.style.editor_line_number = Some(c(0x667e92, 0x8196ac));
+            theme.style.editor_active_line_number = Some(p.accent);
             let syntax = &mut theme.style.syntax;
             for (slot, color) in [
                 &mut syntax.keyword,
@@ -264,6 +295,18 @@ impl Workspace {
             {
                 if let Ok(style) = serde_json::from_value(serde_json::json!({"color":color})) {
                     *slot = Some(style);
+                }
+            }
+            if self.layout.syntax_theme == "default" {
+                for (slot, color) in [
+                    (&mut syntax.title, p.accent),
+                    (&mut syntax.type_, c(0x006d85, 0x67d8e7)),
+                    (&mut syntax.property, c(0x35557b, 0xb2caf0)),
+                    (&mut syntax.punctuation_list_marker, p.accent),
+                ] {
+                    if let Ok(style) = serde_json::from_value(serde_json::json!({"color":color})) {
+                        *slot = Some(style);
+                    }
                 }
             }
         });

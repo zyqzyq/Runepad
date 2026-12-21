@@ -15,6 +15,66 @@ fn preview(app: &Fixture, cx: &mut TestAppContext) -> Vec<Range<usize>> {
 }
 
 #[gpui_kit::test]
+fn find_and_replace_share_the_pattern_but_toggle_independently(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "a1 a2");
+    app.shortcut(cx, "f");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(w.try_find("rx-replacement").is_none());
+        w.click("rx-regex", cx);
+        w.click("rx-query", cx);
+    })
+    .unwrap();
+    app.input(cx, r"a(\d)");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![0..2]);
+
+    app.shortcut(cx, "r");
+    app.input(cx, "$1");
+    app.shortcut(cx, "f");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(w.find("rx-query").value(), Some(r"a(\d)"));
+        assert_eq!(w.find("rx-query").focused(), Some(true));
+        assert!(w.try_find("rx-replacement").is_none());
+        w.click("rx-disclosure", cx);
+        assert_eq!(w.find("rx-replacement").value(), Some("$1"));
+        assert_eq!(w.find("rx-replacement").focused(), Some(true));
+    })
+    .unwrap();
+    app.shortcut(cx, "r");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert!(w.try_find("rx-query").is_none());
+    })
+    .unwrap();
+    assert_eq!(app.text(cx), "a1 a2");
+    assert_eq!(app.selections(cx), vec![0..2]);
+}
+
+#[gpui_kit::test]
+fn empty_search_retains_replacement_and_tab_expands_it(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "original");
+    app.shortcut(cx, "f");
+    app.key(cx, "tab");
+    app.input(cx, "new");
+    app.key(cx, "enter");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(w.find("rx-query").focused(), Some(true));
+        assert_eq!(w.find("rx-replacement").value(), Some("new"));
+        w.click("rx-disclosure", cx);
+        assert!(w.try_find("rx-replacement").is_none());
+    })
+    .unwrap();
+    app.key(cx, "shift-tab");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("rx-replacement").focused(), Some(true));
+    })
+    .unwrap();
+    app.key(cx, "escape");
+    app.input(cx, "!");
+    assert_eq!(app.text(cx), "!original");
+}
+
+#[gpui_kit::test]
 fn undo_selection_retains_two_hundred_changes_in_one_revision(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, &"a".repeat(205));
     let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.clone());

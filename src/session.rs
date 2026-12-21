@@ -502,7 +502,12 @@ impl Store {
         }
         Ok(Snapshot {
             version: 1,
-            layout: Layout::default(),
+            // Only a fresh profile starts without an empty Explorer. Leave
+            // saved layouts, including the fallback for old samples, alone.
+            layout: Layout {
+                collapsed: true,
+                ..Layout::default()
+            },
             tabs: Vec::new(),
         })
     }

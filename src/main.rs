@@ -39,6 +39,23 @@ use storage::Document;
 type Cx<'a> = Context<'a, Workspace>;
 const LARGE: usize = 1024 * 1024;
 
+// Keep mixed Chinese/Latin lines on the Windows UI typeface before falling
+// back to other system fonts. Prewrap and paint must use the same face.
+fn ui_font(family: SharedString) -> Font {
+    let face = font(family);
+    #[cfg(windows)]
+    let face = {
+        static FALLBACKS: std::sync::LazyLock<FontFallbacks> = std::sync::LazyLock::new(|| {
+            FontFallbacks::from_fonts(vec!["Microsoft YaHei UI".into()])
+        });
+        Font {
+            fallbacks: Some(FALLBACKS.clone()),
+            ..face
+        }
+    };
+    face
+}
+
 struct Tab {
     id: usize,
     scratch: Option<session::Scratch>,
@@ -175,6 +192,7 @@ struct Workspace {
     watch: watch::Monitor,
     _bounds: Subscription,
     tab_scroll: ScrollHandle,
+    tab_area_width: Pixels,
     tab_arrows: (bool, bool),
     notice: Option<String>,
     loading: bool,
@@ -274,6 +292,7 @@ impl Workspace {
             debounce: None,
             tree: Default::default(),
             tab_scroll: ScrollHandle::new(),
+            tab_area_width: Pixels::ZERO,
             tab_arrows: (false, false),
             loading: true,
             _appearance: appearance,
@@ -504,8 +523,7 @@ impl Workspace {
         // paint can also make the font change re-index the entire document.
         // Wrapped text needs the actual viewport and gutter from layout.
         if !self.layout.wrap && tab.editor.read(cx).text().len() >= LARGE {
-            let mut face = w.text_style().font();
-            face.family = self.editor_font.clone();
+            let face = ui_font(self.editor_font.clone());
             let size = px(self.layout.font_size as f32);
             tab.editor.update(cx, |s, cx| {
                 s.prewrap(face, size, w.viewport_size().width, cx);

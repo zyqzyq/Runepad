@@ -91,6 +91,238 @@ impl Fixture {
 }
 
 #[gpui_kit::test]
+fn fresh_profile_starts_in_the_editor_and_never_saves_the_hint(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let fresh = Store::open(home.path()).unwrap().load().unwrap();
+    assert!(fresh.layout.collapsed);
+    let app = Fixture::with_snapshot(cx, fresh);
+    cx.simulate_window_resize(
+        app.window.into(),
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)),
+    );
+    app.render(cx);
+    let start_visible = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, _| {
+            w.try_find("start-file").is_some()
+        })
+        .unwrap()
+    };
+    assert!(start_visible(cx));
+    assert_eq!(app.text(cx), "");
+    cx.update(|cx| assert!(app.view.read(cx).snapshot(cx).tabs[0].draft.is_none()));
+    app.shortcut(cx, "f");
+    assert!(!start_visible(cx));
+    app.key(cx, "escape");
+    assert!(start_visible(cx));
+    app.input(cx, "第一行");
+    assert_eq!(app.text(cx), "第一行");
+    assert!(!start_visible(cx));
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "");
+    assert!(!start_visible(cx));
+}
+
+#[gpui_kit::test]
+fn title_bar_leaves_a_drag_region_at_each_breakpoint(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "en-US".into(),
+            ..Layout::default()
+        },
+        Document::default(),
+        Some("note".into()),
+    );
+    for (width, left, right) in [
+        (400., "format", "settings"),
+        (480., "format", "settings"),
+        (530., "sidebar", "settings"),
+        (580., "sidebar", "find"),
+        (650., "sidebar", "find"),
+        (720., "sidebar", "find"),
+        (840., "save", "find"),
+        (960., "save", "find"),
+    ] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(460.)));
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, _| {
+            let start = w.find(left).bounds().right();
+            let end = w.find(right).bounds().left();
+            assert!(end - start >= px(32.), "{width}: {start:?} to {end:?}");
+            let settings = w.find("settings").bounds();
+            assert_eq!(settings.size, size(px(30.), px(30.)));
+            assert!(settings.right() <= px(width));
+            if let Some(minimize) = w.try_find("minimize") {
+                assert!(settings.right() <= minimize.bounds().left());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn title_menus_open_on_click_and_dismiss_on_escape(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let app = Fixture::new(cx, "note");
+    for width in [1100., 400.] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(600.)));
+        app.render(cx);
+        for menu in ["file", "edit", "view", "format"] {
+            cx.update_window(app.window.into(), |_, w, cx| {
+                w.click(menu, cx);
+                assert!(w.try_find("popup-menu").is_some(), "{menu} at {width}");
+            })
+            .unwrap();
+            app.key(cx, "escape");
+            cx.update_window(app.window.into(), |_, w, _| {
+                assert!(w.try_find("popup-menu").is_none(), "{menu} at {width}");
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn line_ending_menu_does_not_convert_a_newly_activated_document(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "note");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("status-eol", cx);
+        assert!(w.try_find("popup-menu").is_some());
+        // A forwarded open can activate another tab without a mouse click.
+        app.view.update(cx, |s, cx| s.new_tab(w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("popup-menu").is_none());
+        let s = app.view.read(cx);
+        assert_eq!(s.layout.active, 1);
+        assert_eq!(s.tabs[0].doc.eol, "LF");
+        assert_eq!(s.tabs[1].doc.eol, "LF");
+        assert!(!s.tabs[1].dirty);
+        w.click("status-eol", cx);
+        w.click("popup-menu", cx); // Middle row is CRLF.
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].doc.eol, "LF");
+        assert_eq!(s.tabs[1].doc.eol, "CRLF");
+        assert!(s.tabs[1].dirty);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn line_ending_menu_ignores_a_superseded_revision(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "note");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("status-eol", cx);
+        app.view.update(cx, |s, cx| s.set_eol("CR", w, cx));
+        w.click("popup-menu", cx);
+        assert_eq!(app.view.read(cx).tabs[0].doc.eol, "CR");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn title_search_buttons_follow_the_current_panel_and_toggle_it(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let app = Fixture::new(cx, "trail");
+    cx.simulate_window_resize(app.window.into(), size(px(1100.), px(600.)));
+    app.render(cx);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(app.window.into(), |_, w, cx| w.click(id, cx))
+            .unwrap();
+    };
+    let checked = |cx: &mut TestAppContext, find, replace| {
+        cx.update_window(app.window.into(), |_, w, _| {
+            assert_eq!(w.find("find").checked(), Some(find));
+            assert_eq!(w.find("replace").checked(), Some(replace));
+        })
+        .unwrap();
+    };
+    checked(cx, false, false);
+    click(cx, "find");
+    app.input(cx, "tr");
+    checked(cx, true, false);
+    click(cx, "replace");
+    checked(cx, false, true);
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("rx-query").value(), Some("tr"));
+        assert_eq!(w.find("rx-replacement").focused(), Some(true));
+    })
+    .unwrap();
+    click(cx, "replace");
+    checked(cx, false, false);
+    app.input(cx, ">");
+    assert_eq!(app.text(cx), ">trail");
+    click(cx, "status-position");
+    checked(cx, false, false);
+}
+
+#[gpui_kit::test]
+fn narrow_window_keeps_search_and_settings_controls_reachable(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            collapsed: false,
+            locale: "en-US".into(),
+            ..Layout::default()
+        },
+        Document::default(),
+        Some("line".into()),
+    );
+    cx.simulate_window_resize(app.window.into(), size(px(400.), px(300.)));
+    let check = |cx: &mut TestAppContext, ids: &[&'static str]| {
+        cx.update_window(app.window.into(), |_, w, _| {
+            for &id in ids {
+                let control = w.find(id);
+                let bounds = control.bounds();
+                assert!(
+                    control.visible()
+                        && bounds.left() >= px(0.)
+                        && bounds.right() <= px(400.)
+                        && bounds.top() >= px(0.)
+                        && bounds.bottom() <= px(300.),
+                    "{id} {bounds:?}"
+                );
+            }
+        })
+        .unwrap();
+    };
+    app.shortcut(cx, "r");
+    check(
+        cx,
+        &[
+            "rx-query",
+            "rx-replacement",
+            "rx-next",
+            "rx-close",
+            "rx-all",
+        ],
+    );
+    app.key(cx, "escape");
+    app.shortcut(cx, ",");
+    check(
+        cx,
+        &[
+            "settings-reset",
+            "settings-apply",
+            "settings-ok",
+            "settings-close",
+        ],
+    );
+}
+
+#[gpui_kit::test]
+fn status_position_jumps_and_restores_editor_focus(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "first\nsecond");
+    cx.update_window(app.window.into(), |_, w, cx| w.click("status-position", cx))
+        .unwrap();
+    app.input(cx, "2");
+    app.key(cx, "enter");
+    app.input(cx, ">");
+    assert_eq!(app.text(cx), "first\n>second");
+}
+
+#[gpui_kit::test]
 fn settings_shortcut_opens_dialog_and_escape_dismisses_it(cx: &mut TestAppContext) {
     use gpui_kit::component::WindowExt;
     let app = Fixture::new(cx, "未保存");
@@ -317,6 +549,15 @@ fn tab_arrows_follow_actual_overflow_and_scroll_direction(cx: &mut TestAppContex
     assert_eq!(arrows(cx), (true, false));
     cx.simulate_window_resize(app.window.into(), size(px(1800.), px(480.)));
     assert_eq!(arrows(cx), (false, false));
+    // The active tab is still the last one. Keep it visible as the
+    // strip starts overflowing and then narrows further.
+    for width in [680., 440.] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(480.)));
+        assert_eq!(arrows(cx), (true, false));
+    }
+    cx.update_window(app.window.into(), |_, w, cx| w.click("previous", cx))
+        .unwrap();
+    assert_eq!(arrows(cx), (true, true));
 }
 
 #[gpui_kit::test]

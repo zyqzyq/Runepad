@@ -12,6 +12,7 @@ use component::{
     v_flex,
 };
 use engine::{Error, MAX_PATTERN, Operation, Options, Outcome};
+use gpui_kit::prelude::FluentBuilder;
 pub(crate) use keys::Commands;
 
 gpui_kit::actions!(runepad, [RegexFind, SelectMatches, GoToLine]);
@@ -49,6 +50,7 @@ pub(super) struct Panel {
     line: Option<Entity<InputState>>,
     options: Options,
     open: bool,
+    replace_open: bool,
     request: u64,
     running: Option<SharedString>,
     preview: preview::Preview,
@@ -68,6 +70,10 @@ impl Panel {
 
     pub(super) fn visible(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn showing_search(&self, replace: bool) -> bool {
+        self.open && self.line.is_none() && self.replace_open == replace
     }
 
     pub(super) fn deactivate(&mut self, cx: &mut Cx) {
@@ -102,6 +108,7 @@ impl Workspace {
                 options: Options::default(),
                 line: None,
                 open: false,
+                replace_open: false,
                 request: 0,
                 running: None,
                 _changed: changed,
@@ -143,21 +150,22 @@ impl Workspace {
             return;
         }
         let tab = &self.tabs[self.layout.active];
-        if toggle
-            && tab
-                .search
-                .as_ref()
-                .is_some_and(|p| p.open && p.line.is_none())
-        {
+        let current = tab.search.as_ref().filter(|p| p.open && p.line.is_none());
+        if toggle && current.is_some_and(|p| p.showing_search(replace)) {
             return self.hide_search(w, cx);
         }
+        // Switching modes must not replace the query with the current match,
+        // which may differ in spelling or be the result of a regex search.
         let state = tab.editor.read(cx);
-        let seed = (!state.selected_range().is_empty() && state.selected_range().len() <= 400)
-            .then(|| state.selected_text().to_string())
-            .filter(|s| s.encode_utf16().count() <= 100);
+        let opening = current.is_none();
+        let seed =
+            (opening && !state.selected_range().is_empty() && state.selected_range().len() <= 400)
+                .then(|| state.selected_text().to_string())
+                .filter(|s| s.encode_utf16().count() <= 100);
         let p = self.panel(w, cx);
         p.cancel();
         p.open = true;
+        p.replace_open = replace || regex;
         p.line = None;
         if regex {
             p.options.regex = true;
@@ -176,10 +184,14 @@ impl Workspace {
             s.focus_handle(cx).focus(w, cx);
             s.select_all(w, cx);
         });
-        self.highlight(cx);
+        if opening || regex {
+            self.highlight(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    fn go_to_line(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn go_to_line(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.composing(cx) {
             return;
         }
@@ -256,6 +268,12 @@ impl Workspace {
             .as_mut()
             .filter(|p| !p.query.read(cx).value().is_empty())
         else {
+            // An empty query needs input, not a change of mode. In particular,
+            // pressing Enter in Replace must leave the typed replacement visible.
+            if let Some(p) = tab.search.as_ref().filter(|p| p.open && p.line.is_none()) {
+                p.query.focus_handle(cx).focus(w, cx);
+                return;
+            }
             return self.find(false, false, false, w, cx);
         };
         if panel.running.is_some() || panel.line.is_some() {
@@ -433,8 +451,12 @@ impl Workspace {
         if self.composing(cx) {
             return;
         }
-        if let Some(p) = &self.tabs[self.layout.active].search {
+        if let Some(p) = &mut self.tabs[self.layout.active].search {
             let field = if p.query.focus_handle(cx).is_focused(w) {
+                if !p.replace_open {
+                    p.replace_open = true;
+                    cx.notify();
+                }
                 &p.replacement
             } else {
                 &p.query
@@ -443,25 +465,33 @@ impl Workspace {
         }
     }
 
-    pub(super) fn search_bar(&self, panel: &Panel, cx: &mut Cx) -> impl IntoElement {
-        let close = ui::tool("rx-close", "x", self.tr("关闭", "Close"))
+    pub(super) fn search_bar(&self, panel: &Panel, width: Pixels, cx: &mut Cx) -> impl IntoElement {
+        let palette = ui::Palette::new(cx);
+        let compact = width < px(540.);
+        let close = ui::tool("rx-close", "x", self.tr("关闭  Esc", "Close  Esc"))
             .on_click(cx.listener(|s, _, w, cx| s.hide_search(w, cx)));
-        let field = |id: &'static str, field: &Entity<InputState>, label: &'static str| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(field).id(id).small().aria_label(label))
+        let field = |id: &'static str, field: &Entity<InputState>, label: &'static str, icon| {
+            div().flex_1().min_w_0().child(
+                Input::new(field)
+                    .id(id)
+                    .small()
+                    .aria_label(label)
+                    .when(compact, |el| {
+                        el.prefix(ui::icon(icon).text_color(palette.sub))
+                    }),
+            )
         };
         let bar = v_flex()
             .track_focus(&panel.focus)
             .id("find-panel")
-            .overflow_x_scroll()
             .flex_shrink_0()
             .px_2()
-            .py_1()
-            .gap_1()
+            .py_1p5()
+            .gap_1p5()
+            .bg(palette.chrome)
+            .text_size(px(13.))
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(palette.rule)
             .capture_action(cx.listener(|s, action: &input::Enter, w, cx| {
                 if s.composing(cx) {
                     return;
@@ -486,12 +516,13 @@ impl Workspace {
             let label = self.tr("跳转到行", "Go to Line");
             return bar.child(
                 h_flex()
-                    .gap_1()
-                    .child(label)
-                    .child(field("goto-line", line, label))
+                    .gap_2()
+                    .when(!compact, |el| el.child(label))
+                    .child(field("goto-line", line, label, "hash"))
                     .child(
                         Button::new("go")
                             .small()
+                            .primary()
                             .label(self.tr("跳转", "Go"))
                             .on_click(cx.listener(|s, _, w, cx| s.jump(w, cx))),
                     )
@@ -499,11 +530,8 @@ impl Workspace {
             );
         }
 
-        let button = |id: &'static str, label: &'static str, op| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
+        let action = |id, icon, hint, op| {
+            ui::tool(id, icon, hint)
                 .on_click(cx.listener(move |s, _, w, cx| s.search_action(op, w, cx)))
         };
         let toggle = |id: &'static str,
@@ -513,11 +541,16 @@ impl Workspace {
             let mut options = panel.options;
             let selected = *option(&mut options);
             Button::new(id)
-                .xsmall()
+                .small()
+                .compact()
                 .ghost()
                 .label(label)
+                .accessibility_label(hint)
                 .selected(selected)
                 .toggled(selected)
+                .when(selected, |el| {
+                    el.bg(palette.selected).text_color(palette.accent)
+                })
                 .tooltip(hint)
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if s.composing(cx) {
@@ -536,20 +569,30 @@ impl Workspace {
         } else {
             panel.preview.label(state.selected_range(), self)
         };
-        bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
-            cx.stop_propagation();
-            s.cycle_search(w, cx);
-        }))
-        .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| {
-            cx.stop_propagation();
-            s.cycle_search(w, cx);
-        }))
-        .child(
+        let expanded = panel.replace_open;
+        let disclosure = ui::tool(
+            "rx-disclosure",
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            if expanded {
+                self.tr("收起替换", "Hide Replace")
+            } else {
+                self.tr("展开替换", "Show Replace")
+            },
+        )
+        .aria_expanded(expanded)
+        .on_click(cx.listener(move |s, _, w, cx| s.find(!expanded, false, false, w, cx)));
+
+        // Keep the input, result navigation and close button in view while
+        // resizing the explorer. Only the options move to a second row.
+        let options = || {
             h_flex()
                 .gap_1()
-                .min_w(px(428.))
-                .child(self.tr("查找", "Find"))
-                .child(field("rx-query", &panel.query, self.tr("查找", "Find")))
+                .flex_1()
+                .min_w_0()
                 .child(toggle(
                     "rx-case",
                     "Aa",
@@ -568,45 +611,92 @@ impl Workspace {
                     self.tr("正则表达式", "Regular Expression"),
                     |o| &mut o.regex,
                 ))
-                .child(label)
-                .child(button(
-                    "rx-prev",
-                    self.tr("上一个", "Previous"),
-                    Operation::Prev,
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(palette.accent)
+                        .text_center()
+                        .child(label.clone()),
+                )
+                .child(action(
+                    "rx-select",
+                    "list-checks",
+                    self.tr("全选匹配", "Select All Matches"),
+                    Operation::Select,
                 ))
-                .child(button(
-                    "rx-next",
-                    self.tr("下一个", "Next"),
-                    Operation::Next,
-                ))
-                .child(close),
-        )
+        };
+        let caption = |label: &'static str| div().w(px(54.)).text_color(palette.sub).child(label);
+        let actions = || {
+            h_flex()
+                .gap_1()
+                .flex_shrink_0()
+                .when(!compact, |el| el.w(px(316.)))
+        };
+        let find = self.tr("查找", "Find");
+        let replace = self.tr("替换", "Replace");
+        bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
+            cx.stop_propagation();
+            s.cycle_search(w, cx);
+        }))
+        .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| {
+            cx.stop_propagation();
+            s.cycle_search(w, cx);
+        }))
         .child(
             h_flex()
                 .gap_1()
-                .min_w(px(428.))
-                .child(self.tr("替换", "Replace"))
-                .child(field(
-                    "rx-replacement",
-                    &panel.replacement,
-                    self.tr("替换为", "Replace with"),
-                ))
-                .child(button(
-                    "rx-select",
-                    self.tr("全选匹配", "Select All"),
-                    Operation::Select,
-                ))
-                .child(button(
-                    "rx-replace",
-                    self.tr("替换选中", "Replace Selected"),
-                    Operation::Replace,
-                ))
-                .child(button(
-                    "rx-all",
-                    self.tr("全部替换", "Replace All"),
-                    Operation::ReplaceAll,
-                )),
+                .child(disclosure)
+                .when(!compact, |el| el.child(caption(find)))
+                .child(field("rx-query", &panel.query, find, "search"))
+                .child(
+                    actions()
+                        .when(!compact, |el| el.child(options()))
+                        .child(action(
+                            "rx-prev",
+                            "arrow-up",
+                            self.tr("上一个  Shift+F3", "Previous  Shift+F3"),
+                            Operation::Prev,
+                        ))
+                        .child(action(
+                            "rx-next",
+                            "arrow-down",
+                            self.tr("下一个  F3", "Next  F3"),
+                            Operation::Next,
+                        ))
+                        .child(close),
+                ),
         )
+        .when(compact, |el| el.child(h_flex().child(options())))
+        .when(expanded, |el| {
+            let selected = self.tr("替换选中", "Replace Selected");
+            let all = self.tr("全部替换", "Replace All");
+            el.child(
+                h_flex()
+                    .gap_1()
+                    .pl_7()
+                    .when(!compact, |el| el.child(caption(replace)))
+                    .child(field(
+                        "rx-replacement",
+                        &panel.replacement,
+                        self.tr("替换为", "Replace with"),
+                        "replace",
+                    ))
+                    .child(
+                        actions()
+                            .child(
+                                action("rx-replace", "replace", selected, Operation::Replace)
+                                    .when(!compact, |el| el.label(selected).outline()),
+                            )
+                            .child(
+                                action("rx-all", "replace-all", all, Operation::ReplaceAll)
+                                    .when(!compact, |el| el.label(all).outline()),
+                            ),
+                    ),
+            )
+        })
     }
 }
 

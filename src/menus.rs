@@ -11,7 +11,7 @@ use gpui_kit as gpui;
 #[action(namespace = runepad, no_json)]
 pub(super) struct OpenRecent(pub PathBuf);
 
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     let name = path.to_string_lossy();
     if cfg!(windows) {
         if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
@@ -86,6 +86,7 @@ pub(super) enum Panel {
     Edit,
     View,
     Format,
+    Endings,
     Tab(usize),
 }
 
@@ -100,16 +101,25 @@ impl Workspace {
                     s.layout.clone(),
                     s.tabs.get(s.layout.active).map(|t| {
                         (
+                            (t.id, t.revision),
                             t.editor.clone(),
                             comment_style(t.doc.path.as_deref(), t.scratch.as_ref()),
+                            t.doc.eol.clone(),
+                            t.doc.encoding.clone(),
                         )
                     }),
                 )
             }) else {
                 return m;
             };
-            let (layout, Some((editor, comment))) = s else {
+            let (layout, Some((target, editor, comment, current_eol, encoding))) = s else {
                 return m;
+            };
+            // The editor may change before the next paint dismisses a stale menu.
+            let still_current = move |s: &Workspace| {
+                s.tabs
+                    .get(s.layout.active)
+                    .is_some_and(|t| (t.id, t.revision) == target)
             };
             let tr =
                 |zh: &'static str, en: &'static str| if layout.locale == "en-US" { en } else { zh };
@@ -159,7 +169,11 @@ impl Workspace {
                         .item(item(
                             tr("从磁盘重新加载", "Reload from Disk"),
                             &weak,
-                            |s, w, cx| s.reload(None, w, cx),
+                            move |s, w, cx| {
+                                if still_current(s) {
+                                    s.reload(None, w, cx);
+                                }
+                            },
                         ))
                         .separator()
                         .menu(tr("关闭标签", "Close Tab"), Box::new(Close))
@@ -219,32 +233,47 @@ impl Workspace {
                     .menu(tr("缩小", "Zoom Out"), Box::new(ZoomOut))
                     .menu(tr("重置字号", "Reset Zoom"), Box::new(ResetZoom))
                     .menu(tr("切换主题", "Switch Theme"), Box::new(Appearance)),
-                Panel::Format => {
+                Panel::Format | Panel::Endings => {
                     let mut m = m;
-                    for (mode, title) in [
-                        (0, tr("以指定编码打开…", "Open with Encoding…")),
-                        (1, tr("以指定编码重新打开", "Reopen with Encoding")),
-                        (2, tr("转换编码", "Convert Encoding")),
-                    ] {
-                        let owner = weak.clone();
-                        m = m.submenu(title, w, cx, move |mut m, _, _| {
-                            for &label in storage::ENCODINGS {
-                                m = m.item(item(label, &owner, move |s, w, cx| {
-                                    if mode == 0 {
-                                        s.pick_as(label, w, cx)
-                                    } else if mode == 1 {
-                                        s.reload(Some(label), w, cx)
-                                    } else {
-                                        s.convert_encoding(label, w, cx)
-                                    }
-                                }));
-                            }
-                            m.scrollable(true)
-                        });
+                    if matches!(panel, Panel::Format) {
+                        for (mode, title) in [
+                            (0, tr("以指定编码打开…", "Open with Encoding…")),
+                            (1, tr("以指定编码重新打开", "Reopen with Encoding")),
+                            (2, tr("转换编码", "Convert Encoding")),
+                        ] {
+                            let owner = weak.clone();
+                            let encoding = encoding.clone();
+                            m = m.submenu(title, w, cx, move |mut m, _, _| {
+                                for &label in storage::ENCODINGS {
+                                    m = m.item(
+                                        item(label, &owner, move |s, w, cx| {
+                                            if mode == 0 {
+                                                s.pick_as(label, w, cx)
+                                            } else if still_current(s) {
+                                                if mode == 1 {
+                                                    s.reload(Some(label), w, cx)
+                                                } else {
+                                                    s.convert_encoding(label, w, cx)
+                                                }
+                                            }
+                                        })
+                                        .checked(mode == 2 && label == encoding),
+                                    );
+                                }
+                                m.scrollable(true)
+                            });
+                        }
+                        m = m.separator();
                     }
-                    m = m.separator();
                     for eol in ["LF", "CRLF", "CR"] {
-                        m = m.item(item(eol, &weak, move |s, w, cx| s.set_eol(eol, w, cx)));
+                        m = m.item(
+                            item(eol, &weak, move |s, w, cx| {
+                                if still_current(s) {
+                                    s.set_eol(eol, w, cx);
+                                }
+                            })
+                            .checked(eol == current_eol),
+                        );
                     }
                     m
                 }

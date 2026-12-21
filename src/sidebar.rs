@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::{icon, tool};
-use component::{h_flex, v_flex};
+use component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use std::{
     collections::{HashMap, HashSet},
@@ -259,6 +259,13 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn explorer_width(&self, width: Pixels) -> Pixels {
+        if self.layout.collapsed || self.store().is_none() {
+            return px(0.);
+        }
+        px(self.layout.sidebar_width.clamp(180, 420) as f32).min((width - px(300.)).max(px(140.)))
+    }
+
     pub(super) fn sidebar(&self, width: Pixels, cx: &mut Cx) -> impl IntoElement {
         let palette = ui::Palette::new(cx);
         let handle = div()
@@ -285,8 +292,7 @@ impl Workspace {
         let mut panel = v_flex()
             .id("explorer-panel")
             .relative()
-            .w(px(self.layout.sidebar_width.clamp(180, 420) as f32)
-                .min((width - px(240.)).max(px(140.))))
+            .w(width)
             .h_full()
             .flex_shrink_0()
             .bg(palette.chrome)
@@ -295,19 +301,78 @@ impl Workspace {
             .text_size(px(13.));
         let Some(root) = self.layout.root.clone() else {
             return panel
-                .p_3()
-                .gap_3()
+                .p_2()
+                .gap_2()
                 .child(
                     div()
+                        .p_1()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.sub)
                         .child(self.tr("资源管理器", "Explorer")),
                 )
                 .child(
                     component::button::Button::new("open-root")
                         .label(self.tr("打开文件夹", "Open folder"))
-                        .icon(icon("folder-open"))
-                        .on_click(cx.listener(|this, _, w, cx| this.pick_folder(w, cx))),
+                        .when(width >= px(165.), |b| b.icon(icon("folder-open")))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.focus_before_open(w, cx);
+                            this.pick_folder(w, cx)
+                        })),
                 )
+                .when(!self.layout.recent.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .mt_2()
+                            .p_1()
+                            .text_size(px(12.))
+                            .text_color(palette.sub)
+                            .child(self.tr("最近打开", "Recent files")),
+                    )
+                    .child(
+                        v_flex()
+                            .id("recent-list")
+                            .overflow_y_scroll()
+                            .min_h_0()
+                            .children(self.layout.recent.iter().enumerate().map(|(i, path)| {
+                                let recent = path.clone();
+                                let tip = path.clone();
+                                h_flex()
+                                    .id(("recent", i))
+                                    .role(Role::Button)
+                                    .aria_label(menus::display_path(path))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .focus_visible(move |s| s.bg(palette.selected))
+                                    .h(px(30.))
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .px_2()
+                                    .rounded_md()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.hover))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(menus::display_path(&tip)).build(w, cx)
+                                    })
+                                    .child(
+                                        icon(ui::file_icon(path))
+                                            .text_color(ui::file_color(path, palette)),
+                                    )
+                                    .child(
+                                        div().truncate().child(
+                                            path.file_name()
+                                                .unwrap_or(path.as_os_str())
+                                                .to_string_lossy()
+                                                .into_owned(),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.focus_before_open(w, cx);
+                                        s.open_recent(recent.clone(), w, cx)
+                                    }))
+                            })),
+                    )
+                })
                 .child(handle);
         };
         let name = root
@@ -318,9 +383,12 @@ impl Workspace {
         panel = panel.child(
             h_flex()
                 .h(px(39.))
-                .px_2()
+                .pl_3()
+                .pr_2()
                 .gap_1()
                 .flex_shrink_0()
+                .border_b_1()
+                .border_color(palette.rule)
                 .child(icon("folder-open").text_color(palette.accent))
                 .child(
                     div()
@@ -376,15 +444,23 @@ impl Workspace {
                                         .focusable()
                                         .tab_stop(true)
                                         .focus_visible(move |s| s.bg(palette.selected))
-                                        .h(px(27.))
+                                        .w_full()
+                                        .h(px(30.))
+                                        .border_l_2()
+                                        .border_color(gpui_kit::transparent_black())
                                         .pl(px(10. + *depth as f32 * 14.))
                                         .pr_2()
                                         .gap_1p5()
                                         .cursor_pointer()
                                         .when(selected, |el| {
-                                            el.bg(palette.selected).text_color(palette.accent)
+                                            el.bg(palette.selected)
+                                                .text_color(palette.accent)
+                                                .border_color(palette.accent)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                         })
-                                        .hover(move |el| el.bg(palette.hover))
+                                        .when(!selected, |el| {
+                                            el.hover(move |el| el.bg(palette.hover))
+                                        })
                                         .when(dir, |el| {
                                             el.child(
                                                 icon(if is_open {
@@ -416,6 +492,7 @@ impl Workspace {
                     .unwrap_or_default()
                 })
                 .flex_1()
+                .mt_1()
                 .w_full(),
             )
             .child(handle)

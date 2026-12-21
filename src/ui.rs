@@ -2,9 +2,11 @@ use super::*;
 use crate::menus::Panel;
 use component::menu::{ContextMenuExt, DropdownMenu};
 use component::{
-    Icon, Sizable,
+    Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    h_flex, v_flex,
+    h_flex,
+    tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 
@@ -81,13 +83,18 @@ pub(super) fn bind(cx: &mut App) {
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
+    pub paper: Hsla,
+    pub ink: Hsla,
     pub chrome: Hsla,
+    pub strip: Hsla,
     pub rule: Hsla,
     pub sub: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
     pub accent: Hsla,
     pub folder: Hsla,
+    pub code: Hsla,
+    pub markup: Hsla,
 }
 
 impl Palette {
@@ -95,15 +102,39 @@ impl Palette {
         let dark = cx.theme().is_dark();
         let c = |light, night| Hsla::from(rgb(if dark { night } else { light }));
         Self {
-            chrome: c(0xf6f8fb, 0x1b1e24),
-            rule: c(0xdfe4ec, 0x303641),
-            sub: c(0x546477, 0xaab6c8),
-            hover: c(0xe7ecf3, 0x303642),
-            selected: c(0xdfebff, 0x213c61),
-            accent: c(0x185dc7, 0x84b6ff),
-            folder: c(0xad7313, 0xf5bd67),
+            paper: c(0xffffff, 0x18212e),
+            ink: c(0x1e3043, 0xdce6f2),
+            chrome: c(0xf5f8fb, 0x131c29),
+            strip: c(0xeaf0f5, 0x101824),
+            rule: c(0xdbe4ec, 0x2c3949),
+            sub: c(0x52677d, 0xa1b3c9),
+            hover: c(0xe2eaf1, 0x273548),
+            selected: c(0xd7f1f6, 0x163c4b),
+            accent: c(0x006e83, 0x53d8eb),
+            folder: c(0x996015, 0xf7bd71),
+            code: c(0x3369bc, 0x82baff),
+            markup: c(0x7652ad, 0xbfa1ff),
         }
     }
+}
+
+// Rasterize the centered mark once per device size. Sampling the large
+// launcher image at caption size loses the gap between the stem and leg.
+fn mark(side: f32, w: &mut Window, cx: &mut App) -> Div {
+    let pixels = DevicePixels((side * w.scale_factor()).round() as i32);
+    let logo = w.use_keyed_state(("runepad-mark", pixels.0 as usize), cx, |_, cx| {
+        let renderer = cx.svg_renderer();
+        let svg = renderer.parse_svg(include_bytes!("ui/mark.svg")).ok()?;
+        renderer
+            .render_parsed(&svg, SvgSize::Size(size(pixels, pixels)))
+            .ok()
+    });
+    div()
+        .size(px(side))
+        .flex_shrink_0()
+        .when_some(logo.read(cx).clone(), |el, image| {
+            el.child(img(image).size_full())
+        })
 }
 
 pub(super) fn icon(name: &'static str) -> Icon {
@@ -117,12 +148,28 @@ pub(super) fn tool(id: &'static str, glyph: &'static str, hint: &'static str) ->
         .ghost()
         .small()
         .icon(icon(glyph))
+        .accessibility_label(hint)
         .tooltip(hint)
+}
+
+fn action_tool(
+    id: &'static str,
+    glyph: &'static str,
+    hint: &'static str,
+    action: &dyn Action,
+) -> Button {
+    tool(id, glyph, hint)
+        .size(px(28.))
+        .tooltip_with_action(hint, action, Some("Runepad"))
 }
 
 pub(super) fn file_icon(path: &Path) -> &'static str {
     match language(Some(path)) {
-        "text" | "markdown" => "file-text",
+        "text" => "file-text",
+        "markdown" => "notebook-text",
+        "css" => "palette",
+        "html" => "code-xml",
+        "python" => "file-code-corner",
         "json" | "toml" | "yaml" => "braces",
         _ => "file-code",
     }
@@ -131,9 +178,15 @@ pub(super) fn file_icon(path: &Path) -> &'static str {
 pub(super) fn file_color(path: &Path, p: Palette) -> Hsla {
     match file_icon(path) {
         "braces" => p.folder,
-        "file-code" => p.accent,
+        "file-code" | "file-code-corner" => p.code,
+        "notebook-text" => p.accent,
+        "palette" | "code-xml" => p.markup,
         _ => p.sub,
     }
+}
+
+fn separator(p: Palette) -> Div {
+    div().h(px(16.)).w(px(1.)).flex_shrink_0().mx_1().bg(p.rule)
 }
 
 impl Workspace {
@@ -164,25 +217,97 @@ impl Workspace {
         cx.notify();
     }
 
-    fn title_bar(&self, width: Pixels, p: Palette, cx: &mut Cx) -> impl IntoElement {
-        let compact = width < px(865.);
-        let narrow = width < px(660.);
-        let glyph = match self.layout.mode {
-            Mode::System => "monitor",
-            Mode::Light => "sun",
-            Mode::Dark => "moon",
+    fn title_bar(&self, w: &mut Window, p: Palette, cx: &mut Cx) -> impl IntoElement {
+        let width = w.viewport_size().width;
+        let tight = width < px(480.);
+        let logo = mark(22., w, cx);
+        let full = width >= px(840.);
+        let labels = width >= px(960.);
+        let active = &self.tabs[self.layout.active];
+        let action = |id, glyph, hint, command: &dyn Action| {
+            action_tool(id, glyph, hint, command)
+                .with_size(component::Size::Medium)
+                .size(px(30.))
+                .rounded(px(6.))
+                .text_color(p.ink)
+                .occlude()
         };
-        let hint = self.tr(
-            "切换主题  Ctrl+Alt+Shift+L",
-            "Switch Theme  Ctrl+Alt+Shift+L",
-        );
+        let toggle = |button: Button, enabled| {
+            button
+                .selected(enabled)
+                .toggled(enabled)
+                .when(enabled, |b| b.bg(p.selected).text_color(p.accent))
+        };
         let menu = |id: &'static str, label: &'static str, panel| {
-            Button::new(id)
+            let dropdown = Button::new(id)
                 .ghost()
                 .small()
+                .h(px(30.))
+                .rounded(px(6.))
+                .text_color(p.ink)
+                .when(tight, |b| b.compact().px_1())
                 .label(label)
-                .dropdown_menu(self.menu(panel, cx))
+                .dropdown_menu(self.menu(panel, cx));
+            // The popover around the button handles mouse-down. Block the
+            // caption behind the whole dropdown so that handler still runs.
+            // A forwarded open can change the active tab while a menu is
+            // open. Its cached actions belong to the original tab.
+            div()
+                .id((id, active.id))
+                .flex_shrink_0()
+                .occlude()
+                .child(dropdown)
         };
+        let divider = || separator(p).bg(p.sub.opacity(0.23));
+        let (glyph, hint) = match self.layout.mode {
+            Mode::System => (
+                "contrast",
+                self.tr(
+                    "主题跟随系统 · 切换到浅色",
+                    "System theme · Switch to Light",
+                ),
+            ),
+            Mode::Light => (
+                "sun",
+                self.tr("浅色主题 · 切换到深色", "Light theme · Switch to Dark"),
+            ),
+            Mode::Dark => (
+                "moon",
+                self.tr("深色主题 · 跟随系统", "Dark theme · Use System"),
+            ),
+        };
+        let search = |replace: bool| {
+            let (id, glyph, label, command): (_, _, _, &dyn Action) = if replace {
+                (
+                    "replace",
+                    "replace",
+                    self.tr("替换", "Replace"),
+                    &component::input::Replace,
+                )
+            } else {
+                (
+                    "find",
+                    "search",
+                    self.tr("查找", "Find"),
+                    &component::input::Search,
+                )
+            };
+            let selected = active
+                .search
+                .as_ref()
+                .is_some_and(|s| s.showing_search(replace));
+            toggle(action(id, glyph, label, command), selected)
+                .when(labels, |b| {
+                    b.w_auto()
+                        .px_2()
+                        .gap_1p5()
+                        .child(div().text_size(px(13.)).child(label))
+                })
+                .on_click(cx.listener(move |s, _, w, cx| s.find(replace, false, true, w, cx)))
+        };
+
+        // Keep GPUI's platform controls and the uninterrupted drag area between
+        // the two groups. Only buttons opt out of the caption hit test.
         TitleBar::new()
             .on_close_window(cx.listener(|s, _, w, cx| {
                 s.record_bounds(w);
@@ -190,89 +315,97 @@ impl Workspace {
                     w.remove_window()
                 }
             }))
-            .bg(p.chrome)
+            .bg(p.strip)
             .h(px(40.))
-            .border_b_1()
-            .border_color(p.rule)
+            .border_b_0()
             .child(
                 h_flex()
                     .flex_1()
-                    .gap_1()
-                    .pr_3()
-                    .when(!narrow, |bar| {
-                        bar.child(icon("notebook-pen").size(px(19.)).text_color(p.accent))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .mr_2()
-                                    .child("Runepad"),
-                            )
+                    .gap(px(if tight { 2. } else { 3. }))
+                    .pr(px(if tight { 4. } else { 8. }))
+                    .min_w_0()
+                    .when(!w.is_window_active(), |bar| bar.opacity(0.78))
+                    .child(logo)
+                    .when(width >= px(720.), |bar| {
+                        bar.child(
+                            div()
+                                .ml_1()
+                                .mr_3()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Runepad"),
+                        )
                     })
                     .child(menu("file", self.tr("文件", "File"), Panel::File))
                     .child(menu("edit", self.tr("编辑", "Edit"), Panel::Edit))
                     .child(menu("view", self.tr("视图", "View"), Panel::View))
                     .child(menu("format", self.tr("格式", "Format"), Panel::Format))
-                    .when(!compact, |bar| {
-                        bar.child(div().h(px(16.)).w(px(1.)).mx_1().bg(p.rule))
-                            .child(
-                                tool(
+                    .when(width >= px(530.), |bar| {
+                        bar.child(divider()).child(
+                            toggle(
+                                action(
                                     "sidebar",
                                     "panel-left",
-                                    self.tr("资源管理器  Ctrl+B", "Explorer  Ctrl+B"),
-                                )
-                                .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
-                            )
-                            .child(
-                                tool(
-                                    "open",
-                                    "folder-open",
-                                    self.tr("打开文件  Ctrl+O", "Open  Ctrl+O"),
-                                )
-                                .on_click(cx.listener(|s, _, w, cx| s.pick(w, cx))),
-                            )
-                            .child(
-                                tool("save", "save", self.tr("保存  Ctrl+S", "Save  Ctrl+S"))
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.save(s.layout.active, false, false, w, cx)
-                                    })),
-                            )
-                            .child(
-                                tool("find", "search", self.tr("查找  Ctrl+F", "Find  Ctrl+F"))
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.find(false, false, false, w, cx)
-                                    })),
-                            )
-                            .child(
-                                tool(
-                                    "replace",
-                                    "replace",
-                                    self.tr("替换  Ctrl+R", "Replace  Ctrl+R"),
-                                )
-                                .on_click(
-                                    cx.listener(|s, _, w, cx| s.find(true, false, false, w, cx)),
+                                    self.tr("资源管理器", "Explorer"),
+                                    &Sidebar,
                                 ),
+                                !self.layout.collapsed,
                             )
+                            .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
+                        )
+                    })
+                    .when(full, |bar| {
+                        bar.child(
+                            action(
+                                "open",
+                                "folder-open",
+                                self.tr("打开文件", "Open File"),
+                                &Open,
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.pick(w, cx))),
+                        )
+                        .child(
+                            action("save", "save", self.tr("保存", "Save"), &Save)
+                                .when(active.dirty, |b| b.text_color(p.accent))
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.save(s.layout.active, false, false, w, cx)
+                                })),
+                        )
                     })
                     .child(div().flex_1())
-                    .child(
-                        tool("settings", "settings-2", self.tr("设置", "Settings"))
-                            .on_click(cx.listener(|s, _, w, cx| s.settings_dialog(w, cx))),
-                    )
-                    .when(!narrow, |bar| {
+                    .when(width >= px(580.) && !active.placeholder(), |bar| {
+                        bar.child(search(false))
+                            .when(full, |bar| bar.child(search(true)))
+                    })
+                    .when(width >= px(650.), |bar| {
                         bar.child(
-                            tool(
-                                "wrap",
-                                "text-wrap",
-                                self.tr("自动换行  Alt+Z", "Wrap  Alt+Z"),
+                            toggle(
+                                action(
+                                    "wrap",
+                                    "text-wrap",
+                                    self.tr("自动换行", "Word Wrap"),
+                                    &Wrap,
+                                ),
+                                self.layout.wrap,
                             )
                             .on_click(cx.listener(|s, _, w, cx| s.toggle_wrap(w, cx))),
                         )
+                        .child(divider())
                         .child(
-                            tool("mode", glyph, hint)
+                            action("mode", glyph, hint, &Appearance)
                                 .on_click(cx.listener(|s, _, w, cx| s.cycle_theme(w, cx))),
                         )
-                    }),
+                    })
+                    .child(
+                        action(
+                            "settings",
+                            "settings",
+                            self.tr("设置", "Settings"),
+                            &Preferences,
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.settings_dialog(w, cx))),
+                    )
+                    .when(cfg!(windows) && !tight, |bar| bar.child(divider())),
             )
     }
 
@@ -295,6 +428,11 @@ impl Workspace {
                     h_flex()
                         .id(("tab", tab.id))
                         .role(Role::Tab)
+                        .when_some(tab.doc.path.clone(), |el, path| {
+                            el.tooltip(move |w, cx| {
+                                Tooltip::new(menus::display_path(&path)).build(w, cx)
+                            })
+                        })
                         .aria_label(if tab.dirty {
                             format!("{} · {}", name, self.tr("未保存", "Modified"))
                         } else {
@@ -309,9 +447,10 @@ impl Workspace {
                         .px_3()
                         .gap_2()
                         .cursor_pointer()
-                        .border_r_1()
-                        .border_color(p.rule)
-                        .when(active, |el| el.bg(background))
+                        .rounded_t(px(7.))
+                        .when(active, |el| {
+                            el.bg(background).font_weight(FontWeight::SEMIBOLD)
+                        })
                         .when(!active, |el| {
                             el.text_color(p.sub).hover(move |el| el.bg(p.hover))
                         })
@@ -327,11 +466,18 @@ impl Workspace {
                         .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| {
                             s.reorder_tab(drag.0, id, cx)
                         }))
-                        .child(icon(file_icon(path)).text_color(file_color(path, p)))
+                        .child(
+                            h_flex()
+                                .w(px(16.))
+                                .justify_center()
+                                .when(tab.dirty, |el| {
+                                    el.child(div().size(px(8.)).rounded_full().bg(p.accent))
+                                })
+                                .when(!tab.dirty, |el| {
+                                    el.child(icon(file_icon(path)).text_color(file_color(path, p)))
+                                }),
+                        )
                         .child(div().max_w(px(186.)).truncate().child(name))
-                        .when(tab.dirty, |el| {
-                            el.child(div().size(px(6.)).rounded_full().bg(p.accent))
-                        })
                         .child(
                             h_flex()
                                 .id(("close", tab.id))
@@ -340,7 +486,7 @@ impl Workspace {
                                 .focusable()
                                 .tab_stop(true)
                                 .focus_visible(move |s| s.bg(p.rule))
-                                .size(px(18.))
+                                .size(px(20.))
                                 .rounded_sm()
                                 .justify_center()
                                 .text_color(p.sub)
@@ -356,9 +502,10 @@ impl Workspace {
                                 div()
                                     .absolute()
                                     .top_0()
-                                    .left_0()
-                                    .right_0()
+                                    .left(px(8.))
+                                    .right(px(8.))
                                     .h(px(2.))
+                                    .rounded_full()
                                     .bg(p.accent),
                             )
                         })
@@ -413,17 +560,28 @@ impl Workspace {
             });
         h_flex()
             .h(px(39.))
+            .pt(px(5.))
+            .px(px(6.))
+            .gap_1()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(p.rule)
-            .bg(p.chrome)
+            .bg(p.strip)
             .text_size(px(13.))
             .child(strip)
             .child(
-                tool("add", "plus", self.tr("新建  Ctrl+N", "New  Ctrl+N"))
+                action_tool("add", "plus", self.tr("新建", "New"), &New)
                     .on_click(cx.listener(|s, _, w, cx| s.new_tab(w, cx))),
             )
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("empty-tab-strip")
+                    .flex_1()
+                    .h_full()
+                    .on_click(cx.listener(|s, ev: &ClickEvent, w, cx| {
+                        if ev.click_count() == 2 {
+                            s.new_tab(w, cx);
+                        }
+                    })),
+            )
             .child(arrows)
     }
 
@@ -463,52 +621,194 @@ impl Workspace {
         );
     }
 
-    fn status(&self, p: Palette, cx: &mut Cx) -> impl IntoElement {
+    fn show_start(&self, tab: &Tab, cx: &App) -> bool {
+        self.store().is_some()
+            && !self.loading
+            && self.tabs.len() == 1
+            && self.layout.root.is_none()
+            && self.notice.is_none()
+            && tab.doc.path.is_none()
+            && !tab.dirty
+            && tab.revision == 0
+            && !tab.search.as_ref().is_some_and(search::Panel::visible)
+            && !tab.editor.read(cx).is_composing()
+            && tab.editor.read(cx).text().len() == 0
+    }
+
+    // Open controls on the start page and in Explorer may disappear when
+    // the request finishes. Return focus before starting it, not from an
+    // async callback that could steal focus from a different document.
+    pub(super) fn focus_before_open(&self, w: &mut Window, cx: &mut Cx) {
+        if !self.composing(cx)
+            && let Some(tab) = self.tabs.get(self.layout.active)
+        {
+            tab.editor.focus_handle(cx).focus(w, cx);
+        }
+    }
+
+    // Keep the actual editor mounted and focused. The shortcuts never
+    // become part of the document, its undo history or the checkpoint.
+    fn start(&self, p: Palette, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let mac = cfg!(target_os = "macos");
+        let shortcut = |id: &'static str, glyph, label: &'static str, keys: &'static str| {
+            Button::new(id)
+                .ghost()
+                .accessibility_label(format!("{label}  {keys}"))
+                .w_full()
+                .h(px(44.))
+                .px_3()
+                .cursor_pointer()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(icon(glyph).size(px(18.)).text_color(p.accent))
+                        .child(label)
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.sub)
+                                .bg(p.chrome)
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(p.rule)
+                                .px_2()
+                                .py_0p5()
+                                .child(keys),
+                        ),
+                )
+        };
+        v_flex()
+            .id("start")
+            .absolute()
+            .inset_0()
+            .items_center()
+            .justify_center()
+            .child(mark(64., w, cx))
+            .child(
+                div()
+                    .mt_2()
+                    .mb_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(28.))
+                    .child("Runepad"),
+            )
+            .child(div().text_color(p.sub).child(self.tr(
+                "直接输入，或将文件拖到这里",
+                "Start typing or drop a file here",
+            )))
+            .child(
+                v_flex()
+                    .mt_5()
+                    .w(px(280.))
+                    .gap_1()
+                    .child(
+                        shortcut(
+                            "start-file",
+                            "file-text",
+                            self.tr("打开文件", "Open File"),
+                            if mac { "⌘ O" } else { "Ctrl + O" },
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.focus_before_open(w, cx);
+                            s.pick(w, cx)
+                        })),
+                    )
+                    .child(
+                        shortcut(
+                            "start-folder",
+                            "folder-open",
+                            self.tr("打开文件夹", "Open Folder"),
+                            if mac { "⇧ ⌘ O" } else { "Ctrl + Shift + O" },
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.focus_before_open(w, cx);
+                            s.pick_folder(w, cx)
+                        })),
+                    ),
+            )
+    }
+
+    fn status(&self, width: Pixels, p: Palette, cx: &mut Cx) -> impl IntoElement {
         let t = &self.tabs[self.layout.active];
         let state = t.editor.read(cx);
         let pos = state.cursor_position();
         let big = t.doc.large_on_disk || state.text().len() >= LARGE;
         let words = t
             .words
-            .map(|n| format!("{n} {}", self.tr("词", "words")))
+            .map(|n| {
+                format!(
+                    "{n} {}",
+                    self.tr("词", if n == 1 { "word" } else { "words" })
+                )
+            })
             .unwrap_or("…".into());
-        let label = if t.placeholder() {
-            self.tr("未加载 · 只读", "Unavailable · Read only")
+        let (glyph, label) = if t.placeholder() {
+            (
+                "circle-alert",
+                self.tr("未加载 · 只读", "Unavailable · Read only"),
+            )
         } else if t.saving {
-            self.tr("正在保存", "Saving")
+            ("loader-circle", self.tr("正在保存", "Saving"))
         } else if t.dirty {
-            self.tr("未保存", "Modified")
+            ("pen-line", self.tr("未保存", "Modified"))
         } else if t.doc.path.is_some() {
-            self.tr("已保存", "Saved")
+            ("circle-check", self.tr("已保存", "Saved"))
         } else {
-            self.tr("新文档", "New")
+            ("file", self.tr("新文档", "New document"))
         };
+        let language = match state.language_name().as_ref() {
+            "text" => self.tr("纯文本", "Plain text").to_owned(),
+            "markdown" => "Markdown".into(),
+            "typescript" => "TypeScript".into(),
+            "javascript" => "JavaScript".into(),
+            "rust" => "Rust".into(),
+            "python" => "Python".into(),
+            other => other.to_uppercase(),
+        };
+        let position = format!(
+            "{} {}, {} {}",
+            self.tr("行", "Ln"),
+            pos.line + 1,
+            self.tr("列", "Col"),
+            pos.character + 1
+        );
+        let format_menu = !t.placeholder() && self.store().is_some();
+        let button = |id: &'static str, text: String, hint: &'static str| {
+            Button::new(id)
+                .ghost()
+                .compact()
+                .xsmall()
+                .h(px(24.))
+                .px_1p5()
+                .accessibility_label(format!("{hint} · {text}"))
+                .label(text)
+                .tooltip(hint)
+                .text_color(p.sub)
+        };
+        let compact = width < px(670.) || (big && width < px(900.));
         h_flex()
-            .id("editor-status")
+            .id(("editor-status", t.id))
             .overflow_x_scroll()
             .flex_shrink_0()
-            .h(px(27.))
+            .h(px(30.))
             .border_t_1()
             .border_color(p.rule)
             .bg(p.chrome)
             .px_3()
-            .gap_3()
+            .gap_1()
             .text_size(px(12.))
             .text_color(p.sub)
+            .whitespace_nowrap()
             .child(
                 h_flex()
                     .gap_1()
-                    .child(
-                        icon(if t.placeholder() {
-                            "circle-alert"
-                        } else if t.dirty {
-                            "pen-line"
-                        } else {
-                            "check"
-                        })
-                        .size(px(13.))
-                        .text_color(p.accent),
-                    )
+                    .child(icon(glyph).size(px(14.)).text_color(if t.placeholder() {
+                        p.folder
+                    } else {
+                        p.accent
+                    }))
                     .child(label),
             )
             .when(t.doc.over_open_limit, |el| {
@@ -525,45 +825,96 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .child(format!(
-                "{} {}, {} {}",
-                self.tr("行", "Ln"),
-                pos.line + 1,
-                self.tr("列", "Col"),
-                pos.character + 1
-            ))
-            .child(words)
-            .child(t.doc.encoding.clone())
-            .child(t.doc.eol.clone())
-            .when(self.layout.wrap, |el| el.child(self.tr("自动换行", "Wrap")))
-            .child(
-                div()
-                    .text_color(p.accent)
-                    .child(state.language_name().to_uppercase()),
-            )
+            .when(!t.placeholder(), |el| {
+                el.child(
+                    button(
+                        "status-position",
+                        position,
+                        self.tr("跳转到行", "Go to Line"),
+                    )
+                    .tooltip_with_action(
+                        self.tr("跳转到行", "Go to Line"),
+                        &search::GoToLine,
+                        Some("Runepad"),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.go_to_line(w, cx))),
+                )
+            })
+            .when(!compact, |el| {
+                el.child(div().mx_1().child(words)).child(separator(p))
+            })
+            .when(format_menu, |el| {
+                el.child(
+                    button(
+                        "status-encoding",
+                        t.doc.encoding.clone(),
+                        self.tr("格式与编码", "Format and Encoding"),
+                    )
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, self.menu(Panel::Format, cx)),
+                )
+                .child(
+                    button(
+                        "status-eol",
+                        t.doc.eol.clone(),
+                        self.tr("换行符", "Line Endings"),
+                    )
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, self.menu(Panel::Endings, cx)),
+                )
+            })
+            .when(!format_menu, |el| {
+                el.child(t.doc.encoding.clone()).child(t.doc.eol.clone())
+            })
+            .when(self.layout.wrap && !compact, |el| {
+                el.child(icon("text-wrap").text_color(p.accent))
+            })
+            .when(!compact, |el| {
+                el.child(separator(p))
+                    .child(div().text_color(p.accent).child(language))
+            })
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = Palette::new(cx);
+        let viewport = w.viewport_size();
+        let explorer = self.explorer_width(viewport.width);
+        let width = viewport.width - explorer;
         let root = v_flex()
             .id("runepad")
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .font(ui_font(cx.theme().font_family.clone()))
             .text_color(cx.theme().foreground)
             .text_size(px(14.));
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return root.items_center().justify_center().child("Runepad");
         };
+        // Measure the whole row, not just the scroll viewport. Showing
+        // another arrow during a manual scroll must not pull the tab back.
+        if width < self.tab_area_width {
+            self.tab_scroll.scroll_to_item(self.layout.active);
+        }
+        self.tab_area_width = width;
         let editor = component::input::Editor::new(&tab.editor)
             .readonly(tab.placeholder())
             .bordered(false)
             .appearance(false)
-            .font_family(self.editor_font.clone())
+            .font(ui_font(self.editor_font.clone()))
             .text_size(px(self.layout.font_size as f32))
+            // Sessions store pixel offsets. Keep Kit's original row height
+            // and preserve the available line width for soft-wrapped views.
             .px_2()
+            .when(!self.layout.wrap, |editor| {
+                editor.px_3().gutter_style(
+                    component::input::GutterStyle::default()
+                        .with_gap(px(14.))
+                        .with_line_number_font_size(
+                            px((self.layout.font_size as f32 - 1.).max(9.)),
+                        ),
+                )
+            })
             .py_2()
             .h(relative(1.))
             .aria_label(self.tr("编辑区", "Editor"));
@@ -573,7 +924,7 @@ impl Render for Workspace {
             .min_h_0()
             .when(self.store().is_some(), |el| el.child(self.tabs(p, cx)))
             .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
-                el.child(self.search_bar(panel, cx))
+                el.child(self.search_bar(panel, width, cx))
             })
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(
@@ -605,9 +956,16 @@ impl Render for Workspace {
             .child(
                 div()
                     .key_context("RunepadBody")
+                    .relative()
                     .min_h_0()
                     .flex_1()
-                    .child(editor),
+                    .child(editor)
+                    .when(
+                        width >= px(360.)
+                            && viewport.height >= px(460.)
+                            && self.show_start(tab, cx),
+                        |el| el.child(self.start(p, w, cx)),
+                    ),
             );
         // Kit blocks native input in read-only mode. Workspace commands can
         // also edit programmatically (line operations, comments and replace).
@@ -660,7 +1018,7 @@ impl Render for Workspace {
                         )),
                 )
                 .child(body)
-                .child(self.status(p, cx));
+                .child(self.status(viewport.width, p, cx));
         }
         root.on_action(
             cx.listener(|s, a: &menus::OpenRecent, w, cx| s.open_recent(a.0.clone(), w, cx)),
@@ -686,7 +1044,7 @@ impl Render for Workspace {
         .on_drop(
             cx.listener(|s, paths: &ExternalPaths, w, cx| s.open(paths.paths().to_vec(), w, cx)),
         )
-        .child(self.title_bar(w.viewport_size().width, p, cx))
+        .child(self.title_bar(w, p, cx))
         .child(
             h_flex()
                 .items_stretch()
@@ -694,11 +1052,11 @@ impl Render for Workspace {
                 .flex_1()
                 .w_full()
                 .when(!self.layout.collapsed, |el| {
-                    el.child(self.sidebar(w.viewport_size().width, cx))
+                    el.child(self.sidebar(explorer, cx))
                 })
                 .child(body),
         )
-        .child(self.status(p, cx))
+        .child(self.status(viewport.width, p, cx))
     }
 }
 

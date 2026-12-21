@@ -60,6 +60,9 @@ impl Preview {
             }
             .into();
         }
+        if self.ranges.is_empty() {
+            return s.tr("无匹配", "No results").into();
+        }
         // Include zero-width regex matches in navigation and in the count.
         let index = self
             .ranges
@@ -67,13 +70,23 @@ impl Preview {
             .ok()
             .filter(|&i| self.ranges[i] == current)
             .map_or(0, |i| i + 1);
-        format!("{index}/{}", self.ranges.len())
+        let total = self.ranges.len();
+        if index == 0 {
+            format!(
+                "{total} {}",
+                s.tr("处", if total == 1 { "match" } else { "matches" })
+            )
+        } else {
+            format!("{index} / {total}")
+        }
     }
 
     fn paint(&mut self, block: usize, cx: &mut Cx) {
         let anchor = block * BLOCK;
         let first = self.ranges.partition_point(|r| r.end < anchor);
-        let color = cx.theme().primary.opacity(0.24);
+        // Use the same translucent cyan on both surfaces. Cached marks
+        // survive a theme change without invalidating the match index.
+        let color = Hsla::from(rgb(0x1dbaca)).opacity(0.27);
         let marks = self.ranges[first.saturating_sub(BLOCK)..]
             .iter()
             .take_while(|r| r.start < anchor.saturating_add(128 * 1024))
