@@ -1,13 +1,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod elevated;
 mod files;
+mod instance;
 #[cfg(feature = "bench")]
 mod measure;
+mod menus;
+mod preferences;
 mod session;
 mod sidebar;
 mod storage;
 mod ui;
+mod watch;
+mod word_count;
 
 use gpui_kit::{
     component::{
@@ -32,10 +40,12 @@ struct Tab {
     doc: Document,
     editor: Entity<EditorState>,
     dirty: bool,
+    baseline: Option<Rope>,
     revision: u64,
     saving: bool,
     words: Option<usize>,
-    _events: [Subscription; 2],
+    counter: word_count::Counter,
+    _events: [Subscription; 3],
     count: Option<Task<()>>,
 }
 
@@ -72,7 +82,8 @@ fn language(path: Option<&Path>, size: usize) -> &'static str {
     {
         "rs" => "rust",
         "js" | "jsx" | "cjs" | "mjs" => "javascript",
-        "ts" => "typescript",
+        "ts" | "cts" | "mts" => "typescript",
+        "tsx" => "tsx",
         "py" => "python",
         "md" | "markdown" => "markdown",
         "yaml" | "yml" => "yaml",
@@ -94,6 +105,8 @@ struct Workspace {
     pending_save: Option<PathBuf>,
     debounce: Option<Task<()>>,
     tree: sidebar::Tree,
+    watch: watch::Monitor,
+    _bounds: Subscription,
     tab_scroll: ScrollHandle,
     notice: Option<String>,
     loading: bool,
@@ -105,6 +118,8 @@ impl Workspace {
         store: Arc<Store>,
         saved: Snapshot<String>,
         paths: Vec<PathBuf>,
+        instance: instance::Instance,
+        urls: async_channel::Receiver<Vec<PathBuf>>,
         w: &mut Window,
         cx: &mut Cx,
     ) -> Self {
@@ -115,10 +130,32 @@ impl Workspace {
         });
         let appearance = cx.observe_window_appearance(w, |this, w, cx| {
             if this.layout.mode == Mode::System {
-                Theme::sync_system_appearance(Some(w), cx);
+                this.apply_theme(w, cx);
             }
         });
+        let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
+        instance.listen(w, cx);
+        cx.spawn_in(w, async move |weak, cx| {
+            while let Ok(paths) = urls.recv().await {
+                while let Ok(true) = weak.update_in(cx, |this, w, cx| {
+                    if this.loading || this.composing(cx) {
+                        return true;
+                    }
+                    w.activate_window();
+                    this.open(paths.clone(), w, cx);
+                    false
+                }) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                }
+            }
+        })
+        .detach();
         let mut this = Self {
+            _bounds: bounds,
+            watch: Default::default(),
+            notice: store.take_notice(),
             store,
             layout: saved.layout,
             tabs: vec![],
@@ -129,7 +166,7 @@ impl Workspace {
             debounce: None,
             tree: Default::default(),
             tab_scroll: ScrollHandle::new(),
-            notice: None,
+
             loading: true,
             _appearance: appearance,
         };
@@ -144,6 +181,7 @@ impl Workspace {
             Mode::Light => Theme::change(ThemeMode::Light, Some(w), cx),
             Mode::Dark => Theme::change(ThemeMode::Dark, Some(w), cx),
         }
+        self.color_syntax(cx);
     }
 
     fn append(
@@ -161,7 +199,8 @@ impl Workspace {
         let editor = cx.new(|cx| {
             EditorState::new(w, cx)
                 .language(lang)
-                .line_number(true)
+                .line_number(self.layout.line_numbers.unwrap_or(true))
+                .tab_size(self.tab_size())
                 .soft_wrap(self.layout.wrap)
                 .indent_guides(lang != "text")
                 .folding(lang != "text")
@@ -174,6 +213,14 @@ impl Workspace {
                 s.set_cursor_position(Position::new(pos.0, pos.1), w, cx)
             });
         }
+        let edits = cx.subscribe(
+            &editor,
+            move |this, _, evt: &component::input::InputEditsEvent, _| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.counter.record(evt, tab.words);
+                }
+            },
+        );
         let change = cx.subscribe_in(&editor, w, move |this, _, evt: &InputEvent, w, cx| {
             if !matches!(evt, InputEvent::Change) {
                 return;
@@ -197,7 +244,9 @@ impl Workspace {
                 cx.notify();
             }
         });
+        let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
+            baseline,
             id,
             doc,
             editor,
@@ -205,7 +254,8 @@ impl Workspace {
             revision: 0,
             saving: false,
             words: None,
-            _events: [change, observe],
+            counter: Default::default(),
+            _events: [change, observe, edits],
             count: None,
         });
         self.count_words(id, cx);
@@ -217,21 +267,16 @@ impl Workspace {
         };
         let rev = tab.revision;
         let rope = tab.editor.read(cx).text().clone();
+        let incremental = tab.counter.take(&rope);
+        tab.words = incremental;
+        let baseline = tab.dirty.then(|| tab.baseline.clone()).flatten();
         let delay = cx.background_executor().timer(Duration::from_millis(320));
         tab.count = Some(cx.spawn(async move |weak, cx| {
             delay.await;
-            let count = cx
+            let (count, at_save_point) = cx
                 .background_spawn(async move {
-                    let mut space = true;
-                    let mut words = 0;
-                    for ch in rope.chars() {
-                        let next = ch.is_whitespace();
-                        if space && !next {
-                            words += 1;
-                        }
-                        space = next;
-                    }
-                    words
+                    let words = incremental.unwrap_or_else(|| word_count::full(&rope));
+                    (words, baseline.as_ref() == Some(&rope))
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -241,6 +286,10 @@ impl Workspace {
                     .find(|t| t.id == id && t.revision == rev)
                 {
                     t.words = Some(count);
+                    if at_save_point && !t.saving && t.baseline.is_some() {
+                        t.dirty = false;
+                        this.schedule(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -261,15 +310,27 @@ impl Workspace {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if self.layout.active != index && self.composing(cx) {
+            self.warn(
+                self.tr("请先完成输入法组合。", "Finish composing text first.")
+                    .into(),
+                cx,
+            );
+            return;
+        }
         self.layout.active = index;
         self.tab_scroll.scroll_to_item(index);
         tab.editor.focus_handle(cx).focus(w, cx);
         self.sync_title(w);
+        self.check_conflict(w, cx);
         self.schedule(cx);
         cx.notify();
     }
 
     fn new_tab(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) || self.loading {
+            return;
+        }
         self.append(Document::default(), String::new(), false, (0, 0), w, cx);
         self.activate(self.tabs.len() - 1, w, cx);
     }
@@ -340,7 +401,14 @@ impl Workspace {
             return true;
         } // never replace the previous recovery data during startup
         if self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
-            self.warn("请等待保存完成或确认输入法候选，再关闭窗口。".into(), cx);
+            self.warn(
+                self.tr(
+                    "请等待保存完成或确认输入法候选，再关闭窗口。",
+                    "Finish saving or composing text before closing.",
+                )
+                .into(),
+                cx,
+            );
             return false;
         }
         self.debounce = None;
@@ -371,52 +439,71 @@ fn alert(message: &str) {
 }
 
 fn launch() -> Result<(), String> {
-    let home = std::env::var_os("RUNEPAD_GPUI_HOME")
+    #[cfg(windows)]
+    if elevated::is_request() {
+        return elevated::run_request();
+    }
+    let home = std::env::var_os("RUNEPAD_HOME")
+        .or_else(|| std::env::var_os("RUNEPAD_GPUI_HOME"))
         .map(PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|b| b.data_local_dir().join("Runepad-GPUI")))
+        .or_else(|| directories::BaseDirs::new().map(|b| b.data_local_dir().join("Runepad")))
         .ok_or("无法确定会话目录")?;
+    let paths = std::env::args_os()
+        .skip(1)
+        .filter(|p| p != "--open-with-runepad")
+        .map(std::path::absolute)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let Some(instance) = instance::Instance::acquire(&home, &paths)? else {
+        return Ok(());
+    };
     let store = Arc::new(Store::open(&home)?);
     let saved = store
         .load()
         .map_err(|e| format!("会话读取失败，已保留原文件。\n{}\n{e}", home.display()))?;
-    let paths = std::env::args_os()
-        .skip(1)
-        .filter(|p| p != "--open-with-runepad")
-        .map(PathBuf::from)
-        .collect();
-    gpui_kit::application()
-        .with_assets(assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            component::set_locale("zh-CN");
-            ui::bind(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            let size = if cfg!(feature = "bench") {
-                size(px(800.), px(600.))
-            } else {
-                size(px(1100.), px(740.))
-            };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
-                window_min_size: Some(gpui_kit::size(px(660.), px(400.))),
-                ..TitleBar::window_options()
-            };
-            let window = gpui_kit::open_window(options, cx, move |w, cx| {
-                cx.new(|cx| Workspace::new(store, saved, paths, w, cx))
-            });
-            cx.spawn(async move |cx| {
-                if let Err(e) = window.await {
-                    alert(&e.to_string());
-                    cx.update(|cx| cx.quit());
-                }
-            })
-            .detach();
+    let (tx, urls) = async_channel::unbounded();
+    let app = gpui_kit::application().with_assets(assets::AllAssets);
+    app.on_open_urls(move |urls| {
+        let paths = urls
+            .into_iter()
+            .filter_map(|u| url::Url::parse(&u).ok()?.to_file_path().ok())
+            .collect();
+        let _ = tx.try_send(paths);
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        component::set_locale(&saved.layout.locale);
+        menus::native(&saved.layout, cx);
+        ui::bind(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let size = if cfg!(feature = "bench") {
+            size(px(800.), px(600.))
+        } else {
+            size(px(1100.), px(740.))
+        };
+        let options = WindowOptions {
+            #[cfg(target_os = "linux")]
+            app_id: Some("com.zyqzyq.runepad".to_string()),
+            window_bounds: Some(preferences::window_bounds(&saved.layout, size, cx)),
+            window_min_size: Some(gpui_kit::size(px(660.), px(400.))),
+            ..TitleBar::window_options()
+        };
+        let window = gpui_kit::open_window(options, cx, move |w, cx| {
+            cx.new(|cx| Workspace::new(store, saved, paths, instance, urls, w, cx))
         });
+        cx.spawn(async move |cx| {
+            if let Err(e) = window.await {
+                alert(&e.to_string());
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
     Ok(())
 }
 fn main() {

@@ -1,101 +1,59 @@
-name: Release
-
+name: Native desktop
 on:
+  pull_request:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
-jobs:
-  publish-tauri:
-    name: Build ${{ matrix.platform }} ${{ matrix.args }}
-    permissions:
-      contents: write
+permissions:
+  contents: read
 
+jobs:
+  desktop:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
-          - platform: ubuntu-22.04
-            args: ""
-          - platform: windows-latest
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
-
+        os: [windows-latest, ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
         with:
-          version: 10
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
-      - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+          persist-credentials: false
+      - name: Linux build and packaging tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Type check
-        run: pnpm tsc --noEmit
-
-      - name: Extract changelog
-        id: changelog
-        shell: bash
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config jq dpkg-dev desktop-file-utils \
+            libssl-dev libasound2-dev libfontconfig1-dev libfreetype-dev libvulkan-dev libwayland-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xinput-dev libxcb-xkb-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-present-dev libxcb-sync-dev
+      - name: macOS Metal compiler
+        if: runner.os == 'macOS'
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Install pinned Rust toolchain
         run: |
-          TAG_NAME="${{ github.ref_name }}"
-          VERSION="${TAG_NAME#v}"
-          SECTION=$(awk "/^## \\[$VERSION\\]/{flag=1;next}/^## \\[/{flag=0}flag" CHANGELOG.md)
-          # Trim leading blank lines
-          SECTION=$(echo "$SECTION" | sed '/./,$!d')
-
-          if [ -n "$SECTION" ]; then
-            BODY=$(printf "## 更新内容\n\n%s" "$SECTION")
-          else
-            BODY=$(printf "## 更新内容\n\n暂无变更记录。")
-          fi
-
-          {
-            echo "body<<CHANGELOG_EOF"
-            printf '%s\n' "$BODY"
-            echo "CHANGELOG_EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and publish release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          rustup show active-toolchain
+          rustup component add rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/windows/pack-msix.ps1 -Exe target/release/runepad.exe -SkipSigning -OutputDir dist
+          Compress-Archive -LiteralPath target/release/runepad.exe,LICENSE -DestinationPath dist/Runepad-windows-x64.zip
+          choco install nsis --yes --no-progress
+          & "${env:ProgramFiles(x86)}/NSIS/makensis.exe" packaging/windows/installer.nsi
+          if ($LASTEXITCODE) { throw "NSIS failed." }
+      - name: Package macOS or Linux
+        if: runner.os != 'Windows'
+        run: bash scripts/package-unix.sh
+      - uses: actions/upload-artifact@v4
         with:
-          tauriScript: pnpm tauri
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'runepad-v__VERSION__' }}
-          releaseName: "Runepad ${{ github.ref_type == 'tag' && github.ref_name || 'v__VERSION__' }}"
-          releaseBody: ${{ steps.changelog.outputs.body }}
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+          name: runepad-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

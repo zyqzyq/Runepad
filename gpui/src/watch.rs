@@ -1,0 +1,552 @@
+//! Observe parent directories so editor saves using rename also trigger events.
+//! Disk I/O runs off the UI thread. A stale read never replaces newer input.
+use super::*;
+use notify::{EventKind, RecursiveMode, Watcher};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(super) struct Monitor {
+    registrations: Option<async_channel::Sender<HashSet<PathBuf>>>,
+    subscribed: HashSet<PathBuf>,
+    next_read: u64,
+    reads: HashMap<usize, u64>,
+    recheck: HashSet<usize>,
+    conflicts: HashSet<usize>,
+    unavailable: HashSet<usize>,
+}
+
+impl Monitor {
+    pub fn mark_unavailable(&mut self, id: usize) {
+        self.unavailable.insert(id);
+    }
+
+    pub fn cancel_read(&mut self, id: usize) {
+        if self.reads.remove(&id).is_some() {
+            self.recheck.insert(id);
+        }
+    }
+
+    pub fn take_recheck(&mut self, id: usize) -> bool {
+        self.recheck.remove(&id)
+    }
+
+    pub fn forget(&mut self, id: usize) {
+        self.reads.remove(&id);
+        self.recheck.remove(&id);
+        self.conflicts.remove(&id);
+        self.unavailable.remove(&id);
+    }
+}
+
+enum Event {
+    Disk(notify::Event),
+    Warning(String),
+}
+
+async fn listen(
+    dirs: async_channel::Receiver<HashSet<PathBuf>>,
+    events: async_channel::Sender<Event>,
+    overflow: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let sender = events.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let message = match event {
+            Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+            Ok(e) => Event::Disk(e),
+            Err(e) => Event::Warning(e.to_string()),
+        };
+        if sender.try_send(message).is_err() {
+            overflow.store(true, Ordering::Release);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let mut active = HashSet::<PathBuf>::new();
+    while let Ok(mut next) = dirs.recv().await {
+        while let Ok(newer) = dirs.try_recv() {
+            next = newer;
+        }
+        active.retain(|path| {
+            if next.contains(path) {
+                return true;
+            }
+            let _ = watcher.unwatch(path);
+            false
+        });
+        for path in next {
+            if active.contains(&path) {
+                continue;
+            }
+            if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+                let _ = events.try_send(Event::Warning(e.to_string()));
+            } else {
+                active.insert(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Changes {
+    all: bool,
+    paths: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
+    warning: Option<String>,
+}
+
+impl Changes {
+    fn add(&mut self, event: Event) {
+        let event = match event {
+            Event::Disk(e) => e,
+            Event::Warning(e) => {
+                self.warning = Some(e);
+                self.all = true;
+                return;
+            }
+        };
+        self.all |= event.need_rescan() || event.paths.is_empty();
+        let listing_changed = !matches!(
+            event.kind,
+            EventKind::Modify(notify::event::ModifyKind::Data(_))
+        );
+        for path in event.paths {
+            if listing_changed && let Some(parent) = path.parent() {
+                self.folders.insert(parent.to_owned());
+            }
+            self.paths.insert(path);
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if self.all || self.paths.contains(path) {
+            return true;
+        }
+        // Backends can report paths without Windows' verbatim prefix, even
+        // though watch registrations and document paths are canonicalized.
+        #[cfg(windows)]
+        {
+            let key = path_key(path);
+            self.paths.iter().any(|p| path_key(p) == key)
+        }
+        #[cfg(not(windows))]
+        false
+    }
+}
+
+#[cfg(windows)]
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase()
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Ignore,
+    Conflict,
+    Reload,
+}
+
+fn decide(same_bytes: bool, intervening_input: bool, dirty: bool, explicit: bool) -> Action {
+    if same_bytes && !explicit {
+        return Action::Ignore;
+    }
+    if intervening_input || (dirty && !explicit) {
+        return Action::Conflict;
+    }
+    Action::Reload
+}
+
+impl Workspace {
+    pub(super) fn start_watch(&mut self, w: &mut Window, cx: &mut Cx) {
+        let (tx, rx) = async_channel::unbounded();
+        let (events, incoming) = async_channel::bounded(256);
+        let overflow = Arc::new(AtomicBool::new(false));
+        self.watch.registrations = Some(tx);
+        self.sync_watch();
+        let full = overflow.clone();
+        cx.background_spawn(async move {
+            if let Err(e) = listen(rx, events.clone(), full).await {
+                let _ = events.send(Event::Warning(e)).await;
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |weak, cx| {
+            while let Ok(first) = incoming.recv().await {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let mut changes = Changes::default();
+                changes.add(first);
+                for _ in 0..256 {
+                    let Ok(event) = incoming.try_recv() else {
+                        break;
+                    };
+                    changes.add(event);
+                }
+                changes.all |= overflow.swap(false, Ordering::AcqRel);
+                if weak
+                    .update_in(cx, |this, w, cx| this.changed(changes, w, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_watch(&mut self) {
+        let Some(tx) = &self.watch.registrations else {
+            return;
+        };
+        let mut dirs: HashSet<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.doc.path.as_deref()?.parent().map(Path::to_owned))
+            .collect();
+        dirs.extend(self.tree.visible_dirs());
+        if dirs != self.watch.subscribed {
+            self.watch.subscribed.clone_from(&dirs);
+            let _ = tx.try_send(dirs);
+        }
+    }
+
+    fn changed(&mut self, changes: Changes, w: &mut Window, cx: &mut Cx) {
+        let visible = self
+            .tree
+            .visible_dirs()
+            .filter(|p| {
+                changes.matches(p) || changes.folders.contains(p) || {
+                    #[cfg(windows)]
+                    {
+                        changes
+                            .folders
+                            .iter()
+                            .any(|folder| path_key(folder) == path_key(p))
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        for path in visible {
+            self.load_dir(path, false, cx);
+        }
+        if let Some(e) = &changes.warning {
+            self.warn(
+                format!("{} · {e}", self.tr("监听异常", "File watch error")),
+                cx,
+            );
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i]
+                .doc
+                .path
+                .as_deref()
+                .is_some_and(|path| changes.matches(path))
+            {
+                self.read_again(i, false, None, w, cx);
+            }
+        }
+    }
+
+    pub(super) fn check_conflict(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(tab) = self.tabs.get(self.layout.active) else {
+            return;
+        };
+        if self.watch.unavailable.contains(&tab.id) {
+            self.warn(
+                self.tr(
+                    "磁盘文件不可读。请重试加载或另存到其他位置。",
+                    "File unavailable. Retry reload or save to a different location.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
+        if tab.doc.eol == "Mixed" && !self.watch.conflicts.contains(&tab.id) {
+            self.warn(
+                self.tr(
+                    "文件含混合换行。保存前请从格式菜单选择换行符。",
+                    "Mixed line endings. Choose a line ending in Format before saving.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
+        if tab.saving || !self.watch.conflicts.contains(&tab.id) {
+            return;
+        }
+        if self.composing(cx) {
+            let delay = cx.background_executor().timer(Duration::from_millis(400));
+            cx.spawn_in(w, async move |weak, cx| {
+                delay.await;
+                let _ = weak.update_in(cx, |this, w, cx| this.check_conflict(w, cx));
+            })
+            .detach();
+            return;
+        }
+        self.watch.conflicts.remove(&tab.id);
+        let answer = MessageDialog::new()
+            .set_parent(w).set_title("Runepad")
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::YesNoCancel)
+            .set_description(format!("{}\n{}", tab.name(), self.tr(
+                "磁盘上的文件已更改。是否保留当前内容？\n是：保留并稍后另存。否：丢弃当前内容并重新加载磁盘版本。",
+                "File changed on disk. Keep your edits?\nYes keeps your edits for Save As. No discards them and reloads from disk."
+            )))
+            .show();
+        if answer == MessageDialogResult::No {
+            self.read_again(self.layout.active, true, None, w, cx);
+        } else {
+            self.warn(
+                self.tr(
+                    "已保留当前内容，请另存到其他位置。",
+                    "Edits kept. Save As to a different location.",
+                )
+                .into(),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn reload(&mut self, encoding: Option<&str>, w: &mut Window, cx: &mut Cx) {
+        let Some(tab) = self.tabs.get(self.layout.active) else {
+            return;
+        };
+        if tab.doc.path.is_none() || tab.saving || self.composing(cx) {
+            return self.warn(
+                self.tr(
+                    "当前无法重新加载此文件。",
+                    "Cannot reload this document right now.",
+                )
+                .into(),
+                cx,
+            );
+        }
+        if tab.dirty {
+            let answer = MessageDialog::new()
+                .set_parent(w)
+                .set_title("Runepad")
+                .set_level(MessageLevel::Warning)
+                .set_buttons(MessageButtons::YesNo)
+                .set_description(format!(
+                    "{}\n{}",
+                    tab.name(),
+                    self.tr(
+                        "丢弃所有未保存的修改，重新加载磁盘文件？",
+                        "Discard all unsaved edits and reload from disk?"
+                    )
+                ))
+                .show();
+            if answer != MessageDialogResult::Yes {
+                return;
+            }
+        }
+        self.read_again(self.layout.active, true, encoding, w, cx);
+    }
+
+    pub(super) fn read_again(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        encoding: Option<&str>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let tab = &self.tabs[index];
+        let Some(path) = tab.doc.path.clone() else {
+            return;
+        };
+        if tab.saving {
+            self.watch.recheck.insert(tab.id);
+            return;
+        }
+        let (id, rev) = (tab.id, tab.revision);
+        self.watch.next_read += 1;
+        let token = self.watch.next_read;
+        self.watch.reads.insert(id, token);
+        let old = tab.doc.clone();
+        let label = encoding.map(str::to_owned);
+        let work = cx.background_spawn(async move {
+            if !explicit {
+                return storage::read_changed(&old);
+            }
+            storage::read_as(&path, label.as_deref()).and_then(|(doc, body)| {
+                if doc.path.as_ref() != Some(&path) {
+                    return Err("The file path now points to a different location.".into());
+                }
+                Ok(Some((doc, body)))
+            })
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if this.watch.reads.get(&id) != Some(&token) {
+                    return;
+                }
+                this.watch.reads.remove(&id);
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id && !t.saving) else {
+                    return;
+                };
+                let (doc, body) = match result {
+                    Ok(Some(data)) => data,
+                    Ok(None) => {
+                        this.watch.unavailable.remove(&id);
+                        this.watch.conflicts.remove(&id);
+                        return;
+                    }
+                    Err(e) => {
+                        let name = tab.name();
+                        if !explicit {
+                            this.watch.unavailable.insert(id);
+                            // A vanished file's open buffer may now be the only
+                            // remaining copy. Keep it in the next checkpoint.
+                            if tab.doc.fingerprint.is_some() {
+                                tab.baseline = None;
+                                tab.dirty = true;
+                                this.schedule(cx);
+                                this.sync_title(w);
+                            }
+                        }
+                        return this.warn(
+                            format!(
+                                "{name} · {} · {e}",
+                                this.tr("读取失败，已保留当前内容", "Read failed, contents kept")
+                            ),
+                            cx,
+                        );
+                    }
+                };
+                this.watch.unavailable.remove(&id);
+                let changed = tab.revision != rev || tab.editor.read(cx).is_composing();
+                match decide(
+                    tab.doc.fingerprint == doc.fingerprint,
+                    changed,
+                    tab.dirty,
+                    explicit,
+                ) {
+                    Action::Ignore => return,
+                    Action::Conflict => {
+                        this.watch.conflicts.insert(id);
+                        tab.dirty = true;
+                        tab.baseline = None;
+                        this.schedule(cx);
+                        this.sync_title(w);
+                        this.check_conflict(w, cx);
+                        cx.notify();
+                        return;
+                    }
+                    Action::Reload => (),
+                }
+                this.watch.conflicts.remove(&id);
+                let lang = language(doc.path.as_deref(), body.len());
+                tab.editor.update(cx, |s, cx| {
+                    let pos = s.cursor_position();
+                    let offset = s.scroll_offset();
+                    if s.language_name().as_ref() != lang {
+                        s.set_highlighter(lang, cx);
+                        s.set_folding(lang != "text", w, cx);
+                        s.set_indent_guides(lang != "text", w, cx);
+                    }
+                    s.set_value(body, w, cx);
+                    s.set_cursor_position(pos, w, cx);
+                    s.set_scroll_offset(offset, cx);
+                });
+                tab.baseline = Some(tab.editor.read(cx).text().clone());
+                tab.doc = doc;
+                tab.dirty = false;
+                tab.revision += 1;
+                let name = tab.name();
+                this.count_words(id, cx);
+                this.sync_title(w);
+                this.schedule(cx);
+                this.warn(
+                    format!("{name} · {}", this.tr("已重新加载", "Reloaded")),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn read_order_protects_unsaved_changes_and_ime() {
+        assert_eq!(decide(true, true, true, false), Action::Ignore);
+        assert_eq!(decide(false, true, false, false), Action::Conflict);
+        assert_eq!(decide(false, false, true, false), Action::Conflict);
+        assert_eq!(decide(false, false, false, false), Action::Reload);
+        assert_eq!(decide(false, false, true, true), Action::Reload);
+        assert_eq!(decide(true, true, true, true), Action::Conflict);
+    }
+
+    #[test]
+    fn rename_event_tracks_both_paths_and_parents() {
+        let mut changes = Changes::default();
+        let event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path("a/old".into())
+        .add_path("b/new".into());
+        changes.add(Event::Disk(event));
+        assert!(changes.matches(Path::new("a/old")));
+        assert!(changes.matches(Path::new("b/new")));
+        assert!(!changes.matches(Path::new("b/other")));
+        assert!(changes.folders.contains(Path::new("a")));
+        assert!(changes.folders.contains(Path::new("b")));
+    }
+
+    #[test]
+    fn saves_invalidate_old_reads_and_require_one_recheck() {
+        let mut monitor = Monitor::default();
+        monitor.reads.insert(7, 1);
+        monitor.cancel_read(7);
+        assert!(!monitor.reads.contains_key(&7));
+        assert!(monitor.take_recheck(7));
+        assert!(!monitor.take_recheck(7));
+    }
+
+    #[test]
+    fn parent_watch_observes_atomic_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("中文 test.txt");
+        std::fs::write(&file, b"before").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    let _ = tx.send(event);
+                }
+            })
+            .unwrap();
+        watcher.watch(&root, RecursiveMode::NonRecursive).unwrap();
+        storage::atomic_write(&file, b"after").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changes = Changes::default();
+        while !changes.matches(&file) {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("no atomic replacement notification");
+            if !matches!(event.kind, EventKind::Access(_)) {
+                changes.add(Event::Disk(event));
+            }
+        }
+        assert_eq!(storage::read(&file).unwrap().1, "after");
+    }
+}

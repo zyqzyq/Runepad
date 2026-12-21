@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Runepad
+GenericName=Text Editor
+GenericName[zh_CN]=文本编辑器
+Exec=runepad %F
+Icon=com.zyqzyq.runepad
+Terminal=false
+StartupNotify=true
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;text/csv;text/tab-separated-values;text/css;text/html;text/xml;text/x-python;text/x-c;text/x-c++;text/x-java;text/x-shellscript;application/json;application/xml;application/javascript;application/toml;application/yaml;

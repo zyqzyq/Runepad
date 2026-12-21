@@ -9,11 +9,25 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-// Share Runepad's existing path policy and encoding labels without linking Tauri.
-#[path = "../../src-tauri/src/utils/encoding.rs"]
 mod encoding;
-#[path = "../../src-tauri/src/utils/path.rs"]
 mod paths;
+pub use encoding::ENCODINGS;
+use encoding::encode_file_content as encode;
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// A legacy draft can only inherit a write permit when the exact original
+/// bytes are still on disk. Never substitute today's hash on a mismatch.
+pub fn legacy_fingerprint(path: &Path, sha: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_bytes(&canonical(path).ok()?).ok()?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    digest
+        .eq_ignore_ascii_case(sha)
+        .then(|| fingerprint(&bytes))
+}
 
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
 const SIZE_ERROR: &str = "File exceeds the 10 MiB limit.";
@@ -74,53 +88,56 @@ fn validate_text(text: &str) -> Result<(), String> {
     if text.bytes().any(|b| matches!(b, 0..=8 | 11 | 14..=31)) {
         return Err("Binary data or unsupported control characters.".into());
     }
-    if text.contains('\r') && text.split("\r\n").any(|s| s.contains(['\r', '\n'])) {
-        return Err("Mixed line endings or bare CR. Convert to LF or CRLF first.".into());
-    }
+
     Ok(())
 }
 
-fn encode(text: &str, label: &str) -> Result<Vec<u8>, String> {
-    // encoding_rs uses UTF-8 as the output encoding for UTF-16. Emit the BOM
-    // and the original byte order explicitly, including for an empty file.
-    match label {
-        "UTF-16 LE" | "UTF-16LE" | "UTF-16 BE" | "UTF-16BE" => {
-            let order = if label.ends_with("LE") {
-                u16::to_le_bytes
-            } else {
-                u16::to_be_bytes
-            };
-            Ok(std::iter::once(0xfeff)
-                .chain(text.encode_utf16())
-                .flat_map(order)
-                .collect())
-        }
-        "GBK" => {
-            let (bytes, _, errors) = encoding_rs::GBK.encode(text);
-            if errors {
-                return Err("Character cannot be represented in GBK.".into());
-            }
-            Ok(bytes.into_owned())
-        }
-        _ => encoding::encode_file_content(text, label),
-    }
+pub fn read(path: &Path) -> Result<(Document, String), String> {
+    read_as(path, None)
 }
 
-pub fn read(path: &Path) -> Result<(Document, String), String> {
+pub fn read_as(path: &Path, label: Option<&str>) -> Result<(Document, String), String> {
     let path = canonical(path)?;
     let bytes = read_bytes(&path)?;
-    let (text, encoding) = encoding::decode_file_content(&bytes)?;
+    decode(&path, &bytes, label)
+}
+
+/// Watchers also report our own saves, often multiple times. Check the
+/// original bytes before allocating UTF-8 or computing line metadata.
+pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String> {
+    let path = old.path.as_deref().ok_or("Missing path.")?;
+    if canonical(path)? != path {
+        return Err(CONFLICT.into());
+    }
+    let bytes = read_bytes(path)?;
+    if old
+        .fingerprint
+        .as_ref()
+        .is_some_and(|hash| *hash == fingerprint(&bytes))
+    {
+        return Ok(None);
+    }
+    decode(path, &bytes, Some(&old.encoding))
+        .or_else(|_| decode(path, &bytes, None))
+        .map(Some)
+}
+
+fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, String), String> {
+    let (text, encoding) = match label {
+        Some(label) => encoding::decode_as(bytes, label)?,
+        None => encoding::decode_file_content(bytes)?,
+    };
     validate_text(&text)?;
     if encoding != "UTF-8" && encode(&text, &encoding)? != bytes {
         return Err("Cannot round-trip the detected encoding without data loss.".into());
     }
     let doc = Document {
-        path: Some(path),
+        path: Some(path.to_owned()),
         encoding,
         eol: paths::detect_line_ending(&text),
-        fingerprint: Some(fingerprint(&bytes)),
+        fingerprint: Some(fingerprint(bytes)),
     };
-    let text = if doc.eol == "CRLF" {
+    let text = if doc.eol != "LF" {
         paths::normalize_line_endings(&text, Some("LF"))
     } else {
         text
@@ -176,7 +193,10 @@ pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, Str
         return Err(CONFLICT.into());
     }
     validate_text(text)?;
-    if !matches!(doc.eol.as_str(), "LF" | "CRLF") {
+    if doc.eol == "Mixed" {
+        return Err("Mixed line endings. Choose LF, CRLF or CR before saving.".into());
+    }
+    if !matches!(doc.eol.as_str(), "LF" | "CRLF" | "CR") {
         return Err("Unsupported line ending.".into());
     }
     let normalized = paths::normalize_line_endings(text, Some(&doc.eol));
@@ -184,7 +204,7 @@ pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, Str
     if bytes.len() as u64 > MAX_BYTES {
         return Err(SIZE_ERROR.into());
     }
-    if encoding::decode_file_content(&bytes)?.0 != normalized {
+    if encoding::decode_as(&bytes, &doc.encoding)?.0 != normalized {
         return Err("This text will not reopen losslessly. Try UTF-8.".into());
     }
     replace(&path, &bytes, target.expected)?;
@@ -227,7 +247,7 @@ fn replace(path: &Path, bytes: &[u8], expected: Expected) -> Result<(), String> 
     // Check as late as possible. This narrows the race with external writers,
     // but a fingerprint check and a filesystem rename are not one transaction.
     if let Expected::Existing(expected) = expected {
-        if fingerprint(&read_bytes(path)?) != expected {
+        if fingerprint(&read_bytes(path)?) != expected || canonical(path)? != path {
             return Err(CONFLICT.into());
         }
     }
@@ -329,10 +349,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_binary_mixed_endings_and_lossy_writes() {
+    fn rejects_binary_and_lossy_writes() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("a");
-        for bytes in [&b"a\0b"[..], b"x\r\ny\nz", b"x\ry", b"\xff\xfe\x00"] {
+        for bytes in [&b"a\0b"[..], b"\xff\xfe\x00"] {
             fs::write(&path, bytes).expect("fixture");
             assert!(read(&path).is_err());
         }
@@ -340,6 +360,66 @@ mod tests {
         doc.encoding = "GBK".into();
         assert!(save(&doc, &path, "😀").is_err());
         assert_eq!(fs::read(&path).expect("original"), b"keep");
+    }
+
+    #[test]
+    fn explicit_legacy_decode_survives_ambiguous_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test..data");
+        let gbk = encode("中文", "GBK").unwrap();
+        fs::write(&path, &gbk).unwrap();
+        assert!(read_as(&path, Some("UTF-8")).is_err());
+        let (doc, text) = read_as(&path, Some("GBK")).unwrap();
+        assert_eq!(text, "中文");
+        save(&doc, &path, &text).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), gbk);
+        let mut doc = doc;
+        doc.encoding = "Windows-1252".into();
+        save(&doc, &path, "œâ").unwrap();
+        assert_eq!(read_as(&path, Some("Windows-1252")).unwrap().1, "œâ");
+    }
+
+    #[test]
+    fn mixed_endings_require_explicit_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.txt");
+        fs::write(&path, b"a\rb\r\nc\n").unwrap();
+        let (mut doc, text) = read(&path).unwrap();
+        assert_eq!(text, "a\nb\nc\n");
+        assert_eq!(doc.eol, "Mixed");
+        assert!(save(&doc, &path, &text).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"a\rb\r\nc\n");
+        doc.eol = "CR".into();
+        save(&doc, &path, &text).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a\rb\rc\r");
+        assert_eq!(read(&path).unwrap().0.eol, "CR");
+    }
+
+    #[test]
+    fn manual_utf16_respects_absent_or_incompatible_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utf16.txt");
+        fs::write(&path, b"z\0").unwrap();
+        let (doc, text) = read_as(&path, Some("UTF-16 LE")).unwrap();
+        assert_eq!(text, "z");
+        save(&doc, &path, &text).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"z\0");
+        fs::write(&path, b"\xfe\xff\0z").unwrap();
+        assert!(read_as(&path, Some("UTF-16 LE")).is_err());
+    }
+
+    #[test]
+    fn monitor_ignores_unchanged_bytes_and_catches_bom_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let doc = save(&Document::default(), &path, "aaa").unwrap();
+        assert!(read_changed(&doc).unwrap().is_none());
+        fs::write(&path, b"\xef\xbb\xbfaaa").unwrap();
+        let (next, body) = read_changed(&doc).unwrap().unwrap();
+        assert_eq!(next.encoding, "UTF-8-BOM");
+        assert_eq!(body, "aaa");
+        fs::remove_file(&path).unwrap();
+        assert!(read_changed(&doc).is_err());
     }
 
     #[test]

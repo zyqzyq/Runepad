@@ -1,4 +1,6 @@
 use super::*;
+use crate::menus::Panel;
+use component::menu::{ContextMenuExt, DropdownMenu};
 use component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -9,25 +11,45 @@ use gpui_kit::prelude::FluentBuilder;
 gpui_kit::actions!(
     runepad,
     [
-        New, Open, Folder, Save, SaveAs, Close, NextTab, PrevTab, Sidebar, Wrap, Appearance
+        New, Open, Folder, Save, SaveAs, Close, NextTab, PrevTab, Sidebar, Wrap, Appearance,
+        SaveAll, Comment, ZoomIn, ZoomOut, ResetZoom, Quit
     ]
 );
 
 pub(super) fn bind(cx: &mut App) {
     let scope = Some("Runepad");
+    macro_rules! primary {
+        ($key:literal,&$action:expr) => {
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    concat!("cmd-", $key)
+                } else {
+                    concat!("ctrl-", $key)
+                },
+                $action,
+                scope,
+            )
+        };
+    }
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", New, scope),
-        KeyBinding::new("ctrl-o", Open, scope),
-        KeyBinding::new("ctrl-shift-o", Folder, scope),
-        KeyBinding::new("ctrl-s", Save, scope),
-        KeyBinding::new("ctrl-shift-s", SaveAs, scope),
-        KeyBinding::new("ctrl-w", Close, scope),
+        primary!("n", &New),
+        primary!("o", &Open),
+        primary!("shift-o", &Folder),
+        primary!("s", &Save),
+        primary!("shift-s", &SaveAs),
+        primary!("alt-s", &SaveAll),
+        primary!("w", &Close),
+        primary!("b", &Sidebar),
+        primary!("/", &Comment),
+        primary!("=", &ZoomIn),
+        primary!("-", &ZoomOut),
+        primary!("0", &ResetZoom),
+        primary!("shift-l", &Appearance),
+        primary!("r", &component::input::Replace),
+        primary!("q", &Quit),
         KeyBinding::new("ctrl-tab", NextTab, scope),
         KeyBinding::new("ctrl-shift-tab", PrevTab, scope),
-        KeyBinding::new("ctrl-b", Sidebar, scope),
         KeyBinding::new("alt-z", Wrap, scope),
-        KeyBinding::new("ctrl-shift-l", Appearance, scope),
-        KeyBinding::new("ctrl-r", component::input::Replace, scope),
     ]);
 }
 
@@ -122,13 +144,20 @@ impl Workspace {
             .update(cx, |s, cx| s.open_search(replace, cx));
     }
 
-    fn title_bar(&self, p: Palette, cx: &mut Cx) -> impl IntoElement {
-        let (glyph, hint) = match self.layout.mode {
-            Mode::System => ("monitor", "跟随系统 · 切换主题  Ctrl+Shift+L"),
-            Mode::Light => ("sun", "浅色 · 切换主题  Ctrl+Shift+L"),
-            Mode::Dark => ("moon", "深色 · 切换主题  Ctrl+Shift+L"),
+    fn title_bar(&self, compact: bool, p: Palette, cx: &mut Cx) -> impl IntoElement {
+        let glyph = match self.layout.mode {
+            Mode::System => "monitor",
+            Mode::Light => "sun",
+            Mode::Dark => "moon",
         };
-        let separator = || div().h(px(16.)).w(px(1.)).mx_1().bg(p.rule);
+        let hint = self.tr("切换主题  Ctrl+Shift+L", "Switch Theme  Ctrl+Shift+L");
+        let menu = |id: &'static str, label: &'static str, panel| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label(label)
+                .dropdown_menu(self.menu(panel, cx))
+        };
         TitleBar::new()
             .bg(p.chrome)
             .h(px(40.))
@@ -147,44 +176,62 @@ impl Workspace {
                             .mr_2()
                             .child("Runepad"),
                     )
-                    .child(
-                        tool("sidebar", "panel-left", "资源管理器  Ctrl+B")
-                            .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
-                    )
-                    .child(separator())
-                    .child(
-                        tool("new", "file-plus", "新建  Ctrl+N")
-                            .on_click(cx.listener(|s, _, w, cx| s.new_tab(w, cx))),
-                    )
-                    .child(
-                        tool("open", "file-text", "打开文件  Ctrl+O")
-                            .on_click(cx.listener(|s, _, w, cx| s.pick(w, cx))),
-                    )
-                    .child(
-                        tool("dir", "folder-open", "打开文件夹  Ctrl+Shift+O")
-                            .on_click(cx.listener(|s, _, w, cx| s.pick_folder(w, cx))),
-                    )
-                    .child(tool("save", "save", "保存  Ctrl+S").on_click(
-                        cx.listener(|s, _, w, cx| s.save(s.layout.active, false, false, w, cx)),
-                    ))
-                    .child(
-                        tool("save-as", "save-pen", "另存为  Ctrl+Shift+S").on_click(
-                            cx.listener(|s, _, w, cx| s.save(s.layout.active, true, false, w, cx)),
-                        ),
-                    )
-                    .child(separator())
-                    .child(
-                        tool("find", "search", "查找  Ctrl+F")
-                            .on_click(cx.listener(|s, _, _, cx| s.find(false, cx))),
-                    )
-                    .child(
-                        tool("replace", "replace", "替换  Ctrl+H / Ctrl+R")
-                            .on_click(cx.listener(|s, _, _, cx| s.find(true, cx))),
-                    )
+                    .child(menu("file", self.tr("文件", "File"), Panel::File))
+                    .child(menu("edit", self.tr("编辑", "Edit"), Panel::Edit))
+                    .child(menu("view", self.tr("视图", "View"), Panel::View))
+                    .child(menu("format", self.tr("格式", "Format"), Panel::Format))
+                    .when(!compact, |bar| {
+                        bar.child(div().h(px(16.)).w(px(1.)).mx_1().bg(p.rule))
+                            .child(
+                                tool(
+                                    "sidebar",
+                                    "panel-left",
+                                    self.tr("资源管理器  Ctrl+B", "Explorer  Ctrl+B"),
+                                )
+                                .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
+                            )
+                            .child(
+                                tool(
+                                    "open",
+                                    "folder-open",
+                                    self.tr("打开文件  Ctrl+O", "Open  Ctrl+O"),
+                                )
+                                .on_click(cx.listener(|s, _, w, cx| s.pick(w, cx))),
+                            )
+                            .child(
+                                tool("save", "save", self.tr("保存  Ctrl+S", "Save  Ctrl+S"))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.save(s.layout.active, false, false, w, cx)
+                                    })),
+                            )
+                            .child(
+                                tool("find", "search", self.tr("查找  Ctrl+F", "Find  Ctrl+F"))
+                                    .on_click(cx.listener(|s, _, _, cx| s.find(false, cx))),
+                            )
+                            .child(
+                                tool(
+                                    "replace",
+                                    "replace",
+                                    self.tr("替换  Ctrl+R", "Replace  Ctrl+R"),
+                                )
+                                .on_click(cx.listener(|s, _, _, cx| s.find(true, cx))),
+                            )
+                    })
                     .child(div().flex_1())
                     .child(
-                        tool("wrap", "text-wrap", "自动换行  Alt+Z")
-                            .on_click(cx.listener(|s, _, w, cx| s.toggle_wrap(w, cx))),
+                        tool("settings", "settings-2", self.tr("设置", "Settings"))
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                self.menu(Panel::Settings, cx),
+                            ),
+                    )
+                    .child(
+                        tool(
+                            "wrap",
+                            "text-wrap",
+                            self.tr("自动换行  Alt+Z", "Wrap  Alt+Z"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle_wrap(w, cx))),
                     )
                     .child(
                         tool("mode", glyph, hint)
@@ -203,6 +250,12 @@ impl Workspace {
             .min_w_0()
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                 let active = i == self.layout.active;
+                let id = tab.id;
+                let name = if tab.doc.path.is_none() {
+                    format!("{} {}", self.tr("未命名", "Untitled"), id)
+                } else {
+                    tab.name()
+                };
                 let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
                 h_flex()
                     .id(("tab", tab.id))
@@ -222,8 +275,25 @@ impl Workspace {
                         MouseButton::Middle,
                         cx.listener(move |s, _, w, cx| s.request_close(i, w, cx)),
                     )
+                    .on_drag(DraggedTab(id, name.clone()), |value, _, _, cx| {
+                        cx.new(|_| value.clone())
+                    })
+                    .drag_over::<DraggedTab>(move |el, _, _, _| el.bg(p.selected))
+                    .on_drop(cx.listener(move |s, drag: &DraggedTab, w, cx| {
+                        if s.composing(cx) {
+                            return;
+                        }
+                        if let (Some(from), Some(to)) = (
+                            s.tabs.iter().position(|t| t.id == drag.0),
+                            s.tabs.iter().position(|t| t.id == id),
+                        ) {
+                            let moved = s.tabs.remove(from);
+                            s.tabs.insert(to, moved);
+                            s.activate(to, w, cx);
+                        }
+                    }))
                     .child(icon(file_icon(path)).text_color(file_color(path, p)))
-                    .child(div().max_w(px(186.)).truncate().child(tab.name()))
+                    .child(div().max_w(px(186.)).truncate().child(name))
                     .when(tab.dirty, |el| {
                         el.child(div().size(px(6.)).rounded_full().bg(p.accent))
                     })
@@ -252,6 +322,7 @@ impl Workspace {
                                 .bg(p.accent),
                         )
                     })
+                    .context_menu(self.menu(Panel::Tab(id), cx))
             }));
         h_flex()
             .h(px(39.))
@@ -262,17 +333,21 @@ impl Workspace {
             .text_size(px(13.))
             .child(strip)
             .child(
-                tool("add", "plus", "新建  Ctrl+N")
+                tool("add", "plus", self.tr("新建  Ctrl+N", "New  Ctrl+N"))
                     .on_click(cx.listener(|s, _, w, cx| s.new_tab(w, cx))),
             )
             .child(div().flex_1())
             .when(self.tabs.len() > 3, |el| {
                 el.child(
-                    tool("previous", "chevron-left", "上一标签  Ctrl+Shift+Tab")
-                        .on_click(cx.listener(|s, _, w, cx| s.step(false, w, cx))),
+                    tool(
+                        "previous",
+                        "chevron-left",
+                        self.tr("上一标签", "Previous Tab"),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.step(false, w, cx))),
                 )
                 .child(
-                    tool("next", "chevron-right", "下一标签  Ctrl+Tab")
+                    tool("next", "chevron-right", self.tr("下一标签", "Next Tab"))
                         .on_click(cx.listener(|s, _, w, cx| s.step(true, w, cx))),
                 )
             })
@@ -292,15 +367,18 @@ impl Workspace {
         let state = t.editor.read(cx);
         let pos = state.cursor_position();
         let big = state.text().len() >= LARGE && state.language_name().as_ref() == "text";
-        let words = t.words.map(|n| format!("{n} 词")).unwrap_or("…".into());
+        let words = t
+            .words
+            .map(|n| format!("{n} {}", self.tr("词", "words")))
+            .unwrap_or("…".into());
         let label = if t.saving {
-            "正在保存"
+            self.tr("正在保存", "Saving")
         } else if t.dirty {
-            "未保存"
+            self.tr("未保存", "Modified")
         } else if t.doc.path.is_some() {
-            "已保存"
+            self.tr("已保存", "Saved")
         } else {
-            "新文档"
+            self.tr("新文档", "New")
         };
         h_flex()
             .flex_shrink_0()
@@ -323,18 +401,24 @@ impl Workspace {
                     .child(label),
             )
             .when(big, |el| {
-                el.child(div().text_color(p.folder).child("大文件 · 纯文本"))
+                el.child(
+                    div()
+                        .text_color(p.folder)
+                        .child(self.tr("大文件 · 纯文本", "Large file · Plain text")),
+                )
             })
             .child(div().flex_1())
             .child(format!(
-                "第 {} 行，第 {} 列",
+                "{} {}, {} {}",
+                self.tr("行", "Ln"),
                 pos.line + 1,
+                self.tr("列", "Col"),
                 pos.character + 1
             ))
             .child(words)
             .child(t.doc.encoding.clone())
             .child(t.doc.eol.clone())
-            .when(self.layout.wrap, |el| el.child("自动换行"))
+            .when(self.layout.wrap, |el| el.child(self.tr("自动换行", "Wrap")))
             .child(
                 div()
                     .text_color(p.accent)
@@ -344,7 +428,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = Palette::new(cx);
         let root = v_flex()
             .id("runepad")
@@ -359,12 +443,12 @@ impl Render for Workspace {
         let editor = component::input::Editor::new(&tab.editor)
             .bordered(false)
             .appearance(false)
-            .font_family("Consolas")
-            .text_size(px(15.))
+            .font_family(self.layout.font_family.clone())
+            .text_size(px(self.layout.font_size as f32))
             .px_2()
             .py_2()
             .h(relative(1.))
-            .aria_label("编辑区");
+            .aria_label(self.tr("编辑区", "Editor"));
         root.key_context("Runepad")
             .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
             .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
@@ -381,12 +465,22 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &Sidebar, _, cx| s.toggle_sidebar(cx)))
             .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))
             .on_action(cx.listener(|s, _: &Appearance, w, cx| s.cycle_theme(w, cx)))
+            .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
+            .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
+            .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
+            .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
+            .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)))
+            .on_action(cx.listener(|s, _: &Quit, w, cx| {
+                if s.flush(cx) {
+                    w.remove_window()
+                }
+            }))
             .on_drop(
                 cx.listener(|s, paths: &ExternalPaths, w, cx| {
                     s.open(paths.paths().to_vec(), w, cx)
                 }),
             )
-            .child(self.title_bar(p, cx))
+            .child(self.title_bar(w.viewport_size().width < px(865.), p, cx))
             .child(
                 h_flex()
                     .min_h_0()
@@ -408,17 +502,33 @@ impl Render for Workspace {
                                         .gap_2()
                                         .child(icon("circle-alert"))
                                         .child(div().flex_1().child(msg))
-                                        .child(tool("dismiss", "x", "关闭提示").on_click(
-                                            cx.listener(|s, _, _, cx| {
-                                                s.notice = None;
-                                                cx.notify();
-                                            }),
-                                        )),
+                                        .child(
+                                            tool("dismiss", "x", self.tr("关闭提示", "Dismiss"))
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.notice = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
                             })
                             .child(div().min_h_0().flex_1().child(editor)),
                     ),
             )
             .child(self.status(p, cx))
+    }
+}
+
+#[derive(Clone)]
+struct DraggedTab(usize, String);
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .rounded_md()
+            .shadow_sm()
+            .px_3()
+            .py_2()
+            .child(self.1.clone())
     }
 }

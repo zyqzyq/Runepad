@@ -14,12 +14,24 @@ struct Entry {
     dir: bool,
 }
 
+#[derive(Clone)]
+struct ResizeSidebar;
+
+impl Render for ResizeSidebar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
     entries: HashMap<PathBuf, Vec<Entry>>,
     open: HashSet<PathBuf>,
     rows: Vec<(Entry, usize)>,
     generation: u64,
+    root: Option<PathBuf>,
+    requests: HashMap<PathBuf, u64>,
+    serial: u64,
 }
 
 fn read(path: &Path) -> Result<Vec<Entry>, String> {
@@ -42,6 +54,15 @@ fn read(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 impl Tree {
+    pub(super) fn visible_dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.root
+            .iter()
+            .cloned()
+            .chain(self.rows.iter().filter_map(|(entry, _)| {
+                (entry.dir && self.open.contains(&entry.path)).then(|| entry.path.clone())
+            }))
+    }
+
     fn rebuild(&mut self, root: &Path) {
         self.rows.clear();
         let mut stack = vec![(root, 0, 0)];
@@ -59,7 +80,11 @@ impl Tree {
 
 impl Workspace {
     pub(super) fn pick_folder(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(path) = rfd::FileDialog::new().set_parent(w).pick_folder() {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_parent(w)
+            .set_title(self.tr("打开文件夹", "Open folder"))
+            .pick_folder()
+        {
             self.layout.collapsed = false;
             self.load_dir(path, true, cx);
         }
@@ -70,33 +95,97 @@ impl Workspace {
             self.tree.generation += 1;
         }
         let generation = self.tree.generation;
+        self.tree.serial += 1;
+        let serial = self.tree.serial;
+        self.tree.requests.insert(path.clone(), serial);
         let task = cx.background_spawn(async move {
-            let result = read(&path);
+            let result = storage::canonical(&path).and_then(|resolved| {
+                if !root && resolved != path {
+                    return Err("A directory now points to a different location.".into());
+                }
+                let entries = read(&resolved)?;
+                Ok((resolved, entries))
+            });
             (path, result)
         });
         cx.spawn(async move |weak, cx| {
             let (path, res) = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.tree.generation != generation {
+                if this.tree.generation != generation
+                    || this.tree.requests.get(&path) != Some(&serial)
+                {
                     return;
                 }
+                this.tree.requests.remove(&path);
                 match res {
-                    Ok(items) => {
+                    Ok((resolved, items)) => {
                         if root {
-                            this.layout.root = Some(path.clone());
+                            let restore = this.layout.root.as_ref() == Some(&path)
+                                || this.layout.root.as_ref() == Some(&resolved);
+                            this.layout.root = Some(resolved.clone());
+                            this.tree.root = Some(resolved.clone());
                             this.tree.entries.clear();
+                            this.tree.requests.clear();
                             this.tree.open.clear();
-                            this.schedule(cx);
+                            if restore {
+                                // Session paths are only hints. Descend through
+                                // real children of the selected root, never
+                                // directly follow an arbitrary stored path.
+                                this.tree
+                                    .open
+                                    .extend(this.layout.expanded.iter().filter_map(|p| {
+                                        let relative = p
+                                            .strip_prefix(&path)
+                                            .ok()
+                                            .or_else(|| p.strip_prefix(&resolved).ok())?;
+                                        if relative
+                                            .components()
+                                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                                        {
+                                            return None;
+                                        }
+                                        Some(resolved.join(relative))
+                                    }));
+                            }
                         }
-                        this.tree.entries.insert(path, items);
-                        if let Some(p) = &this.layout.root {
-                            this.tree.rebuild(p);
+                        let subtree = items
+                            .iter()
+                            .filter(|e| {
+                                e.dir
+                                    && this.tree.open.contains(&e.path)
+                                    && !this.tree.entries.contains_key(&e.path)
+                                    && !this.tree.requests.contains_key(&e.path)
+                            })
+                            .map(|e| e.path.clone())
+                            .collect::<Vec<_>>();
+                        if let Some(previous) = this.tree.entries.insert(resolved.clone(), items) {
+                            let current: HashSet<_> = this.tree.entries[&resolved]
+                                .iter()
+                                .filter(|e| e.dir)
+                                .map(|e| e.path.clone())
+                                .collect();
+                            for removed in previous
+                                .iter()
+                                .filter(|e| e.dir && !current.contains(&e.path))
+                            {
+                                this.tree.open.retain(|p| !p.starts_with(&removed.path));
+                                this.tree
+                                    .entries
+                                    .retain(|p, _| !p.starts_with(&removed.path));
+                                this.tree
+                                    .requests
+                                    .retain(|p, _| !p.starts_with(&removed.path));
+                            }
                         }
-                        cx.notify();
+                        this.rebuild_tree(cx);
+                        for child in subtree {
+                            this.load_dir(child, false, cx);
+                        }
                     }
                     Err(e) => {
                         this.tree.open.remove(&path);
-                        this.warn(e, cx);
+                        this.rebuild_tree(cx);
+                        this.warn(format!("{} · {e}", path.display()), cx);
                     }
                 }
             });
@@ -104,24 +193,68 @@ impl Workspace {
         .detach();
     }
 
-    fn toggle_dir(&mut self, path: PathBuf, cx: &mut Cx) {
-        if !self.tree.open.remove(&path) {
-            self.tree.open.insert(path.clone());
-            if !self.tree.entries.contains_key(&path) {
-                self.load_dir(path, false, cx);
-                return;
-            }
-        }
+    fn rebuild_tree(&mut self, cx: &mut Cx) {
         if let Some(p) = &self.layout.root {
             self.tree.rebuild(p);
         }
+        let mut expanded = self.tree.open.iter().cloned().collect::<Vec<_>>();
+        expanded.sort();
+        self.layout.expanded = expanded;
+        self.sync_watch();
+        self.schedule(cx);
+        cx.notify();
+    }
+
+    fn toggle_dir(&mut self, path: PathBuf, cx: &mut Cx) {
+        if !self.tree.open.remove(&path) {
+            self.tree.open.insert(path.clone());
+            self.load_dir(path, false, cx);
+        } else {
+            // Re-read after a collapse, since hidden directories aren't watched.
+            self.tree.entries.retain(|p, _| !p.starts_with(&path));
+            self.tree.requests.retain(|p, _| !p.starts_with(&path));
+        }
+        self.rebuild_tree(cx);
+    }
+
+    pub(super) fn close_folder(&mut self, cx: &mut Cx) {
+        self.layout.root = None;
+        self.layout.expanded.clear();
+        self.tree = Tree {
+            generation: self.tree.generation + 1,
+            ..Default::default()
+        };
+        self.sync_watch();
+        self.schedule(cx);
         cx.notify();
     }
 
     pub(super) fn sidebar(&self, cx: &mut Cx) -> impl IntoElement {
         let palette = ui::Palette::new(cx);
+        let handle = div()
+            .id("sidebar-resize")
+            .absolute()
+            .right_0()
+            .top_0()
+            .h_full()
+            .w(px(5.))
+            .occlude()
+            .cursor_col_resize()
+            .hover(move |el| el.bg(palette.accent.opacity(0.35)))
+            .on_drag(ResizeSidebar, |_, _, _, cx| cx.new(|_| ResizeSidebar))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ResizeSidebar>, _, cx| {
+                    let width = f32::from(event.event.position.x).round().clamp(180., 420.) as u32;
+                    if this.layout.sidebar_width != width {
+                        this.layout.sidebar_width = width;
+                        this.schedule(cx);
+                        cx.notify();
+                    }
+                }),
+            );
         let mut panel = v_flex()
-            .w(px(222.))
+            .relative()
+            .w(px(self.layout.sidebar_width.clamp(180, 420) as f32))
             .h_full()
             .flex_shrink_0()
             .bg(palette.chrome)
@@ -132,13 +265,18 @@ impl Workspace {
             return panel
                 .p_3()
                 .gap_3()
-                .child(div().text_color(palette.sub).child("资源管理器"))
+                .child(
+                    div()
+                        .text_color(palette.sub)
+                        .child(self.tr("资源管理器", "Explorer")),
+                )
                 .child(
                     component::button::Button::new("open-root")
-                        .label("打开文件夹")
+                        .label(self.tr("打开文件夹", "Open folder"))
                         .icon(icon("folder-open"))
                         .on_click(cx.listener(|this, _, w, cx| this.pick_folder(w, cx))),
-                );
+                )
+                .child(handle);
         };
         let name = root
             .file_name()
@@ -159,85 +297,118 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
-                .child(tool("refresh", "refresh-cw", "刷新目录").on_click(
-                    cx.listener(move |this, _, _, cx| this.load_dir(root.clone(), true, cx)),
-                ))
-                .child(tool("close-root", "x", "关闭文件夹").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.layout.root = None;
-                        this.tree = Tree {
-                            generation: this.tree.generation + 1,
-                            ..Default::default()
-                        };
-                        this.schedule(cx);
-                        cx.notify();
-                    },
-                ))),
+                .child(
+                    tool("refresh", "refresh-cw", self.tr("刷新目录", "Refresh")).on_click(
+                        cx.listener(move |this, _, _, cx| this.load_dir(root.clone(), true, cx)),
+                    ),
+                )
+                .child(
+                    tool("close-root", "x", self.tr("关闭文件夹", "Close folder")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.close_folder(cx);
+                        }),
+                    ),
+                ),
         );
         let weak = cx.weak_entity();
-        panel.child(
-            uniform_list("file-tree", self.tree.rows.len(), move |range, _, cx| {
-                weak.update(cx, |this, cx| {
-                    let selected = this
-                        .tabs
-                        .get(this.layout.active)
-                        .and_then(|t| t.doc.path.as_ref());
-                    range
-                        .filter_map(|i| {
-                            let (entry, depth) = this.tree.rows.get(i)?;
-                            let path = entry.path.clone();
-                            let dir = entry.dir;
-                            let is_open = this.tree.open.contains(&path);
-                            let selected = Some(&path) == selected;
-                            let glyph = if dir {
-                                if is_open { "folder-open" } else { "folder" }
-                            } else {
-                                ui::file_icon(&path)
-                            };
-                            Some(
-                                h_flex()
-                                    .id(("entry", i))
-                                    .h(px(27.))
-                                    .pl(px(10. + *depth as f32 * 14.))
-                                    .pr_2()
-                                    .gap_1p5()
-                                    .cursor_pointer()
-                                    .when(selected, |el| {
-                                        el.bg(palette.selected).text_color(palette.accent)
-                                    })
-                                    .hover(move |el| el.bg(palette.hover))
-                                    .when(dir, |el| {
-                                        el.child(
-                                            icon(if is_open {
-                                                "chevron-down"
-                                            } else {
-                                                "chevron-right"
-                                            })
-                                            .size(px(12.)),
-                                        )
-                                    })
-                                    .when(!dir, |el| el.child(div().w(px(12.))))
-                                    .child(icon(glyph).text_color(if dir {
-                                        palette.folder
-                                    } else {
-                                        ui::file_color(&path, palette)
-                                    }))
-                                    .child(div().flex_1().truncate().child(entry.name.clone()))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if dir {
-                                            this.toggle_dir(path.clone(), cx)
+        panel
+            .child(
+                uniform_list("file-tree", self.tree.rows.len(), move |range, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        let selected = this
+                            .tabs
+                            .get(this.layout.active)
+                            .and_then(|t| t.doc.path.as_ref());
+                        range
+                            .filter_map(|i| {
+                                let (entry, depth) = this.tree.rows.get(i)?;
+                                let path = entry.path.clone();
+                                let dir = entry.dir;
+                                let is_open = this.tree.open.contains(&path);
+                                let selected = Some(&path) == selected;
+                                let glyph = if dir {
+                                    if is_open { "folder-open" } else { "folder" }
+                                } else {
+                                    ui::file_icon(&path)
+                                };
+                                Some(
+                                    h_flex()
+                                        .id(("entry", i))
+                                        .h(px(27.))
+                                        .pl(px(10. + *depth as f32 * 14.))
+                                        .pr_2()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .when(selected, |el| {
+                                            el.bg(palette.selected).text_color(palette.accent)
+                                        })
+                                        .hover(move |el| el.bg(palette.hover))
+                                        .when(dir, |el| {
+                                            el.child(
+                                                icon(if is_open {
+                                                    "chevron-down"
+                                                } else {
+                                                    "chevron-right"
+                                                })
+                                                .size(px(12.)),
+                                            )
+                                        })
+                                        .when(!dir, |el| el.child(div().w(px(12.))))
+                                        .child(icon(glyph).text_color(if dir {
+                                            palette.folder
                                         } else {
-                                            this.open(vec![path.clone()], w, cx)
-                                        }
-                                    })),
-                            )
-                        })
-                        .collect::<Vec<_>>()
+                                            ui::file_color(&path, palette)
+                                        }))
+                                        .child(div().flex_1().truncate().child(entry.name.clone()))
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            if dir {
+                                                this.toggle_dir(path.clone(), cx)
+                                            } else {
+                                                this.open(vec![path.clone()], w, cx)
+                                            }
+                                        })),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
                 })
-                .unwrap_or_default()
-            })
-            .flex_1()
-            .w_full(),
-        )
+                .flex_1()
+                .w_full(),
+            )
+            .child(handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn only_open_visible_folders_are_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let child = root.join("nested");
+        let leaf = child.join("empty");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(root.join("a.txt"), b"abc").unwrap();
+        let mut tree = Tree {
+            root: Some(root.clone()),
+            ..Default::default()
+        };
+        tree.entries.insert(root.clone(), read(&root).unwrap());
+        tree.entries.insert(child.clone(), read(&child).unwrap());
+        tree.open.insert(child.clone());
+        tree.open.insert(leaf.clone());
+        tree.rebuild(&root);
+        assert_eq!(
+            tree.visible_dirs().collect::<Vec<_>>(),
+            [root.clone(), child.clone(), leaf]
+        );
+        assert_eq!(tree.rows.last().unwrap().0.name, "a.txt");
+        tree.open.remove(&child);
+        tree.rebuild(&root);
+        assert_eq!(tree.visible_dirs().collect::<Vec<_>>(), [root]);
     }
 }

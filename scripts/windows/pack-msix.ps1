@@ -1,205 +1,111 @@
 param(
-  [string]$Architecture = "x64",
-  [string]$Configuration = "release",
-  [string]$Publisher,
-  [string]$CertificatePath = "src-tauri/windows/msix/certs/devcert.pfx",
-  [switch]$SkipTauriBuild,
-  [switch]$SkipSigning,
-  [switch]$Store
+    [string]$Exe,
+    [ValidateSet("x64","arm64")][string]$Architecture = "x64",
+    [string]$Publisher,
+    [switch]$Store,
+    [switch]$SkipSigning,
+    [string]$CertificatePath,
+    [string]$OutputDir = "target/msix"
 )
-
 $ErrorActionPreference = "Stop"
+$root = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
+$windows = Join-Path $root "packaging/windows"
+$sdk = Get-Item "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\MakeAppx.exe" |
+    Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+if (!$sdk) { throw "MakeAppx.exe not found in Windows SDK." }
 
-function Invoke-Native {
-  param(
-    [string]$FilePath,
-    [string[]]$Arguments
-  )
-
-  & $FilePath @Arguments
-  if ($LASTEXITCODE -ne 0) {
-    throw "$FilePath failed with exit code $LASTEXITCODE."
-  }
+function Assert-RunepadArchitecture([string]$File) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($File))
+    try {
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        $machine = if ($Architecture -eq "x64") { 0x8664 } else { 0xaa64 }
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $machine) {
+            throw "Expected a Windows $Architecture binary at $File."
+        }
+    } finally { $reader.Dispose() }
 }
 
-function Assert-Command {
-  param(
-    [string]$Name,
-    [string]$InstallHint
-  )
-
-  if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
-    throw "$Name was not found. $InstallHint"
-  }
+# Explicit paths are resolved in the caller's directory.
+if ($Exe) { $Exe = (Resolve-Path -LiteralPath $Exe).Path }
+if ($CertificatePath) {
+    if ($Store -or $SkipSigning) { throw "Specify either unsigned or local certificate signing." }
+    $CertificatePath = (Resolve-Path -LiteralPath $CertificatePath).Path
 }
-
-function Copy-RequiredFile {
-  param(
-    [string]$Source,
-    [string]$Destination
-  )
-
-  if (-not (Test-Path $Source)) {
-    throw "Required file not found: $Source"
-  }
-
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
-  Copy-Item -Force -Path $Source -Destination $Destination
-}
-
-function Get-DotEnvValue {
-  param(
-    [string]$Path,
-    [string]$Name
-  )
-
-  if (-not (Test-Path $Path)) {
-    return $null
-  }
-
-  $prefix = "$Name="
-  $exportPrefix = "export $Name="
-  foreach ($line in Get-Content -Path $Path) {
-    $trimmed = $line.Trim()
-    if ($trimmed.Length -eq 0 -or $trimmed.StartsWith("#")) {
-      continue
+$OutputDir = [IO.Path]::GetFullPath($OutputDir, $PWD.Path)
+$appManifest = Join-Path $root "Cargo.toml"
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path) } else { Join-Path $root "target" }
+$triple = if ($Architecture -eq "x64") { "x86_64-pc-windows-msvc" } else { "aarch64-pc-windows-msvc" }
+if (!$Exe) {
+    $hostTriple = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+    $argsList = @("build", "--locked", "--release", "--manifest-path", $appManifest, "--target-dir", $target)
+    $Exe = Join-Path $target "release/runepad.exe"
+    if ($hostTriple -ne $triple) {
+        $argsList += "--target", $triple
+        $Exe = Join-Path $target "$triple/release/runepad.exe"
     }
+    & cargo @argsList
+    if ($LASTEXITCODE) { throw "Editor build failed." }
+}
+Assert-RunepadArchitecture $Exe
 
-    if ($trimmed.StartsWith($exportPrefix)) {
-      $value = $trimmed.Substring($exportPrefix.Length).Trim()
-    } elseif ($trimmed.StartsWith($prefix)) {
-      $value = $trimmed.Substring($prefix.Length).Trim()
-    } else {
-      continue
+$work = Join-Path $target ("msix-stage/" + [guid]::NewGuid().ToString("N"))
+$layout = Join-Path $work "layout"
+$assets = Join-Path $layout "Assets"
+[IO.Directory]::CreateDirectory($assets) | Out-Null
+[IO.Directory]::CreateDirectory($OutputDir) | Out-Null
+$manifestPath = Join-Path $layout "AppxManifest.xml"
+& "$PSScriptRoot/write-manifest.ps1" -Destination $manifestPath -Publisher $Publisher -Store:$Store -Architecture $Architecture
+[xml]$manifest = Get-Content -Raw -LiteralPath $manifestPath
+$version = $manifest.Package.Identity.Version
+$app = $manifest.Package.Applications.Application
+$class = $app.SelectSingleNode(".//*[local-name()='Class']")
+$verb = $app.SelectSingleNode(".//*[local-name()='Verb' and @Clsid]")
+$rustId = "0x" + ($class.Id.ToLowerInvariant() -replace "-", "_")
+if ($class.Id -ne $verb.Clsid -or !(Get-Content -Raw -LiteralPath "$windows/shell-ext/src/lib.rs").Contains($rustId)) {
+    throw "Explorer command CLSID mismatch."
+}
+if ($app.Executable -cne "Runepad.exe" -or $manifest.Package.Identity.Name -cne "zyqzyq.Runepad" -or $app.Id -cne "Runepad") {
+    throw "Unexpected Runepad identity or executable."
+}
+$dllTarget = Join-Path $target "shell-ext"
+cargo build --locked --release --manifest-path "$windows/shell-ext/Cargo.toml" --target-dir $dllTarget --target $triple
+if ($LASTEXITCODE) { throw "Explorer extension build failed." }
+$dll = Join-Path $dllTarget "$triple/release/runepad_context_menu.dll"
+Assert-RunepadArchitecture $dll
+Copy-Item -LiteralPath $Exe -Destination "$layout/Runepad.exe"
+Copy-Item -LiteralPath $dll -Destination $layout
+foreach ($name in "StoreLogo.png","Square44x44Logo.png","Square150x150Logo.png","icon.ico") {
+    Copy-Item -LiteralPath "$root/packaging/icons/$name" -Destination $assets
+}
+Copy-Item -LiteralPath "$root/LICENSE" -Destination $layout
+
+$kind = if ($Store) { "store" } elseif ($CertificatePath) { "signed" } else { "unsigned" }
+$name = "Runepad-$version-$Architecture-$kind.msix"
+$package = Join-Path $work $name
+& $sdk.FullName pack /no /d $layout /p $package
+if ($LASTEXITCODE) { throw "MakeAppx pack failed." }
+if ($CertificatePath) {
+    $sign = Join-Path $sdk.DirectoryName "signtool.exe"
+    & $sign sign /fd SHA256 /f $CertificatePath $package
+    if ($LASTEXITCODE) { throw "SignTool failed." }
+}
+$unpack = Join-Path $work "unpacked"
+& $sdk.FullName unpack /no /p $package /d $unpack
+if ($LASTEXITCODE) { throw "MakeAppx unpack failed." }
+$inputs = Get-ChildItem -LiteralPath $layout -Recurse -File
+foreach ($item in $inputs) {
+    $restored = Join-Path $unpack $item.FullName.Substring($layout.Length + 1)
+    if ((Get-FileHash -LiteralPath $restored).Hash -ne (Get-FileHash -LiteralPath $item.FullName).Hash) {
+        throw "Package mismatch for $($item.Name)"
     }
-
-    if (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'"))) {
-      $value = $value.Substring(1, $value.Length - 2)
-    }
-
-    return $value
-  }
-
-  return $null
 }
-
-function Find-WebView2OfflineInstaller {
-  param([string]$Arch)
-
-  $tauriCache = Join-Path $env:LOCALAPPDATA "tauri"
-  $archDir = if ($Arch -eq "x64") { "x64" } else { "x86" }
-  $searchPath = Join-Path $tauriCache $archDir
-
-  if (-not (Test-Path $searchPath)) {
-    return $null
-  }
-
-  Get-ChildItem -Path $searchPath -Recurse -Filter "*WebView2*Installer*.exe" |
-    Select-Object -First 1
-}
-
-$repoRoot = Resolve-Path (Join-Path $PSScriptRoot "../..")
-$tauriDir = Join-Path $repoRoot "src-tauri"
-$msixDir = Join-Path $tauriDir "windows/msix"
-$outDir = Join-Path $tauriDir "target/msix"
-$archOutDir = Join-Path $outDir $Architecture
-$packageDir = Join-Path $archOutDir "package"
-$manifestTemplate = Join-Path $msixDir "Package.appxmanifest"
-$manifestPath = Join-Path $archOutDir "Package.appxmanifest"
-$appExe = Join-Path $tauriDir "target/$Configuration/runepad.exe"
-$shellExtDll = Join-Path $tauriDir "shell-ext/target/$Configuration/runepad_context_menu.dll"
-$certPath = Join-Path $repoRoot $CertificatePath
-$cargoBuildArgs = @("build", "--manifest-path", (Join-Path $tauriDir "shell-ext/Cargo.toml"))
-$envPath = Join-Path $repoRoot ".env"
-
-if (-not $PSBoundParameters.ContainsKey("Publisher") -or [string]::IsNullOrWhiteSpace($Publisher)) {
-  $Publisher = Get-DotEnvValue -Path $envPath -Name "RUNEPAD_MSIX_PUBLISHER"
-  if ([string]::IsNullOrWhiteSpace($Publisher)) {
-    $Publisher = Get-DotEnvValue -Path $envPath -Name "MSIX_PUBLISHER"
-  }
-  if ([string]::IsNullOrWhiteSpace($Publisher)) {
-    $Publisher = Get-DotEnvValue -Path $envPath -Name "PUBLISHER"
-  }
-  if ([string]::IsNullOrWhiteSpace($Publisher)) {
-    $Publisher = Get-DotEnvValue -Path $envPath -Name "Publisher"
-  }
-  if ([string]::IsNullOrWhiteSpace($Publisher)) {
-    $Publisher = "CN=Runepad Dev"
-  }
-}
-
-if ($Configuration -eq "release") {
-  $cargoBuildArgs += "--release"
-} elseif ($Configuration -ne "debug") {
-  throw "Unsupported configuration '$Configuration'. Use 'debug' or 'release'."
-}
-
-Assert-Command -Name "winapp" -InstallHint "Install it with: winget install microsoft.winappcli --source winget"
-
-if (-not $SkipSigning -and -not (Test-Path $certPath)) {
-  throw "Certificate not found: $certPath. Create one with: pnpm run msix:dev-cert"
-}
-
-if (-not $SkipSigning) {
-  $resolvedCert = Resolve-Path $certPath
-}
-
-Push-Location $repoRoot
-try {
-  if (-not $SkipTauriBuild) {
-    $tauriArgs = @("tauri", "build")
-    if ($Store) {
-      $tauriArgs += "--config", "src-tauri/tauri.microsoftstore.conf.json"
-      Write-Host "Building for Microsoft Store with offline WebView2 installer..."
-    }
-    Invoke-Native -FilePath "pnpm" -Arguments $tauriArgs
-  }
-
-  Invoke-Native -FilePath "cargo" -Arguments $cargoBuildArgs
-
-  if (Test-Path $packageDir) {
-    Remove-Item -Recurse -Force $packageDir
-  }
-
-  New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
-  New-Item -ItemType Directory -Force -Path $archOutDir | Out-Null
-
-  Copy-RequiredFile -Source $appExe -Destination (Join-Path $packageDir "Runepad.exe")
-  Copy-RequiredFile -Source $shellExtDll -Destination (Join-Path $packageDir "runepad_context_menu.dll")
-
-  $assetDir = Join-Path $packageDir "Assets"
-  Copy-RequiredFile -Source (Join-Path $tauriDir "icons/StoreLogo.png") -Destination (Join-Path $assetDir "StoreLogo.png")
-  Copy-RequiredFile -Source (Join-Path $tauriDir "icons/Square44x44Logo.png") -Destination (Join-Path $assetDir "Square44x44Logo.png")
-  Copy-RequiredFile -Source (Join-Path $tauriDir "icons/Square150x150Logo.png") -Destination (Join-Path $assetDir "Square150x150Logo.png")
-  Copy-RequiredFile -Source (Join-Path $tauriDir "icons/icon.ico") -Destination (Join-Path $assetDir "icon.ico")
-
-  if ($Store) {
-    $webView2Installer = Find-WebView2OfflineInstaller -Arch $Architecture
-    if ($webView2Installer) {
-      Write-Host "Copying offline WebView2 installer: $($webView2Installer.FullName)"
-      Copy-RequiredFile -Source $webView2Installer.FullName -Destination (Join-Path $packageDir $webView2Installer.Name)
-    } else {
-      Write-Warning "Offline WebView2 installer not found. MSIX package may not work on systems without WebView2 installed."
-    }
-  }
-
-  (Get-Content $manifestTemplate -Raw).
-    Replace("__PUBLISHER__", $Publisher).
-    Replace("__PROCESSOR_ARCHITECTURE__", $Architecture) |
-    Set-Content -NoNewline -Encoding UTF8 $manifestPath
-
-  $packArgs = @("pack", $packageDir, "--manifest", $manifestPath, "--output", $outDir)
-  if (-not $SkipSigning) {
-    $packArgs += "--cert", $resolvedCert
-  }
-  Invoke-Native -FilePath "winapp" -Arguments $packArgs
-
-  if ($SkipSigning) {
-    Write-Host "Created MSIX under: $outDir"
-  } else {
-    Write-Host "Created signed MSIX under: $outDir"
-  }
-}
-finally {
-  Pop-Location
+Copy-Item -LiteralPath $package -Destination $OutputDir -Force
+[pscustomobject]@{
+    Package = Join-Path $OutputDir $name
+    ExeSHA256 = (Get-FileHash -LiteralPath $Exe).Hash
+    PackageSHA256 = (Get-FileHash -LiteralPath $package).Hash
+    PackageBytes = (Get-Item -LiteralPath $package).Length
+    Associations = $app.SelectNodes(".//*[local-name()='FileType']").Count
+    VerifiedFiles = $inputs.Count
 }
