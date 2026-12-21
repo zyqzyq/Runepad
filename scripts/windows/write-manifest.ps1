@@ -1,19 +1,31 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$Publisher,
+    [string]$PreviousManifest,
     [switch]$Store,
     [ValidateSet("x64","arm64")][string]$Architecture = "x64"
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
+$Publisher = ([string]$Publisher).Trim()
 if ($Store -and !$Publisher) {
-    $Publisher = $env:RUNEPAD_MSIX_PUBLISHER
+    $Publisher = ([string]$env:RUNEPAD_MSIX_PUBLISHER).Trim()
     if (!$Publisher -and (Test-Path -LiteralPath "$root/.env")) {
-        $line = Get-Content -LiteralPath "$root/.env" | Where-Object { $_ -match '^(export )?RUNEPAD_MSIX_PUBLISHER=' } | Select-Object -First 1
-        if ($line) { $Publisher = ($line -split '=', 2)[1].Trim().Trim('"').Trim("'") }
+        # Older checkouts accepted all three keys in this order. Never
+        # expose a private publisher in a development/CI package by default.
+        $lines = Get-Content -LiteralPath "$root/.env"
+        foreach ($key in 'RUNEPAD_MSIX_PUBLISHER','MSIX_PUBLISHER','PUBLISHER') {
+            foreach ($line in $lines) {
+                if ($line -match "^\s*(?:export\s+)?$key\s*=\s*(.*)$") {
+                    $Publisher = $Matches[1].Trim().Trim('"').Trim("'").Trim()
+                    if ($Publisher) { break }
+                }
+            }
+            if ($Publisher) { break }
+        }
     }
 }
-if ($Store -and (!$Publisher -or $Publisher -eq "CN=Runepad Dev")) {
+if ($Store -and ($Publisher -notmatch '^CN=\S' -or $Publisher -eq "CN=Runepad Dev")) {
     throw "Specify the Partner Center Publisher with -Publisher or RUNEPAD_MSIX_PUBLISHER."
 }
 if (!$Publisher) { $Publisher = "CN=Runepad Dev" }
@@ -25,4 +37,21 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "A numeric Runepad version is 
 $manifest.Package.Identity.Publisher = $Publisher
 $manifest.Package.Identity.ProcessorArchitecture = $Architecture
 $manifest.Package.Identity.Version = "$version.0"
+if ($PreviousManifest) {
+    # Check the actual installed identity, without storing or logging its CN.
+    [xml]$prior = Get-Content -LiteralPath $PreviousManifest -Raw
+    $old = $prior.Package.Identity
+    $new = $manifest.Package.Identity
+    foreach ($field in 'Name','Publisher','ProcessorArchitecture','ResourceId') {
+        if ($old.$field -cne $new.$field) { throw "MSIX upgrade mismatch: $field." }
+    }
+    if ($prior.Package.Applications.Application.Id -cne $manifest.Package.Applications.Application.Id) {
+        throw 'MSIX upgrade mismatch: application ID.'
+    }
+    if (!$old.Version -or [version]$new.Version -le [version]$old.Version) {
+        throw 'MSIX upgrade requires a strictly higher package version.'
+    }
+} elseif ($Store) {
+    Write-Warning 'Upgrade not verified. Pass -PreviousManifest with the installed AppxManifest.xml to check publisher, architecture and version.'
+}
 $manifest.Save($Destination)

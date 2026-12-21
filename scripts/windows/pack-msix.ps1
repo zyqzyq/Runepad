@@ -2,6 +2,7 @@ param(
     [string]$Exe,
     [ValidateSet("x64","arm64")][string]$Architecture = "x64",
     [string]$Publisher,
+    [string]$PreviousManifest,
     [switch]$Store,
     [switch]$SkipSigning,
     [string]$CertificatePath,
@@ -55,9 +56,13 @@ $assets = Join-Path $layout "Assets"
 [IO.Directory]::CreateDirectory($assets) | Out-Null
 [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
 $manifestPath = Join-Path $layout "AppxManifest.xml"
-& "$PSScriptRoot/write-manifest.ps1" -Destination $manifestPath -Publisher $Publisher -Store:$Store -Architecture $Architecture
+& "$PSScriptRoot/write-manifest.ps1" -Destination $manifestPath -Publisher $Publisher -Store:$Store -Architecture $Architecture -PreviousManifest $PreviousManifest
 [xml]$manifest = Get-Content -Raw -LiteralPath $manifestPath
 $version = $manifest.Package.Identity.Version
+$info = (Get-Item -LiteralPath $Exe).VersionInfo
+if ($info.ProductName -cne "Runepad" -or "$($info.ProductVersion).0" -ne $version) {
+    throw "Build the matching Runepad release before packaging."
+}
 $app = $manifest.Package.Applications.Application
 $class = $app.SelectSingleNode(".//*[local-name()='Class']")
 $verb = $app.SelectSingleNode(".//*[local-name()='Verb' and @Clsid]")
@@ -65,7 +70,9 @@ $rustId = "0x" + ($class.Id.ToLowerInvariant() -replace "-", "_")
 if ($class.Id -ne $verb.Clsid -or !(Get-Content -Raw -LiteralPath "$windows/shell-ext/src/lib.rs").Contains($rustId)) {
     throw "Explorer command CLSID mismatch."
 }
-if ($app.Executable -cne "Runepad.exe" -or $manifest.Package.Identity.Name -cne "zyqzyq.Runepad" -or $app.Id -cne "Runepad") {
+if ($app.Executable -cne "Runepad.exe" -or $manifest.Package.Identity.Name -cne "zyqzyq.Runepad" -or $app.Id -cne "Runepad" -or
+    $manifest.Package.Properties.PublisherDisplayName -cne "zyqzyq" -or $class.Id -ne "2CFA7747-B52C-4A23-94FB-4D7A847CFB6E" -or
+    $class.Path -cne "runepad_context_menu.dll" -or $app.SelectNodes(".//*[local-name()='FileType']").Count -ne 34) {
     throw "Unexpected Runepad identity or executable."
 }
 $dllTarget = Join-Path $target "shell-ext"
