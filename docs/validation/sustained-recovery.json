@@ -1,0 +1,29 @@
+{
+  "fixtureBytes": 10485760,
+  "draftBytes": 10486181,
+  "rounds": [
+    {
+      "round": 1,
+      "gpuiDraftMatches": true,
+      "gpuiSessionBytes": 10650829
+    },
+    {
+      "round": 2,
+      "gpuiDraftMatches": true,
+      "gpuiSessionBytes": 10650829
+    },
+    {
+      "round": 3,
+      "gpuiDraftMatches": true,
+      "gpuiSessionBytes": 10650829
+    }
+  ],
+  "gpuiMatchingDrafts": 3,
+  "dirtyTitleObserved": true,
+  "cleanExit": true,
+  "sessionRewrittenOnClose": false,
+  "restoredDraftMatches": true,
+  "fullSnapshotByteIdentical": true,
+  "sourceSnapshotUnchanged": true,
+  "originalFileUnchanged": true
+}

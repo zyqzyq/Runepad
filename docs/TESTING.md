@@ -1,0 +1,137 @@
+# 测试指南
+
+这里记录复测方法和通过条件。本次实测环境、结果和未确认项见[验收记录](VALIDATION.md)。所有命令从仓库根目录执行。桌面脚本在 Windows 的交互式会话中运行，请保持桌面解锁，逐项运行，避免干预测试窗口。
+
+## 核心回归
+
+先按[开发指南](DEVELOPMENT.md)准备工具链。修改期间可按模块过滤，提交前运行完整检查。
+
+```sh
+cargo test --release --locked session::
+cargo test --release --locked storage::
+cargo test --release --locked watch::
+cargo test --release --locked instance::
+cargo test --release --locked word_count::
+cargo test --release --locked
+cargo test --release --locked --features ui-tests
+cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D warnings
+```
+
+`ui-tests` 额外启用 GPUI 测试平台。它在内存中创建真实 Workspace 和 Kit 编辑器，使用临时配置写入会话。测试不接收操作系统输入，不启动工作区的外部监听线程。单实例和文件事件另有系统级测试。测试覆盖设置弹窗开关、正则替换并撤销、组合输入期间阻止退出和新建、10 MiB 正文输入中文后切换标签、回读后台草稿和撤销。实际的输入法候选与系统焦点切换仍需按下文复测。
+
+- 会话测试覆盖旧版 v1/v2、有效空稿、重复路径、备份失败、写入乱序、损坏快照及恢复容量。Windows 和其他平台分别走 LevelDB、SQLite 夹具，需在对应系统各跑一次。
+- 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。
+- 监听与转发测试使用真实临时目录。超时时记录文件系统类型、监控配额和测试输出。计词用增量结果与完整扫描交叉验证。
+
+## 普通 Release 的真实窗口
+
+在干净的 PowerShell 7.2+ 终端运行。以下示例显式指定输出目录。所有验证文件位于临时目录，运行结束后保留证据。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$work = Join-Path $env:TEMP ('rp-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work | Out-Null
+$native = Join-Path $work 'native'
+cargo build --release --locked --target-dir $native
+if ($LASTEXITCODE) { throw 'Release build failed' }
+$exe = Join-Path $native 'release/runepad.exe'
+Get-FileHash -LiteralPath $exe
+./scripts/windows/workflow.ps1 -Exe $exe
+./scripts/windows/workflow.ps1 -Exe $exe -CrashRecovery
+./scripts/windows/close-uia.ps1 -Exe $exe -Rounds 20 -MiB 5
+```
+
+[工作流脚本](../scripts/windows/workflow.ps1)生成旧版主会话、预览、偏好和文件，核对导入、第二实例转发、中文空格路径去重、后台文件替换和删除、重启恢复、备份及原件哈希。它通过进程、窗口标题和磁盘状态观察结果。`-CrashRecovery` 在确认检查点后才强制终止本轮测试进程，验证已提交的内容。两种模式仅管理脚本启动的子进程。通过时查看脚本输出目录内的 `results.json`。
+
+[UIA 脚本](../scripts/windows/close-uia.ps1)每轮使用独立目录和带中文的草稿。辅助线程连续读取自动化元素边界，主线程正常关闭窗口。核对每轮退出码、`SessionOK` 和 `RootReads`。若 `ChildReads` 为零，该轮仅覆盖顶层元素。另用 Narrator 在有选区、搜索面板和多个标签时回归，检查焦点、选区朗读、跳转和关窗。排查步骤见 [AccessKit 维护说明](../vendor/accesskit_windows/RUNEPAD.md)。
+
+## 插桩版与性能
+
+继续使用上节的 `$work` 和 `$exe`。另建 Cargo 目标目录以保留普通版。驱动仅随 `bench` 特性编译，测试期间不要输入、点击、最小化或移动窗口。Python 3 仅用于汇总，脚本使用标准库。
+
+```powershell
+$instrumented = Join-Path $work 'instrumented'
+cargo build --release --locked --features bench --target-dir $instrumented
+if ($LASTEXITCODE) { throw 'Benchmark build failed' }
+$probe = Join-Path $instrumented 'release/runepad.exe'
+./bench/smoke.ps1 -Gpui $probe
+$runs = Join-Path $work 'runs'
+./bench/run.ps1 -Gpui $probe -Out $runs -Rounds 3
+python ./bench/summarize.py $runs --json "$work/measurements.json"
+./bench/verify-recovery.ps1 -Gpui $exe -Runs $runs -Out "$work/recovery"
+```
+
+- [smoke.ps1](../bench/smoke.ps1)检查组合串、阻止组合期间关窗和新建、中文与 emoji 提交、后台草稿、切换、撤销、重做、替换、双脏稿、检查点、回读和折叠。输入来自 GPUI 文本接口，候选窗口定位需另测。
+- [run.ps1](../bench/run.ps1)默认覆盖空白、1 / 5 / 10 MiB、32 个文件与恢复 32 个标签。可用 `-Cases 'blank,10'` 做短测。指定 `restore32` 会自动加入前置打开。每次指定尚不存在的 `-Out`。
+- [verify-recovery.ps1](../bench/verify-recovery.ps1)要求前三轮均包含 10 MiB 场景。逐字节检查初始文件和追加 21 个字符的草稿，将第一轮会话复制到新目录后用**普通版**重启，核对标题、正常关闭、草稿和原始文件。相同检查点允许跳过重写，`sessionRewrittenOnClose` 仅供诊断。
+- [summarize.py](../bench/summarize.py)从每轮的 `sample.json` 和 `app.json` 读取限定字段。核对预期轮数、有效轮数、焦点、稳定进程树、滚动位移和各指标样本数。超时、崩溃或缺报告应另外登记。原始文件含本机路径、进程标识和草稿，仅分享复核过的汇总。
+
+### 连续输入与检查点
+
+在同一 PowerShell 会话中运行以下长测。插入次数可设为 20 到 1200。首字符单计，420 次测量预期在文首增加 421 个字符，移动光标和翻页仍各为 20 次。覆盖周期性检查点时也要核实上一代快照，不能仅凭测试持续时间推断曾写入。
+
+```powershell
+$long = Join-Path $work 'sustained'
+./bench/run.ps1 -Gpui $probe -Out $long -Cases 10 -Rounds 3 -EditCount 420
+python ./bench/summarize.py $long --json "$work/sustained.json"
+./bench/verify-recovery.ps1 -Gpui $exe -Runs $long -Out "$work/long-recovery" -EditCount 420
+```
+
+### 解读指标
+
+样本生成和程序文件读取会预热缓存。启动时间以创建进程前为起点，区分窗口句柄、编辑器就绪和首次 API 插入完成。默认单轮每项操作 20 次取中位数，再对有效轮次取中位数。P95 使用完整轮次的合并样本和最近秩。帧回调包含同步操作，不能据此推断实际显示帧率。检查能否滚动、P95、最大值和超过 16.67 ms 的样本数。
+
+进程树在静置 2.5 秒后采样约 3 秒。CPU 以一个逻辑核心为 100%，工作集可能重复计入共享页，3D 为相关引擎总和。计数器不可用时保留缺测标记。真实冷启动需另记重启后的首次打开，键盘到像素的延迟需独立输入与显示测量。保留硬件、驱动、系统、DPI、刷新率、应用哈希和后台负载记录，避免同时编译。
+
+## 复测旧客户端与原型
+
+以下步骤需要本地有 Git 提交 `85d2f66`。这份历史快照同时包含修复后的 Tauri 版和独立 GPUI 原型。早期[技术验证](gpui/README.md)中的 Tauri 数据来自修复前的 `b3ad830`，[旧版安全回归](TAURI_SAFETY.md)单独记录修复影响。区分两条基线。
+
+### 原型与当前客户端
+
+沿用上一节 PowerShell 变量，在临时目录创建独立工作树。使用当前的 `run.ps1` 比较两份 GPUI 插桩程序。`Compare` 列对应原型，`GPUI` 列对应当前程序。原型烟测使用其自带脚本，检查项与当前脚本不同。
+
+```powershell
+$old = Join-Path $work 'history'
+git worktree add --detach $old 85d2f66
+if ($LASTEXITCODE) { throw 'Historical checkout failed' }
+$proto = Join-Path $work 'prototype'
+$manifest = Join-Path $old 'gpui/Cargo.toml'
+cargo +1.100.0 build --locked --release --features bench --manifest-path $manifest --target-dir $proto
+if ($LASTEXITCODE) { throw 'Prototype build failed' }
+$oldProbe = Join-Path $proto 'release/runepad-gpui.exe'
+& "$old/gpui/bench/smoke.ps1" -Gpui $oldProbe
+./bench/run.ps1 -Compare $oldProbe -Gpui $probe -Out "$work/pair" -Rounds 3
+python ./bench/summarize.py "$work/pair" --json "$work/pair.json"
+cargo +1.100.0 build --locked --release --manifest-path $manifest --target-dir "$work/old-native"
+if ($LASTEXITCODE) { throw 'Ordinary prototype build failed' }
+./bench/idle.ps1 -Compare "$work/old-native/release/runepad-gpui.exe" -Gpui $exe -Out "$work/idle"
+```
+
+[空闲对测](../bench/idle.ps1)每版使用独立空白配置，交替运行三轮，清除测量驱动环境变量。用于比较普通窗口静置开销，需与插桩版操作后的结果分开。
+
+### Tauri 与当前客户端
+
+仅这项历史实验需要旧工具链中的 Node.js、pnpm 和 WebView2。使用上面创建的工作树及其中的构建和测量脚本。先确认当前终端没有自定义 `RUNEPAD_*` 变量，防止旧驱动的环境与新配置重叠。
+
+```powershell
+if (Get-ChildItem Env:RUNEPAD_* -ErrorAction SilentlyContinue) { throw 'Use a clean test shell' }
+& "$old/gpui/bench/tauri-build.ps1" -RepoRoot $old -BuildRoot "$work/web" -Variant measure
+& "$old/gpui/bench/run.ps1" -Tauri "$work/web/measure/runepad.exe" -Gpui $probe -Out "$work/web-pair" -Rounds 3
+python ./bench/summarize.py "$work/web-pair" --json "$work/web-pair.json"
+```
+
+历史脚本为 Tauri 使用 `com.zyqzyq.runepad.measure` 隔离身份。若脚本提示测量目录已有内容，先检查并保留原件，不要强制清空。当前 `bench/run.ps1` 只接收两份 GPUI 程序。要重现最早的对照，可另建 `b3ad830` 工作树，传给历史构建脚本的 `-RepoRoot`，并用 `$oldProbe` 作为对照。结束后先执行 `git -C $old status --short`，确认干净再执行 `git worktree remove $old`。
+
+## 发布前手动验证
+
+| 场景 | 检查点 |
+|---|---|
+| 输入法与无障碍 | 微软拼音和第三方输入法分别测试预编辑、翻页、候选取消和提交。输入中切换、保存或关窗，不应写入半成品。跨屏测试 100%、150%、200% 缩放下的候选定位。 |
+| 日常编辑 | 多标签重排、关闭左右或其他标签、取消保存、撤销到保存点，检查各标签正文、选区、滚动和撤销历史。退出重启后核对草稿与视图，撤销记录仅在打开的标签内保留。 |
+| 查找与格式 | 测大小写、整词、正则捕获、非法表达式、多行恢复、折叠和多选。后台搜索时继续输入或切换文档，过期结果不得覆盖新修订。 |
+| 文件异常 | 修改有未保存编辑的文件、外部删除、原子替换、只读、存储不足、另存覆盖前再次改动。应保留用户内容并明确提示，关闭失败时窗口保持可恢复。 |
+| 容量与低配 | 恰好 1 MiB、10 MiB 和超限一个字节，长单行、CJK 混排、100 个以上标签。验证语法降级、滚动长尾和磁盘容量限制。使用低内存、集显和远程桌面复测。 |
+| 系统集成 | Windows 验证单实例、受保护测试文件、UAC 取消、资源管理器多选、默认程序、NSIS 卸载和同身份 MSIX 升级。macOS 验证 Finder 打开与 Command 菜单。Linux 分别检查 X11、Wayland 和文件选择器。 |
+
+产物验证见[打包指南](PACKAGING.md)。CI 通过后仍须记录上述场景的实际环境、观察结果及未测项。

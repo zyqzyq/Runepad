@@ -1,29 +1,24 @@
-# Logs
-logs
+# Rust and local build output
+target/
+dist/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
-
-node_modules
-dist
-dist-ssr
-target
-src-tauri/target
-src-tauri/shell-ext/target
-src-tauri/windows/msix/certs
 *.local
-
-# Editor directories and files
+.env
+*.pfx
+*.p12
+*.key
+*.cer
+*.msix
+*.msixbundle
+*.appx
+.idea/
+.DS_Store
 .vscode/*
 !.vscode/extensions.json
-.idea
-.DS_Store
 *.suo
-*.ntvs*
-*.njsproj
-*.sln
 *.sw?
-.env
+# Ignore artifacts from an older checkout. Never commit legacy user certificates.
+/src-tauri/
+/node_modules/
+/test-results/
+__pycache__/

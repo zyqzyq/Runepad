@@ -34,7 +34,7 @@ Linux)
     install -Dm644 LICENSE "$root/usr/share/doc/runepad/copyright"
     mkdir -p "$root/DEBIAN" "$stage/debian"
     echo 'Source: runepad' > "$stage/debian/control"
-    deps=$(cd "$stage" && dpkg-shlibdeps -O -e runepad/usr/bin/runepad | sed -n 's/^shlibs:Depends=//p')
+    deps=$(cd "$stage" && dpkg-shlibdeps -O runepad/usr/bin/runepad | sed -n 's/^shlibs:Depends=//p')
     test -n "$deps"
     cat > "$root/DEBIAN/control" <<EOF
 Package: runepad

@@ -6,7 +6,7 @@
 
 ## Windows
 
-在仓库根目录使用 PowerShell 7、Visual Studio C++ 工具和 Windows SDK。应用图标、PerMonitorV2 和 asInvoker 清单位于 [packaging](../packaging)。独立的 [Explorer DLL](../packaging/windows/shell-ext) 通过 COM 传递选中文件，用参数列表启动同目录 Runepad。它有独立 Cargo.lock，并沿用原 ExplorerCommand 的 CLSID。
+在仓库根目录使用 PowerShell 7、Visual Studio C++ 工具和 Windows SDK。应用图标位于 [packaging](../packaging)。由 GPUI 内置清单声明 PerMonitorV2 和 asInvoker，重复嵌入清单会引发 CVT1100。独立的 [Explorer DLL](../packaging/windows/shell-ext) 通过 COM 传递选中文件，用参数列表启动同目录 Runepad。它有独立 Cargo.lock，并沿用原 ExplorerCommand 的 CLSID。
 
 运行 `./scripts/windows/close-uia.ps1 -Exe target/release/runepad.exe -Rounds 20 -MiB 5` 可从临时目录独立启动客户端，反复在 UI Automation 查询区域期间关闭窗口，校验退出码、中文草稿与文件恢复状态。查看临时目录内的 results.json。如果 ChildReads 始终为零，只能确认根窗口属性可查询，仍需配合 Narrator 检查实际无障碍树。
 
@@ -27,7 +27,7 @@
 
 ### 传统安装包
 
-用 NSIS 3 编译 [installer.nsi](../packaging/windows/installer.nsi)。输入固定为根目录 `target/release/runepad.exe`。先创建 `dist` 目录，再运行 `makensis packaging/windows/installer.nsi`。按当前用户安装，登记独立的 Runepad.Native 注册项、36 个可选关联和经典右键命令。卸载仅移除自身的文件与注册项，保留用户配置。与旧安装器同时存在时可能出现重复入口，需在干净测试机和已安装旧版两种环境核对。
+用 NSIS 3 编译 [installer.nsi](../packaging/windows/installer.nsi)。输入默认为根目录 `target/release/runepad.exe`。在 PowerShell 中可用 `makensis "/DRUNEPAD_EXE=$((Resolve-Path dist/Runepad.exe).Path)" packaging/windows/installer.nsi` 指定审核版本。先创建 `dist` 目录，再运行 `makensis packaging/windows/installer.nsi`。按当前用户安装，登记独立的 Runepad.Native 注册项、36 个可选关联和经典右键命令。卸载仅移除自身的文件与注册项，保留用户配置。与旧安装器同时存在时可能出现重复入口，需在干净测试机和已安装旧版两种环境核对。
 
 ## macOS 与 Linux
 

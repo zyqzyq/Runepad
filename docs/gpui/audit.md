@@ -1,10 +1,12 @@
+> 历史诊断记录。请在 Git 提交 `85d2f66` 的独立工作树中复现以下步骤，当前主线不含旧版测试代码。
+
 # Tauri 版文档状态审计
 
 基线为 `main` 的 `b3ad830`。**切换标签确实会丢失未保存内容，单独移动光标也会触发全文计词。** 两者均可在当前技术栈内修正。建议把数据安全修复列入下一次稳定版，即使 GPUI 对测尚未结束也要处理。
 
 ## 复现结果
 
-在 Windows 的隔离副本运行 [9 个诊断场景](migrationAudit.test.tsx.txt)。使用真实的 React 18.3.1、Zustand 5.0.13、CodeMirror View 6.43.0、`EditorArea` 和懒加载的 `EditorPanel`，由 jsdom 模拟窗口，模拟文件 IPC 并直接操作编辑器事务。没有访问用户文档、调用真实文件监听或执行桌面输入法操作。脚本断言实验前提并打印观察值，测试通过仅代表完成采样。
+在 Windows 的隔离副本运行 [9 个诊断场景](https://github.com/zyqzyq/Runepad/blob/85d2f66/docs/gpui/migrationAudit.test.tsx.txt)。使用真实的 React 18.3.1、Zustand 5.0.13、CodeMirror View 6.43.0、`EditorArea` 和懒加载的 `EditorPanel`，由 jsdom 模拟窗口，模拟文件 IPC 并直接操作编辑器事务。没有访问用户文档、调用真实文件监听或执行桌面输入法操作。脚本断言实验前提并打印观察值，测试通过仅代表完成采样。
 
 | 场景 | 观察值 | 影响 |
 |---|---|---|

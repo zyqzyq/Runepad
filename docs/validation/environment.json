@@ -1,0 +1,13 @@
+{
+  "os": "Microsoft Windows 11 家庭版 中文版",
+  "version": "10.0.26300",
+  "memoryGiB": 31.6,
+  "cpu": "Intel(R) Core(TM) Ultra 9 185H",
+  "video": [
+    {
+      "Name": "Intel(R) Arc(TM) Graphics",
+      "CurrentRefreshRate": 60,
+      "DriverVersion": "32.0.101.8243"
+    }
+  ]
+}

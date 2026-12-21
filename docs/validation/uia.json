@@ -1,0 +1,162 @@
+[
+  {
+    "Round": 1,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 2,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 3,
+    "ExitCode": 0,
+    "RootReads": 17,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 4,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 12,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 5,
+    "ExitCode": 0,
+    "RootReads": 14,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 6,
+    "ExitCode": 0,
+    "RootReads": 15,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 7,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 8,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 9,
+    "ExitCode": 0,
+    "RootReads": 17,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 10,
+    "ExitCode": 0,
+    "RootReads": 17,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 11,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 12,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 12,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 13,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 14,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 14,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 15,
+    "ExitCode": 0,
+    "RootReads": 15,
+    "ChildReads": 11,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 16,
+    "ExitCode": 0,
+    "RootReads": 18,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 17,
+    "ExitCode": 0,
+    "RootReads": 16,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 18,
+    "ExitCode": 0,
+    "RootReads": 18,
+    "ChildReads": 13,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 19,
+    "ExitCode": 0,
+    "RootReads": 17,
+    "ChildReads": 15,
+    "SessionOK": true,
+    "Passed": true
+  },
+  {
+    "Round": 20,
+    "ExitCode": 0,
+    "RootReads": 15,
+    "ChildReads": 12,
+    "SessionOK": true,
+    "Passed": true
+  }
+]

@@ -1,3 +1,5 @@
+> 历史评估，结论、脚本和相对路径对应 [85d2f66](https://github.com/zyqzyq/runepad/tree/85d2f66)。当前工程见[原生迁移验收](../VALIDATION.md)。
+
 # Runepad 的 GPUI 迁移评估
 
 > 本报告的 Tauri 对照、审计结论和截图均对应修复前的 `b3ad830`。后续主线修复和复测单独记录在 `docs/TAURI_SAFETY.md`。
@@ -6,7 +8,7 @@
 
 最有说服力的收益是**明显降低私有内存、加快多标签就绪**。最大的反证来自两处。只改 Tauri 的计词时机就能消除大多数大文件交互延迟。GPUI 在长尾和稳定性上仍有风险，出现过 197 ms 的翻页回调和一次关闭时的异常退出。还需承担桌面功能补齐、输入法与无障碍验证、三平台回归和后续组件维护成本。
 
-[直接运行与复测](../../gpui/README.md) · [两版截图](#实际窗口) · [性能全表](benchmarks.md) · [原版文档状态审计](audit.md) · [迁移阶段与成本](#如果决定迁移建议按以下顺序实施)
+[直接运行与复测](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/README.md) · [两版截图](#实际窗口) · [性能全表](benchmarks.md) · [原版文档状态审计](audit.md) · [迁移阶段与成本](#如果决定迁移建议按以下顺序实施)
 
 ## 最终三轮结果
 
@@ -66,7 +68,7 @@ GPUI 空白私有内存下降约 59%。按 16 个逻辑核折算，整机 CPU �
 
 ### 安装包、Windows 与 Microsoft Store
 
-[打包脚本](../../gpui/bench/check-msix.ps1)用 Windows SDK 10.0.22000.0 的 MakeAppx 和同一份测试 manifest、图标、x64 外壳扩展 DLL。复用现有 MSIX 模板与 `src-tauri/shell-ext` 的源文件副本，替换包标识、Publisher 和 COM CLSID，避免使用正式身份。两套布局只换 EXE，均未签名。系统 WebView2 没有计入 Tauri 体积。产物只用于体积比较和结构验证。[字节、SHA-256 和文件核对结果](packages.json)
+[打包脚本](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/bench/check-msix.ps1)用 Windows SDK 10.0.22000.0 的 MakeAppx 和同一份测试 manifest、图标、x64 外壳扩展 DLL。复用现有 MSIX 模板与 `src-tauri/shell-ext` 的源文件副本，替换包标识、Publisher 和 COM CLSID，避免使用正式身份。两套布局只换 EXE，均未签名。系统 WebView2 没有计入 Tauri 体积。产物只用于体积比较和结构验证。[字节、SHA-256 和文件核对结果](packages.json)
 
 | 相同打包布局 | Tauri | GPUI |
 |---|---:|---:|
@@ -111,21 +113,21 @@ GPUI 空白私有内存下降约 59%。按 16 个逻辑核折算，整机 CPU �
 
 **现有版本要先修。** [文档状态审计与 A/B 复现](audit.md)覆盖 9 个场景。真实 React 与 CodeMirror 在 jsdom 加模拟文件 IPC 下，未命名 A 输入后切到 B 再切回，正文为空、撤销深度从 1 变 0，脏标记仍在。已有文件回到初始正文。`EditorArea` 只挂载活动视图，销毁 `EditorPanel` 时没有保留最新 `EditorState`，后台快照又把缺失实例当作空串。另有异步保存完成清掉新修订、外部读取覆盖新输入、UTF-16 LE / BE 回写成无 BOM UTF-8 的复现。这个结论限定在审计路径，文件监听的时序可能掩盖症状。
 
-[现有 Rust 会话写入](../../src-tauri/src/commands/session_ops.rs)限制整份序列化 JSON 为 8 MiB，输入文件上限却是 10 MiB。[退出流程](../../src/hooks/useSessionRestore.ts)未阻止最终写入失败后关窗。独立空目录的结果意味着本轮没有可恢复的新草稿，实际用户如有旧快照还可能恢复到更早状态。**请勿在旧版把切换标签或自动恢复当成保存。** 本次保持旧版逻辑不动，建议立即安排独立修复与回归测试。
+[现有 Rust 会话写入](https://github.com/zyqzyq/Runepad/blob/b3ad830/src-tauri/src/commands/session_ops.rs)限制整份序列化 JSON 为 8 MiB，输入文件上限却是 10 MiB。[退出流程](https://github.com/zyqzyq/Runepad/blob/b3ad830/src/hooks/useSessionRestore.ts)未阻止最终写入失败后关窗。独立空目录的结果意味着本轮没有可恢复的新草稿，实际用户如有旧快照还可能恢复到更早状态。**请勿在旧版把切换标签或自动恢复当成保存。** 本次保持旧版逻辑不动，建议立即安排独立修复与回归测试。
 
 ### 原型如何处理
 
-1. [Workspace](../../gpui/src/main.rs) 给每个标签一个稳定 ID 和独立的 `Entity<EditorState>`。切换只改变活动项和焦点。正文变更递增修订号，选择变化只刷新位置等显示。词数按空白分词，打开或修改后防抖 320 ms，后台遍历 Rope 并丢弃过期结果。仍是全量统计，不能当作中文分词。
-2. [文件操作](../../gpui/src/files.rs) 用 ID、修订号和 Rope 快照发起写入。返回时若正文已变，保持未保存。保存期间预留目标，拒绝覆盖另一个标签和内部会话路径。旧文件按打开时原始字节的 BLAKE3 指纹校验，另存覆盖先检查再确认，新目标意外出现时拒绝覆盖。
-3. [存储](../../gpui/src/storage.rs) 验证编码回读一致性、同目录临时写、同步后替换。校验与替换之间仍有竞态，网络盘、硬链接、ACL、备用数据流、目录持久化和断电场景尚需专项验证。编码后写盘也限制 10 MiB，满额文件再加字符须缩减内容才可写出。能恢复这份草稿不等于能保存超限文件。
-4. [会话](../../gpui/src/session.rs) 用版本、进程锁和单调代次避免旧任务覆盖新快照。脏文档保存全文，`Some("")` 表示有意删空，干净文档重新读盘。650 ms 防抖，连续输入约 5 秒尝试一次，输入法组合中暂缓。关闭窗口同步写入，快照损坏或未知版本拒绝直接重置。没有承诺最后几秒绝对不丢，任务排队、磁盘写满、崩溃或长期组合输入会扩大窗口。启动读 JSON、构建所有编辑器和退出最终写盘仍可能阻塞 UI。
+1. [Workspace](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/src/main.rs) 给每个标签一个稳定 ID 和独立的 `Entity<EditorState>`。切换只改变活动项和焦点。正文变更递增修订号，选择变化只刷新位置等显示。词数按空白分词，打开或修改后防抖 320 ms，后台遍历 Rope 并丢弃过期结果。仍是全量统计，不能当作中文分词。
+2. [文件操作](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/src/files.rs) 用 ID、修订号和 Rope 快照发起写入。返回时若正文已变，保持未保存。保存期间预留目标，拒绝覆盖另一个标签和内部会话路径。旧文件按打开时原始字节的 BLAKE3 指纹校验，另存覆盖先检查再确认，新目标意外出现时拒绝覆盖。
+3. [存储](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/src/storage.rs) 验证编码回读一致性、同目录临时写、同步后替换。校验与替换之间仍有竞态，网络盘、硬链接、ACL、备用数据流、目录持久化和断电场景尚需专项验证。编码后写盘也限制 10 MiB，满额文件再加字符须缩减内容才可写出。能恢复这份草稿不等于能保存超限文件。
+4. [会话](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/src/session.rs) 用版本、进程锁和单调代次避免旧任务覆盖新快照。脏文档保存全文，`Some("")` 表示有意删空，干净文档重新读盘。650 ms 防抖，连续输入约 5 秒尝试一次，输入法组合中暂缓。关闭窗口同步写入，快照损坏或未知版本拒绝直接重置。没有承诺最后几秒绝对不丢，任务排队、磁盘写满、崩溃或长期组合输入会扩大窗口。启动读 JSON、构建所有编辑器和退出最终写盘仍可能阻塞 UI。
 
 ## 对测方法与可复现性
 
 - **环境**　Windows 11 Pro x64 10.0.26300、Ryzen 7 7700（8 核 16 线程）、约 32 GB、RTX 4070 Ti SUPER、驱动 32.0.16.1088。桌面 3840 × 2160、200% 缩放。主测两版用约 800 × 600 逻辑窗口，普通版空闲补测用各自默认窗口。测量时允许正常桌面后台活动，未固定频率或清空文件缓存。
-- **版本**　基线 `main b3ad830` 的 Release 副本，Rust 1.96.0，WebView2 使用系统运行时。GPUI 用 Rust 1.100.0。两版锁定各自依赖，编译器、功能覆盖、窗口和渲染路径有差异。Tauri 在临时目录更换应用标识、注入 [测量代码](../../gpui/bench/inject.ts)和结果 IPC。GPUI [驱动](../../gpui/src/measure.rs) 仅在 `bench` 特性下编译。常规构建不含测试驱动。
+- **版本**　基线 `main b3ad830` 的 Release 副本，Rust 1.96.0，WebView2 使用系统运行时。GPUI 用 Rust 1.100.0。两版锁定各自依赖，编译器、功能覆盖、窗口和渲染路径有差异。Tauri 在临时目录更换应用标识、注入 [测量代码](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/bench/inject.ts)和结果 IPC。GPUI [驱动](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/src/measure.rs) 仅在 `bench` 特性下编译。常规构建不含测试驱动。
 - **数据**　同一组本地文件，每行 `Runepad 0123456789 abcdef ` 补空格至 63 字节再加 LF，整 1 / 5 / 10 MiB。32 个独立路径每份 16 KiB。全为 ASCII 纯文本，避免语法包差异。重复短行对缓存友好，不能外推到单行 JSON、CJK 排版或真实大型代码。
-- **三轮**　[脚本](../../gpui/bench/run.ps1)交替应用顺序，六个场景各 3 次。36 个有效进程样本，本轮全部在就绪时报告编辑器已聚焦（框架层）且采样进程树稳定。进程启动前已读取可执行文件并写好样本。每次独立启动，空白与文件打开不继承草稿。恢复用刚刚打开、切换、正常退出的 32 个干净标签。每轮每操作取 20 次中位数，再取三轮中位数。原始 JSON 内每次操作都有记录。
+- **三轮**　[脚本](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/bench/run.ps1)交替应用顺序，六个场景各 3 次。36 个有效进程样本，本轮全部在就绪时报告编辑器已聚焦（框架层）且采样进程树稳定。进程启动前已读取可执行文件并写好样本。每次独立启动，空白与文件打开不继承草稿。恢复用刚刚打开、切换、正常退出的 32 个干净标签。每轮每操作取 20 次中位数，再取三轮中位数。原始 JSON 内每次操作都有记录。
 - **计时点**　从启动进程前开始。每 10 ms 轮询窗口句柄。Tauri 等待恢复事件和可编辑、连入 DOM 的活动 CodeMirror 视图。GPUI 在加载、创建编辑器实体并激活后记录。单标签立即通过编辑 API 插入一个 x，再插入 20 次、左移 20 次，并对可滚动文件下翻 20 次。10 MiB 分别向下 9900 / 9880 逻辑像素。多标签依次切换 20 次。Tauri 等活动编辑器可用，GPUI 启动阶段已读取全部干净文件。后台工作完成度不同。
 - **帧与内存**　Tauri 用 `performance.now()` 和 `requestAnimationFrame`，切换还要求目标视图已挂载。GPUI 用 `Instant` 和 `on_next_frame`。同步计时可能遗漏延后执行的订阅或 React 提交，0 可能是计时精度所致。帧回调耗时包含同步操作。进程树包括 WebView2 子进程，私有字节与工作集分列，共享页可能重复。每组操作后静置 2.5 秒，再采约 3.12–3.19 秒。CPU 以一个逻辑核心为 100%，除 16 可换算整机比例。GPU 汇总匹配进程的 3D 引擎计数器，不等于整卡占用或功耗。
 - **未测**　真实冷启动、键盘或输入法消息到像素可见、显示器实际 FPS、功耗、峰值内存、单独磁盘 I/O 时间、真实用户会话恢复、原版同口径安装包。三轮只能反映该机该批次，无法给出普遍保证。
@@ -137,11 +139,11 @@ Windows 关窗异常退出码 `-1073740791`。栈涉及 `UiaRaiseAutomationEvent
 
 - GPUI 普通 Release 20 个 Rust 测试通过。[11 项窗口内测试](smoke.json)覆盖预编辑、提交、切换与后台草稿、撤销重做、中文替换、两个脏文档、落盘回读及 Rust 折叠。
 - 既有版隔离构建通过 `pnpm exec tsc --noEmit`、`pnpm run build`、`pnpm test:run`（56 项）、Rust 检查与测试（19 项）。另行执行 `pnpm exec tsc -p tsconfig.test.json` 仍有 10 条既有诊断，[审计](audit.md)中有说明。
-- [复测命令与快捷键](../../gpui/README.md)包括构建、操作、普通版空闲、延后计词、草稿重开和 MSIX 检查。保留在仓库的测量文件去除了本机路径、文档正文和进程 ID。
+- [复测命令与快捷键](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/README.md)包括构建、操作、普通版空闲、延后计词、草稿重开和 MSIX 检查。保留在仓库的测量文件去除了本机路径、文档正文和进程 ID。
 
 ## 技术选择与长期维护
 
-本次选择 **GPUI 0.3.0 + GPUI Kit 1.0.0 + Kit 的 EditorState**。采用 [GPUI Kit 1.0 的正式发布](https://github.com/longbridge/gpui-kit/releases/tag/v1.0.0)和 [GPUI 独立上游](https://zed.dev/blog/gpui-own-repository)。[依赖声明](../../gpui/Cargo.toml)与 [Cargo.lock](../../gpui/Cargo.lock)一起固定版本。实际 Windows 依赖树的 `gpui-base` 默认特性虽名为 `gpui-pre`，对应官方 `gpui 0.3.0`，未启用 `gpui-fast`。Kit 延续 `gpui-component` 包，提供平台窗口控件、图标、主题、输入、搜索、折叠和编辑器。底层使用 Ropey 2.0.0-beta.1、Tree-sitter 0.27.3。没有引入 WebView、Node 运行时或 Zed 整个应用。
+本次选择 **GPUI 0.3.0 + GPUI Kit 1.0.0 + Kit 的 EditorState**。采用 [GPUI Kit 1.0 的正式发布](https://github.com/longbridge/gpui-kit/releases/tag/v1.0.0)和 [GPUI 独立上游](https://zed.dev/blog/gpui-own-repository)。[依赖声明](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/Cargo.toml)与 [Cargo.lock](https://github.com/zyqzyq/Runepad/blob/85d2f66/gpui/Cargo.lock)一起固定版本。实际 Windows 依赖树的 `gpui-base` 默认特性虽名为 `gpui-pre`，对应官方 `gpui 0.3.0`，未启用 `gpui-fast`。Kit 延续 `gpui-component` 包，提供平台窗口控件、图标、主题、输入、搜索、折叠和编辑器。底层使用 Ropey 2.0.0-beta.1、Tree-sitter 0.27.3。没有引入 WebView、Node 运行时或 Zed 整个应用。
 
 - [Zed 的 Rope 与 SumTree 设计](https://zed.dev/blog/zed-decoded-rope-sumtree)值得借鉴的是结构共享快照、按区间聚合和后台任务。Runepad 先让 Kit 持有唯一可变正文。将来按修改块维护统计，避免维护第二份同步字符串。按 [Zed 软件许可说明](https://zed.dev/software-overview)区分编辑器与 GPUI 的许可证，未抽取 GPL 编辑器实现。
 - [Lapce](https://github.com/lapce/lapce) 展示了 Rust 与 Floem 的完整编辑器路径。借鉴工作区、编辑器和文件服务的拆分。Runepad 的范围用不到代理、插件宿主和语言服务。[Helix](https://github.com/helix-editor/helix) 适合参考选择、事务与增量语法的边界，终端模态交互与本项目不同。均未引入其应用代码。

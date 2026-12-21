@@ -1,118 +1,66 @@
-# Runepad 代码阅读导览
+# 从一次编辑读懂 Runepad
 
-> 给人类快速理解代码用。AI 默认不需要阅读本文，避免增大上下文；只有用户明确要求“按代码导览解释”时再打开。
+第一次看代码，可以沿着「启动 → 修改一行 → 保存 → 退出 → 重开」这条路径读。先对照[操作指南](UI.md)跑一遍，再用下文的函数名定位源码。构建命令见[开发指南](DEVELOPMENT.md)，模块边界和生命周期见[架构](ARCHITECTURE.md)。
 
-## 先看什么
+## 先认清四个对象
 
-1. `src/App.tsx`：应用只挂载 `AppLayout` 和全局 `Toaster`。
-2. `src/components/layout/AppLayout.tsx`：主装配点。这里注册主题、设置、菜单、快捷键、会话恢复、目录监听等全局 hooks，并渲染 Header / Sidebar / TabBar / EditorArea / StatusBar。
-3. `src/components/editor/EditorArea.tsx` 与 `src/components/editor/EditorPanel.tsx`：编辑器区域与 CodeMirror 实例创建逻辑。
-4. `src/stores/tabStore.ts`、`src/lib/editorInstances.ts`：理解 Tab 元数据和真实文本内容如何分离。
-5. `src-tauri/src/lib.rs`：Tauri 插件、状态、菜单事件、窗口关闭事件和 IPC 命令注册入口。
+| 对象 | 负责什么 | 源码 |
+|---|---|---|
+| `Workspace` | 窗口中的标签顺序、活动索引、外观、文件树、监听和待处理任务 | [main.rs](../src/main.rs) |
+| `Tab` | 一份打开的文档，包括稳定 ID、编辑器实体、保存基线、修订号、状态和订阅 | [main.rs](../src/main.rs) |
+| `Document` | 路径、编码、换行符与磁盘字节指纹 | [storage.rs](../src/storage.rs) |
+| `Snapshot<T>` | 用于恢复的 `Layout` 和各标签的 `Saved<T>`。后台写入时传共享 Rope，读取后得到 String | [session.rs](../src/session.rs) |
 
-## 核心心智模型
+`impl Workspace` 分布在多个文件里。`Cx` 是工作区的 GPUI 上下文，`w` 代表窗口。标签拖动会改变数组下标，后台任务返回时要重新按 `id` 找标签，并根据 `revision` 判断结果能否应用。区分这两个量能解释大部分异步代码。
 
-Runepad 把“文档正文”和“文档元数据”分开管理：
+## 1. 启动时，谁能写会话
 
-- 正文：只在 CodeMirror `EditorView.state.doc` 里，实例放在 `src/lib/editorInstances.ts` 的 Map。
-- 元数据：Tab 文件名、路径、dirty、编码、换行符、语言等放在 `tabStore`。
-- 保存：`useFileActions.saveTabById` 从 `EditorView` 取 `doc.toString()`，再调用 `fileApi.writeFile`。
-- 关闭：`useCloseTab` 处理脏关闭确认，最终销毁 EditorView 并删除 store 元数据。
+从 [main.rs](../src/main.rs) 的 `launch` 开始。程序确定数据目录、收集启动路径，接着调用 [instance.rs](../src/instance.rs) 的 `Instance::acquire`。持有该目录 `instance.lock` 的进程负责会话。后来的进程将路径列表写入 `forward`，等待接收后退出。系统打开 URL 的回调也会把本地文件交给工作区。
 
-这个设计的结果是：不要在 Zustand 里找完整文件内容，也不要把 `EditorView` 放进 React state。
+[session.rs](../src/session.rs) 的 `Store::load` 优先检查 `session.json`。主文件损坏、版本未知或只剩 `session.previous.json` 时会报告错误，避免新建空白会话覆盖可恢复的数据。首次迁移再读两个文件。
 
-## 前端目录路线
+- [legacy.rs](../src/legacy.rs) 的 `import` 先备份旧版文件，`OldSession::convert` 转换旧标签。只有预览时无法恢复草稿。`storage::legacy_fingerprint` 校验旧 SHA-256，确认原始字节后才建立新的 BLAKE3 指纹。
+- [local_storage.rs](../src/local_storage.rs) 处理旧设置与最近文件，优先读取导出数据，也能处理受支持的旧 WebView 存储副本。平台格式与路径见[迁移指南](MIGRATION.md)。
 
-`src/api/`
+随后 `launch` 初始化 Kit、菜单和按键，创建窗口。`Workspace::new` 注册退出、外观和窗口边界回调，再进入 [files.rs](../src/files.rs) 的 `startup`。`Loaded::restore` 优先使用草稿。没有草稿时尝试读盘，无法读取时保留可重试的路径并取消原路径覆盖凭据。
 
-所有 Tauri `invoke` 的封装层。组件和 hooks 不应直接散落 `invoke`。新增 IPC 时先看这里的命名和返回类型。
+## 2. 输入一个字符，哪些状态会变
 
-`src/hooks/`
+[main.rs](../src/main.rs) 的 `Workspace::append` 为每个标签创建独立的 `Entity<EditorState>`。正在编辑的正文只由这个实体中的 Rope 持有。切换标签用 `activate`，重排移动整个 `Tab`，因此相应的选区和撤销记录仍归同一个编辑器。
 
-业务流程集中区：
+- `InputEditsEvent` 把局部修改交给 [word_count.rs](../src/word_count.rs) 的 `Counter::record`。操作过多或改动过大时，`count_words` 延迟到后台统计。普通光标移动不扫描全文。
+- `InputEvent::Change` 标记未保存并递增修订号，按扩展名与 UTF-8 长度重查语言模式，安排统计和会话检查点。撤销后若内容回到保存基线，后台相等性检查会在修订号仍匹配时清除修改标记。
+- 编辑器的观察回调只在活动标签的光标或查找状态改变时要求外层刷新。排查滚动卡顿时，先检查新增观察逻辑是否导致文件树、标签栏随每帧重建。
 
-- `useFileActions`：新建、打开、保存、关闭当前 Tab。
-- `useExplorerActions`：打开/关闭目录、加载文件树。
-- `useSessionRestore`：启动恢复、会话保存、防抖、窗口关闭 flush。
-- `useDirWatcher`：同步 watch 目标、处理 `dir-changed` 事件、刷新树和未 dirty 的已打开文件。
-- `useAppMenu` / `useEditMenu` / `useSettingsMenu`：Tauri 原生菜单事件桥接。
-- `useEditorShortcuts`：键盘快捷键兜底。
+查找界面从 [ui.rs](../src/ui.rs) 的 `render` 和 `bind` 进入。[menus.rs](../src/menus.rs) 组织菜单与注释命令。[search.rs](../src/search.rs) 在后台对快照执行正则表达式，返回时复核面板身份、查询、替换内容、标签、修订号、选区与输入法状态。普通查找使用 Kit 的搜索会话。
 
-`src/lib/`
+## 3. 保存后，怎样知道磁盘上是哪一版
 
-无 UI 的基础设施：
+沿 [files.rs](../src/files.rs) 的 `save_next` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write`、`replace`。
 
-- `openFileInTab`：文件读取、Tab 创建、pending doc 写入。
-- `pendingDocs`：在 EditorPanel 真正挂载前暂存正文。
-- `buildSessionSnapshot` / `persistSession` / `restoreSession`：会话序列化与恢复。
-- `reloadTabFromDisk`：磁盘变化后刷新未修改 Tab。
-- `codemirrorTheme` / `codemirrorLanguages` / `editorKeymap` / `editorSearch`：编辑器配置。
-- `normalizePath` / `parentDir` / `pathDisplay`：路径展示与比较。
+1. 原路径要有预期指纹。另存为既有文件时，先读取目标指纹再要求确认。`pending_save` 帮助避免保存过程中重复打开或写入同一目标。
+2. [paths.rs](../src/storage/paths.rs) 处理路径和换行，[encoding.rs](../src/storage/encoding.rs) 处理编码及 BOM。存盘前验证编码往返和 10 MiB 磁盘字节上限。
+3. 在目标所在目录写临时文件并同步，替换前复核指纹和路径。新文件使用 `persist_noclobber` 防止抢占。已有文件的最终检查和重命名之间仍有竞争窗口。
+4. 回到 `save_next` 更新保存基线。写入期间又有输入时，已写的快照与当前内容属于不同修订，标签继续显示修改状态。`run_batch` 用稳定 ID 串行处理全部保存和批量关闭。
 
-`src/components/`
+外部改动走 [watch.rs](../src/watch.rs) 的 `sync_watch → changed → read_again → decide`。监听覆盖打开文件的父目录与文件树可见目录。事件合并后重新核对字节。读取期间发生输入、本地已有修改或非空文件被截空时，重点看 `check_conflict` 的保留与重载分支。[sidebar.rs](../src/sidebar.rs) 按需展开目录，异步加载后重建可见行。
 
-- `layout/`：应用框架、菜单、TabBar、Sidebar、StatusBar 和弹窗 host。
-- `editor/`：CodeMirror 容器。
-- `explorer/`：文件树与虚拟列表 flatten。
-- `ui/`：shadcn 生成组件，尽量少改。
+## 4. 关闭一个标签与退出整个窗口
 
-## 后端目录路线
+关标签看 [files.rs](../src/files.rs) 的 `request_close`、`close_many` 和 `run_batch`。退出窗口看 [main.rs](../src/main.rs) 的 `schedule`、`snapshot` 与 `flush`，再看 [session.rs](../src/session.rs) 的 `commit` 与 `persist`。
 
-`src-tauri/src/lib.rs`
+- 常规检查点在改动停顿约 650 ms 后安排，持续输入时以约 5 秒为调度目标。组合输入期间会延迟。后台任务可能乱序结束，写入锁内使用 `generation` 排除旧快照。
+- `draft: null` 表示没有草稿，`draft: ""` 表示用户把正文清空，缺少字段则属于无效数据。选区和滚动位置在 `Layout.views` 中，撤销栈不写入会话。整个快照的序列化上限为 256 MiB。
+- 退出时 `protect_missing` 可在监听事件到达前识别文件消失或截空。`flush` 在保存中、编辑器仍有组合输入或写入会话失败时阻止关窗。启动加载尚未完成时退出会保留原有恢复数据。
 
-Tauri Builder 的事实入口：
+## 按问题找入口
 
-- 注册 `tauri-plugin-dialog`、`tauri-plugin-opener`。
-- 管理 `WatchState`、`SessionCache`。
-- 拦截窗口关闭，发 `runepad://window-closing` 给前端。
-- 把原生菜单点击转成前端事件。
-- 注册所有 IPC 命令。
+| 问题 | 推荐起点 |
+|---|---|
+| 字体、主题、语言、窗口位置 | [preferences.rs](../src/preferences.rs)、[menus.rs](../src/menus.rs)、`Layout::sanitize` |
+| Windows 权限移交与资源管理器 | [elevated.rs](../src/elevated.rs)、[Explorer 扩展](../packaging/windows/shell-ext)、[打包指南](PACKAGING.md) |
+| Windows 关窗崩溃 | [AccessKit 补丁说明](../vendor/accesskit_windows/RUNEPAD.md)、[UIA 关窗脚本](../scripts/windows/close-uia.ps1) |
+| 草稿、旧版导入、空文件和异常退出 | [recovery_tests.rs](../src/recovery_tests.rs)、各模块的 `#[cfg(test)]`、[隔离窗口脚本](../scripts/windows/workflow.ps1) |
+| 启动、输入、滚动与多标签 | [measure.rs](../src/measure.rs) 仅供 `bench` 构建使用。参阅[性能记录](validation/final.md)，交付使用普通 Release |
 
-`src-tauri/src/commands/`
-
-- `file_ops.rs`：读写文件、10MB 限制、编码和换行处理（>10MB 直接拒绝）。
-- `dir_ops.rs`：读取目录树。
-- `watch_ops.rs`：notify watcher，发 `dir-changed`。
-- `session_ops.rs`：`session.json` 和 `session.preview.json`。
-- `system_ops.rs`：系统主题、启动文件参数。
-- `menu_ops.rs`：菜单语言切换。
-- `window_ops.rs`：关闭窗口的最终 Rust 动作。
-
-`src-tauri/src/utils/`
-
-- `encoding.rs`：UTF-8 / GBK 识别与编码。
-- `path.rs`：路径校验、换行检测与转换。
-
-## 启动流程
-
-1. `tabStore` 先创建一个未命名 Tab，让界面立即可见。
-2. `main.tsx` 首帧后调用 `prefetchEditorPanel()`，避免 CodeMirror 阻塞首屏。
-3. `useSessionRestore` 读取 `session.preview.json`，先恢复可见的标签和目录树。
-4. 第二阶段读取完整 `session.json`，恢复未保存内容。
-5. 如果应用由文件关联或右键菜单启动，`get_launch_files` 返回路径并打开到 Tab。
-
-更细的性能约束见 `docs/STARTUP.md`。
-
-## Windows 集成
-
-- 文件关联：`src-tauri/tauri.conf.json` 的 `bundle.fileAssociations`。
-- NSIS 右键菜单：`src-tauri/windows/nsis-installer-hooks.nsh` 写 HKCU 注册表。
-- MSIX 右键菜单：`src-tauri/shell-ext` 生成 COM DLL，manifest 在 `src-tauri/windows/msix/Package.appxmanifest`。
-- MSIX 打包脚本：`scripts/windows/pack-msix.ps1`。
-
-## 常见修改入口
-
-| 想改什么 | 入口 |
-|----------|------|
-| 新菜单项 | `src-tauri/src/menu.rs`、对应 `use*Menu` hook、`src/i18n/messages.ts` |
-| 新 IPC | `src/api/*.ts`、`src-tauri/src/commands/*`、`src-tauri/src/lib.rs`、capabilities |
-| 新设置项 | `settingsStore`、`SettingsHost` 下的设置组件、会话或 localStorage 策略 |
-| 新编辑器行为 | `EditorPanel`、`editorKeymap`、CodeMirror extension |
-| 新文件类型高亮 | `codemirrorLanguages`、`languageFromFilename` |
-| 启动体验 | `main.tsx`、`useSessionRestore`、`STARTUP.md` |
-
-## 阅读时的坑
-
-- `get_system_theme` 已移除；不要通过 Rust IPC 或 `reg.exe` 读取 Windows 主题，统一用 WebView `matchMedia`。
-- `session.preview.json` 不含正文，完整正文只在 `session.json` 中按需保存。
-- 脏文件遇到磁盘变化只提示，不自动覆盖用户编辑。
+代码路径只说明实现意图。查看[路线图](ROADMAP.md)区分已有证据和仍需目标环境复核的部分，尤其是真实输入法、读屏、跨平台安装和升级。

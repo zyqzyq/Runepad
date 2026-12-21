@@ -1,0 +1,27 @@
+{
+  "binarySha256": "140C6EA814992E9EF50A1A99ACD67B0DE5A6C546D79352D33BB955718014A472",
+  "forcedExit": true,
+  "passed": 20,
+  "checks": [
+    "v2 primary imported and three editors opened",
+    "Legacy settings and recent files imported",
+    "Forwarding process exited successfully",
+    "Unicode paths with spaces forwarded, deduplicated and activated in original window",
+    "External replacement reloaded with new encoding, EOL and fingerprint",
+    "External deletion triggered an automatic draft checkpoint",
+    "Forced exit after a confirmed checkpoint",
+    "Untitled Unicode draft and encoding recovered",
+    "Intentionally empty draft and verified file identity recovered",
+    "Deleted file retained as a draft with reloaded content",
+    "Restart restored the session and opened a sixth document",
+    "Normal window close with exit code zero",
+    "Untitled Unicode draft and encoding recovered",
+    "Intentionally empty draft and verified file identity recovered",
+    "Deleted file retained as a draft with reloaded content",
+    "Neither draft was written to its original path",
+    "Legacy data imported exactly once",
+    "session.preview.json original and backup byte-identical",
+    "local-storage.json original and backup byte-identical",
+    "session.json original and backup byte-identical"
+  ]
+}

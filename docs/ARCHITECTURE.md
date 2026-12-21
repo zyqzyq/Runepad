@@ -1,126 +1,41 @@
-# 架构与目录结构
+# 工作区与文档生命周期
 
-> 涉及目录布局、Store 划分、扩展预留时查阅。
+一个配置目录由一个普通进程持有。GPUI 的主窗口托管 Workspace，窗口里的操作以 GPUI Action、Kit 输入事件和后台任务回调驱动。跨进程只转交打开请求或受限的 Windows 管理员编辑请求。
 
-## 目录结构
+## 从进程到标签
 
-```
-runepad/                         # 项目根（包名 runepad）
-├── AGENTS.md                    # AI 硬规则入口（每次对话注入）
-├── docs/                        # 详细参考文档（按需阅读）
-│   ├── DEVELOPMENT.md
-│   ├── ARCHITECTURE.md
-│   ├── STACK.md
-│   ├── ROADMAP.md
-│   ├── UI.md
-│   ├── STARTUP.md
-│   ├── CODE_READING.md           # 人类代码导览；AI 默认不读
-│   └── CHANGELOG.md
-├── src/
-│   ├── components/
-│   │   ├── editor/              # EditorArea, EditorPanel
-│   │   ├── layout/              # AppLayout, TabBar, Sidebar, StatusBar, CloseTabHost, RecentFilesHost, ThemeToggle
-│   │   ├── ui/                  # shadcn 生成（button, dialog, scroll-area, sonner, tabs...）
-│   │   └── explorer/            # FileTree, FileTreeNode, flattenTree
-│   ├── hooks/                   # 业务 Hooks（useFileActions, useCloseTab, useDirWatcher, useSessionRestore...）
-│   ├── stores/                  # Zustand Stores（tab/editor/ui/settings/explorer/recent/closeTab）
-│   ├── types/                   # TypeScript 类型（tab, editor, dir, session）
-│   ├── lib/                     # 工具函数与编辑器基础设施
-│   │   ├── editorInstances.ts   # 活动视图、后台文档状态和修订号
-│   │   ├── documentStats.ts     # CodeMirror 增量词数和 UTF-8 长度
-│   │   ├── codemirrorTheme.ts   # CodeMirror 主题
-│   │   ├── codemirrorLanguages.ts # 语言包注册
-│   │   ├── editorSearch.ts      # 查找/替换面板控制
-│   │   ├── openFileInTab.ts     # 打开文件到 Tab
-│   │   ├── pendingDocs.ts       # 待初始化文档内容
-│   │   ├── buildSessionSnapshot.ts, restoreSession.ts, persistSession.ts # 会话恢复
-│   │   ├── setEditorContent.ts, reloadTabFromDisk.ts # 编辑器内容操作
-│   │   ├── normalizePath.ts, parentDir.ts, pathDisplay.ts # 路径工具
-│   │   ├── languageFromFilename.ts, dialogFilters.ts # 文件类型
-│   │   ├── collectWatchTargets.ts # 目录监听目标收集
-│   │   └── utils.ts             # cn() 等通用工具
-│   ├── api/                     # 所有 invoke 封装（契约以源码为准）
-│   │   ├── fileApi.ts
-│   │   ├── dirApi.ts
-│   │   ├── menuApi.ts
-│   │   ├── sessionApi.ts
-│   │   ├── systemApi.ts
-│   │   └── index.ts             # 统一再导出
-│   ├── i18n/                    # 国际化（messages.ts, index.ts）
-│   ├── App.tsx
-│   ├── main.tsx
-│   └── index.css                # Tailwind v4 入口 + shadcn 变量
-├── src-tauri/
-│   ├── capabilities/            # Tauri v2 权限（default.json 等）
-│   ├── gen/                     # 生成物，禁止手改
-│   ├── icons/                   # 应用图标（icon.ico, icon.icns, icon.png, 各尺寸 PNG）
-│   ├── src/
-│   │   ├── main.rs              # 二进制入口
-│   │   ├── lib.rs               # Tauri Builder 组装
-│   │   ├── menu.rs              # 原生菜单定义
-│   │   ├── commands/            # IPC 命令（file_ops, dir_ops, watch_ops, session_ops, system_ops, menu_ops, window_ops）
-│   │   └── utils/               # Rust 工具（encoding, path）
-│   ├── shell-ext/                # Windows 11 MSIX ExplorerCommand 右键菜单 DLL
-│   ├── windows/                  # NSIS hooks、MSIX manifest、开发证书
-│   ├── Cargo.toml
-│   └── tauri.conf.json
-├── scripts/windows/              # MSIX 打包与开发证书脚本
-├── public/
-├── index.html
-├── vite.config.ts
-├── tsconfig.json
-├── components.json
-├── pnpm-lock.yaml
-└── README.md
-```
+1. [main.rs](../src/main.rs) 解析参数并取得配置目录。[instance.rs](../src/instance.rs) 用文件锁确定所有者，后续进程向受限目录原子投递路径列表，等待接收。系统文件 URL 单独交给 GPUI 处理。加载或输入法组合期间暂缓激活。
+2. [session.rs](../src/session.rs) 在出现窗口前校验主会话。缺失时尝试[旧版导入](MIGRATION.md)。无效主会话会停止启动，原文件留给恢复流程。窗口启动时按可见显示器调整逻辑坐标。
+3. [files.rs](../src/files.rs) 在后台读取已保存标签和命令行文件。未保存正文优先，哪怕是空串。文件不可读时保留可重试的引用并清除写入依据。主线程建立所有 EditorState，恢复光标、选区和滚动位置，再激活原标签并处理新路径。
+4. [ui.rs](../src/ui.rs) 只将活动编辑器挂到界面。标签排序仅改变容器顺序。每个 Tab 独立持有 ID、编辑器实体、事件订阅、元数据、保存基线、单调修订号、统计任务和写入标记。切换标签不重建编辑器。关闭标签释放实体引用、订阅和计数任务，并清理监听状态。
+5. [sidebar.rs](../src/sidebar.rs) 按展开层次列目录，渲染可见行。监听范围随展开、折叠和关闭更新。[menus.rs](../src/menus.rs) 连接菜单、格式和批量操作，[preferences.rs](../src/preferences.rs) 处理字号、语法颜色、窗口边界与系统外观。
 
-## 文件命名规范
+## 数据所有权
 
-- React 组件: `PascalCase.tsx`（如 `EditorPanel.tsx`）
-- Hooks: `useCamelCase.ts`（如 `useDirWatcher.ts`）
-- Stores: `camelCaseStore.ts`（如 `tabStore.ts`）
-- Rust 模块: `snake_case.rs`（如 `file_ops.rs`）
-- i18n: `messages.ts` 为字典，`index.ts` 为 API 入口
+| 数据 | 所有者 | 何时失效 |
+|---|---|---|
+| 可编辑正文、撤销栈、搜索、折叠 | 每个标签的 Kit EditorState | 关闭标签或明确重新加载 |
+| 保存基线 | 不可变 Rope 克隆和原始磁盘字节的 BLAKE3 | 成功保存、重新加载、格式变化或文件丢失 |
+| 当前任务 | 稳定标签 ID、修订号、读取令牌 | 新编辑、关闭、更新的读取或写入 |
+| 设置、最近文件、文件树、标签顺序 | Workspace.layout | 每次生成新的会话快照 |
+| 恢复正文 | 检查点中的可选 draft | 成功保存对应修订或明确放弃更改 |
 
-## Zustand Store 划分
+编辑触发修订递增、脏标记、统计更新和延时检查点。撤销回最近保存点后，后台比较同长度 Rope，仅对相同修订清除脏标记。更改编码、换行符或外部丢失时移除可比较基线。多标签撤销栈只存在于进程内。检查点单独保存每个脏稿，重启后以恢复的文本开始新的撤销历史。
 
-禁止单一巨型 Store。
+## 一次保存
 
-```text
-stores/tabStore.ts         # Tab 列表、激活 id、增删改
-stores/editorStore.ts      # 仅元数据（行列、字数），无 EditorView
-stores/uiStore.ts          # 主题、侧栏折叠
-stores/settingsStore.ts    # 用户配置（字体、字号、locale），持久化到 localStorage
-stores/explorerStore.ts    # 侧边栏文件树（根路径、展开状态、子目录缓存）
-stores/recentFilesStore.ts # 最近文件列表，持久化到 localStorage
-stores/closeTabStore.ts    # 关闭标签时的确认弹窗状态（待关闭 id、可见性）
-stores/permissionSaveStore.ts # 权限不足时待移交到管理员窗口的保存请求
-stores/runtimeStore.ts     # 当前进程运行模式（普通 / 管理员单文件窗口）
-```
+- 从编辑器克隆只读 Rope，锁定稳定 ID、修订号和目标路径。检查路径规范化、内部路径、其他标签与正在写入的文件。干净文件的普通保存只复核磁盘状态。
+- [storage.rs](../src/storage.rs) 和 [encoding.rs](../src/storage/encoding.rs) 在后台处理原字节、BOM、编码和换行。混合换行须明确选择。无法无损往返或编码后超过 10 MiB 时保留编辑状态并拒绝写入。另存覆盖先读取目标指纹，再要求用户确认。
+- 写同目录临时文件并同步。已有文件再次核对预期指纹，新建文件禁止覆盖。最后的校验和重命名之间仍有系统级竞态。原子替换改变文件身份，硬链接、权限、扩展属性和 NTFS 附加流需单独验证。
+- 成功时更新路径、基线和指纹。保存期间的新输入仍然是脏稿，不能随异步关闭一起丢弃。批量操作逐个处理，取消、失败或待关闭文档又发生编辑时停止。
+- [elevated.rs](../src/elevated.rs) 在 Windows 原路径权限不足时提供单文件管理员窗口。用户确认后只传临时文件名和摘要。管理员窗口再次确认原路径保存，不读取普通会话、不接收其他打开请求。普通窗口保留原稿。
 
-类型定义以 `src/types/tab.ts`、`src/types/editor.ts` 等为准。
+## 文件变化和退出
 
-## 扩展预留（实现时保持兼容即可）
+[watch.rs](../src/watch.rs) 监听父目录，以覆盖原子替换及重命名。事件合并后重新核对原字节。相同内容忽略，干净文档自动重读。发生本地编辑、正在组合输入或文件意外截空时保留本地稿，提示另存或明确放弃。删除或读取失败时保留可恢复副本。显式关闭和退出会补查丢失或截空的路径。
 
-- 语言：CodeMirror 语言包通过配置注册，不改编辑器核心
-- 主题：App 与 CM 主题分离，切换时同一入口
-- 快捷键：P0–P2 硬编码；后续可 JSON 覆盖
-- 插件系统：**不**在 v1 创建空目录；接口稳定后再议
+关标签逐一询问保存、放弃或取消。关窗口先阻止仍在执行的保存和组合输入，再同步提交当前代次。加载期间关闭不覆盖上次会话。后台回调不得用过期代次覆盖关窗快照。磁盘数据异常、超限或检查点提交失败时窗口保留。细节见[恢复步骤](MIGRATION.md)。
 
-## 启动与会话链路
+## 搜索与大文件
 
-- `tabStore` 初始化一个轻量未命名 Tab，保证首屏无需等待会话 IO。
-- `main.tsx` 首帧后预取 `EditorPanel`，CodeMirror 不进入首屏关键路径。
-- 预览只提供窗口、主题与侧栏布局。标签和未保存正文统一来自主会话。详见[启动与恢复](STARTUP.md)。
-- 文档在首次挂载后释放待加载字符串。切换时销毁 DOM 视图，按 ID 保存不可变的 CodeMirror 状态与滚动快照。再次激活复用选择、历史和折叠状态。关闭标签才释放状态。磁盘重载建立新历史。
-- 正文变化推进修订号。每次事务只增减改动范围与右侧边界的词数。光标移动只更新行列，既不扫描正文也不触发会话保存。文件或内存 UTF-8 正文达到 1 MiB 时关闭语言解析，状态栏显示提示。
-- 读盘和写盘返回原始字节指纹、长度及修改时间。保存只确认发起写入时的修订。外部变化通过重新验证磁盘指纹阻止覆盖，旧会话缺少指纹时退回修改时间。另存副本使用 Ctrl+Shift+S。
-- `WindowEvent::CloseRequested` 由 Rust 拦截并发出 `runepad://window-closing`。前端确认最新会话落盘且没有新的编辑后调用 `finish_window_close`。写入失败时，只有无脏稿且用户确认后可跳过本次写入。原会话无法恢复时禁止覆盖，手动保存完所有脏稿后可关闭。
-
-## Windows 平台集成
-
-- NSIS 右键菜单：`src-tauri/windows/nsis-installer-hooks.nsh` 注册 HKCU `Software\Classes\*\shell\Runepad`。
-- MSIX 右键菜单：`src-tauri/shell-ext` 构建 `runepad_context_menu.dll`，`src-tauri/windows/msix/Package.appxmanifest` 声明 ExplorerCommand。
-- 文件关联：`src-tauri/tauri.conf.json` 的 `bundle.fileAssociations` 是扩展名清单来源。
-- 启动文件：`src-tauri/src/commands/system_ops.rs#get_launch_files` 过滤 `--open-with-runepad` 后返回真实文件路径。
-- 管理员编辑：普通实例将脏正文写入用户应用数据目录的一次性交接文件，通过 `ShellExecuteExW("runas")` 启动跳过单实例的管理员进程；管理员进程仅允许写回原目标路径，且不加载或保存普通会话。
+普通查找使用 Kit 的搜索会话。正则由 [search.rs](../src/search.rs) 对不可变副本运行，回到 UI 线程时校验标签、修订、查询、替换、选区和输入法状态。多选最多 1024 处。全文替换通过编辑器可撤销事务执行。词数、首屏和基准详见[性能说明](STARTUP.md)。

@@ -1,5 +1,8 @@
 Unicode true
 RequestExecutionLevel user
+!ifndef RUNEPAD_EXE
+  !define RUNEPAD_EXE "..\..\target\release\runepad.exe"
+!endif
 Name "Runepad"
 OutFile "..\..\dist\Runepad-Setup-x64.exe"
 Icon "..\icons\icon.ico"
@@ -63,7 +66,7 @@ SetCompressor /SOLID lzma
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File "..\..\target\release\runepad.exe"
+  File "/oname=runepad.exe" "${RUNEPAD_EXE}"
   File "..\..\LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\Runepad Native.lnk" "$INSTDIR\runepad.exe"
