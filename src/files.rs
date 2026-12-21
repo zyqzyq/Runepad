@@ -1,5 +1,5 @@
 use super::*;
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 struct Loaded {
     doc: Document,
@@ -289,6 +289,7 @@ impl Workspace {
                         && let Some(i) = self.open_tab(path)
                     {
                         active = Some(i);
+                        self.watch.reopen(self.tabs[i].id);
                         self.read_again(i, false, None, w, cx);
                         continue;
                     }
@@ -307,6 +308,7 @@ impl Workspace {
                 }
                 Err(_) if let Some(i) = self.open_tab(&path) => {
                     active = Some(i);
+                    self.watch.reopen(self.tabs[i].id);
                     self.read_again(i, false, None, w, cx);
                 }
                 Err(e) => self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx),
@@ -323,6 +325,7 @@ impl Workspace {
             return;
         }
         if let Some(index) = self.open_tab(&path) {
+            self.watch.reopen(self.tabs[index].id);
             self.activate(index, w, cx);
             self.read_again(index, false, None, w, cx);
             return;
@@ -367,8 +370,33 @@ impl Workspace {
         .detach();
     }
 
-    fn text_dialog(&self) -> FileDialog {
-        FileDialog::new()
+    // Synchronous native dialogs pump the Windows message loop while GPUI
+    // still holds its mutable App borrow. Even a caret blink can then panic.
+    pub(super) fn show_dialog<T: 'static>(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Cx,
+        dialog: impl Future<Output = T> + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Cx) + 'static,
+    ) {
+        if self.native_dialog || self.loading || self.composing(cx) {
+            return;
+        }
+        self.native_dialog = true;
+        cx.spawn_in(w, async move |weak, cx| {
+            let choice = dialog.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.native_dialog = false;
+                if !this.composing(cx) {
+                    finish(this, choice, w, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn text_dialog(&self) -> AsyncFileDialog {
+        AsyncFileDialog::new()
             .add_filter(
                 self.tr("文本文件", "Text files"),
                 &[
@@ -380,32 +408,44 @@ impl Workspace {
     }
 
     pub(super) fn pick(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(paths) = self
+        let dialog = self
             .text_dialog()
             .set_parent(w)
-            .set_title(self.tr("打开文件", "Open files"))
-            .pick_files()
-        {
-            self.open(paths, w, cx);
-        }
+            .set_title(self.tr("打开文件", "Open files"));
+        self.show_dialog(
+            w,
+            cx,
+            async move { dialog.pick_files().await },
+            |this, files, w, cx| {
+                if let Some(files) = files {
+                    this.open(files.iter().map(|f| f.path().to_owned()).collect(), w, cx);
+                }
+            },
+        );
     }
 
     pub(super) fn pick_as(&mut self, label: &str, w: &mut Window, cx: &mut Cx) {
         if self.loading {
             return;
         }
-        let Some(path) = self
-            .text_dialog()
-            .set_parent(w)
-            .set_title(format!(
-                "{} · {label}",
-                self.tr("按编码打开", "Open with encoding")
-            ))
-            .pick_file()
-        else {
-            return;
-        };
+        let dialog = self.text_dialog().set_parent(w).set_title(format!(
+            "{} · {label}",
+            self.tr("按编码打开", "Open with encoding")
+        ));
         let encoding = label.to_owned();
+        self.show_dialog(
+            w,
+            cx,
+            async move { dialog.pick_file().await },
+            move |this, choice, w, cx| {
+                if let Some(file) = choice {
+                    this.open_as(file.path().to_owned(), encoding, w, cx);
+                }
+            },
+        );
+    }
+
+    fn open_as(&mut self, path: PathBuf, encoding: String, w: &mut Window, cx: &mut Cx) {
         let pending = self.pending_save.clone();
         let task = cx.background_spawn(async move {
             let result = storage::read_as(&path, Some(&encoding)).and_then(|(doc, text)| {
@@ -492,7 +532,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(store) = self.store() else { return };
+        if self.store().is_none() || self.native_dialog {
+            return;
+        }
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -524,12 +566,12 @@ impl Workspace {
                 cx,
             );
         }
-        let path = if let Some(path) = doc
+        if let Some(path) = doc
             .path
             .clone()
             .filter(|_| !save_as && doc.fingerprint.is_some())
         {
-            path
+            self.write_to(index, path, close, batch, w, cx);
         } else {
             let name = if doc.path.is_some() {
                 tab.name()
@@ -540,16 +582,44 @@ impl Workspace {
             if let Some(parent) = doc.path.as_deref().and_then(Path::parent) {
                 dialog = dialog.set_directory(parent);
             }
-            let Some(path) = dialog
+            let dialog = dialog
                 .set_parent(w)
                 .set_title(self.tr("另存为", "Save As"))
-                .set_file_name(name)
-                .save_file()
-            else {
-                return;
-            };
-            path
-        };
+                .set_file_name(name);
+            let (id, rev) = (tab.id, tab.revision);
+            self.show_dialog(
+                w,
+                cx,
+                async move { dialog.save_file().await },
+                move |this, choice, w, cx| {
+                    if let Some(file) = choice
+                        && let Some(index) = this.dialog_tab(id, rev)
+                    {
+                        this.write_to(index, file.path().to_owned(), close, batch, w, cx);
+                    }
+                },
+            );
+        }
+    }
+
+    fn dialog_tab(&self, id: usize, revision: u64) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.id == id && t.revision == revision && !t.saving)
+    }
+
+    fn write_to(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        close: bool,
+        batch: Option<Batch>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(store) = self.store() else { return };
+        let tab = &self.tabs[index];
+        let doc = tab.doc.clone();
         let target = match storage::select(&doc, &path) {
             Ok(t) => t,
             Err(e) => return self.warn(e, cx),
@@ -582,6 +652,21 @@ impl Workspace {
             );
         }
         let store = store.clone();
+        let approval = target.confirm.then(|| {
+            AsyncMessageDialog::new()
+                .set_parent(w)
+                .set_title("Runepad")
+                .set_description(format!(
+                    "{}\n{}",
+                    self.tr("确认替换现有文件？", "Replace the existing file?"),
+                    target.path.display()
+                ))
+                .set_buttons(MessageButtons::YesNo)
+        });
+        let confirming = target.confirm;
+        if confirming {
+            self.native_dialog = true;
+        }
         self.pending_save = Some(target.path.clone());
         let tab = &mut self.tabs[index];
         let (id, rev) = (tab.id, tab.revision);
@@ -592,40 +677,33 @@ impl Workspace {
         cx.notify();
         let inspect = cx.background_spawn(async move { target.inspect() });
         cx.spawn_in(w, async move |weak, cx| {
-            let result = match inspect.await {
+            let inspected = inspect.await;
+            let failed_before_prompt = confirming && inspected.is_err();
+            let result = match inspected {
                 Err(e) => Err(storage::SaveError::Failed(e)),
                 Ok(target) => {
-                    let Ok(approved) =
-                        weak.update_in(cx, |this, w, _| approve_save(this, doc, &target, w))
-                    else {
-                        return;
-                    };
-                    match approved {
-                        Some(doc) => {
-                            cx.background_spawn(async move {
-                                storage::write_checked(&doc, target, &text.to_string(), |path| {
-                                    store.is_internal(path)
-                                })
-                            })
-                            .await
-                        }
-                        None => {
-                            let _ = weak.update_in(cx, |this, w, cx| {
-                                this.pending_save = None;
-                                if let Some(index) = this.tabs.iter().position(|t| t.id == id) {
-                                    this.tabs[index].saving = false;
-                                    if this.watch.take_recheck(id) {
-                                        this.read_again(index, false, None, w, cx);
-                                    }
-                                }
-                                cx.notify();
-                            });
+                    // Ask after taking the fingerprint, then revalidate it
+                    // after syncing the temporary file.
+                    if let Some(dialog) = approval {
+                        let answer = dialog.show().await;
+                        let Ok(true) = weak.update_in(cx, |this, w, cx| {
+                            this.approve_reservation(id, rev, answer, w, cx)
+                        }) else {
                             return;
-                        }
+                        };
                     }
+                    cx.background_spawn(async move {
+                        storage::write_checked(&doc, target, &text.to_string(), |path| {
+                            store.is_internal(path)
+                        })
+                    })
+                    .await
                 }
             };
             let _ = weak.update_in(cx, |this, w, cx| {
+                if failed_before_prompt {
+                    this.native_dialog = false;
+                }
                 this.pending_save = None;
                 let Some(index) = this.tabs.iter().position(|t| t.id == id) else {
                     return;
@@ -688,6 +766,55 @@ impl Workspace {
         .detach();
     }
 
+    pub(super) fn approve_reservation(
+        &mut self,
+        id: usize,
+        revision: u64,
+        consent: MessageDialogResult,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> bool {
+        self.native_dialog = false;
+        if consent == MessageDialogResult::Yes && self.reservation_current(id, revision, cx) {
+            return true;
+        }
+        self.release_reservation(id, w, cx);
+        if consent == MessageDialogResult::Yes {
+            self.warn(
+                self.tr(
+                    "草稿已更改，请确认输入后重试保存。",
+                    "Draft changed. Finish editing and retry the save.",
+                )
+                .into(),
+                cx,
+            );
+        }
+        false
+    }
+
+    pub(super) fn reservation_current(&self, id: usize, revision: u64, cx: &App) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == id && t.saving && t.revision == revision)
+            && !self.composing(cx)
+    }
+
+    pub(super) fn release_reservation(
+        &mut self,
+        id: usize,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Option<usize> {
+        let index = self.tabs.iter().position(|t| t.id == id && t.saving)?;
+        self.pending_save = None;
+        self.tabs[index].saving = false;
+        if self.watch.take_recheck(id) {
+            self.read_again(index, false, None, w, cx);
+        }
+        cx.notify();
+        Some(index)
+    }
+
     pub(super) fn request_close(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
         if let Some(tab) = self.tabs.get(index) {
             self.close_many(vec![tab.id], w, cx);
@@ -713,6 +840,9 @@ impl Workspace {
     /// Resume by stable ID after a successful write. A failed/cancelled save,
     /// new input during close, or a cancelled close stops the whole batch.
     fn run_batch(&mut self, mut batch: Batch, w: &mut Window, cx: &mut Cx) {
+        if self.native_dialog {
+            return;
+        }
         while let Some(id) = batch.ids.pop_front() {
             let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
                 continue;
@@ -732,8 +862,9 @@ impl Workspace {
                 );
             }
             if tab.dirty {
-                let save = if batch.close {
-                    let answer = MessageDialog::new()
+                if batch.close {
+                    let rev = tab.revision;
+                    let dialog = AsyncMessageDialog::new()
                         .set_parent(w)
                         .set_title("Runepad")
                         .set_level(MessageLevel::Warning)
@@ -745,19 +876,29 @@ impl Workspace {
                                 "保存此文件的更改？选择“否”将放弃未保存内容。",
                                 "Save changes? Choosing No discards unsaved edits."
                             )
-                        ))
-                        .show();
-                    match answer {
-                        MessageDialogResult::Yes => true,
-                        MessageDialogResult::No => false,
-                        _ => return,
-                    }
-                } else {
-                    true
-                };
-                if save {
-                    return self.save_next(index, false, batch.close, Some(batch), w, cx);
+                        ));
+                    return self.show_dialog(
+                        w,
+                        cx,
+                        async move { dialog.show().await },
+                        move |this, answer, w, cx| {
+                            let Some(index) = this.dialog_tab(id, rev) else {
+                                return;
+                            };
+                            match answer {
+                                MessageDialogResult::Yes => {
+                                    this.save_next(index, false, true, Some(batch), w, cx)
+                                }
+                                MessageDialogResult::No => {
+                                    this.remove(index, w, cx);
+                                    this.run_batch(batch, w, cx);
+                                }
+                                _ => {}
+                            }
+                        },
+                    );
                 }
+                return self.save_next(index, false, false, Some(batch), w, cx);
             }
             if batch.close {
                 self.remove(index, w, cx);
@@ -844,32 +985,6 @@ impl Workspace {
         let next = self.layout.active - usize::from(index < self.layout.active);
         self.activate(next.min(self.tabs.len() - 1), w, cx);
     }
-}
-
-fn approve_save(
-    this: &Workspace,
-    doc: Document,
-    target: &storage::Target,
-    w: &Window,
-) -> Option<Document> {
-    if target.confirm {
-        // The native chooser can precede inspection by an arbitrary amount.
-        // Confirm after hashing, then verify again just before replacement.
-        let answer = MessageDialog::new()
-            .set_parent(w)
-            .set_title("Runepad")
-            .set_description(format!(
-                "{}\n{}",
-                this.tr("确认替换现有文件？", "Replace the existing file?"),
-                target.path.display()
-            ))
-            .set_buttons(MessageButtons::YesNo)
-            .show();
-        if !matches!(answer, MessageDialogResult::Yes) {
-            return None;
-        }
-    }
-    Some(doc)
 }
 
 #[cfg(test)]

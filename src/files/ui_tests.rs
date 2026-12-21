@@ -4,6 +4,72 @@ use gpui_kit::{AppContext, TestAppContext};
 use std::fs;
 
 #[gpui_kit::test]
+fn dialog_blocks_nested_prompts_and_ignores_changed_drafts(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "before");
+    let (send, receive) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let (id, rev) = (s.tabs[0].id, s.tabs[0].revision);
+            s.show_dialog(
+                w,
+                cx,
+                async move { receive.recv().await.unwrap() },
+                move |this, (), _, _| {
+                    assert!(!this.native_dialog);
+                    assert_eq!(this.dialog_tab(id, rev), None);
+                    this.notice = Some("stale".into());
+                },
+            );
+            s.show_dialog(w, cx, async {}, |_, _, _, _| panic!("nested prompt"));
+            assert!(s.native_dialog);
+            assert!(!s.flush(cx));
+            s.request_close(0, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.input(cx, "edited ");
+    send.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.notice.as_deref(), Some("stale"));
+        assert!(s.tabs[0].dirty);
+    });
+    assert_eq!(app.text(cx), "edited before");
+}
+
+#[gpui_kit::test]
+fn save_as_over_limit_moves_the_write_baseline_to_the_new_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("original.txt");
+    let copy = dir.path().join("copy.txt");
+    fs::write(&source, "original").unwrap();
+    let doc = storage::read(&source).unwrap().0;
+    let body = format!("{:<63}\n", "sample").repeat(storage::OPEN_LIMIT as usize / 128);
+    let app = Fixture::with_tab(cx, doc, Some(body));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.convert_encoding("UTF-16 LE", w, cx);
+            s.write_to(0, copy.clone(), false, None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].doc.path, Some(copy.canonicalize().unwrap()));
+        assert!(s.tabs[0].doc.over_open_limit && !s.tabs[0].dirty);
+        assert!(s.notice.as_ref().is_some_and(|n| n.contains("10 MiB")));
+    });
+    assert_eq!(fs::metadata(&copy).unwrap().len(), storage::OPEN_LIMIT + 2);
+    app.input(cx, "x");
+    app.shortcut(cx, "s");
+    assert_eq!(fs::metadata(&copy).unwrap().len(), storage::OPEN_LIMIT + 4);
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+}
+
+#[gpui_kit::test]
 fn restart_only_restores_positions_for_the_same_body(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("view.txt");

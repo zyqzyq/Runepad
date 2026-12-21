@@ -3,7 +3,7 @@ Version: %{runepad_version}
 Release: 1
 Summary: Lightweight desktop text editor
 License: MIT
-Requires: vulkan-loader, libxkbcommon
+Requires: vulkan-loader, libxkbcommon, zenity
 Recommends: xdg-desktop-portal
 
 %description

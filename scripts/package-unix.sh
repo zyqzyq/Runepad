@@ -72,7 +72,7 @@ Section: editors
 Priority: optional
 Architecture: $arch
 Maintainer: Runepad <zyqzyq@users.noreply.github.com>
-Depends: $deps, libvulkan1, libxkbcommon0
+Depends: $deps, libvulkan1, libxkbcommon0, zenity
 Recommends: xdg-desktop-portal
 Description: Lightweight desktop text editor
 EOF
@@ -81,6 +81,7 @@ EOF
     dpkg-deb --info "$package"
     test "$(dpkg-deb -f "$package" Package)" = runepad
     test "$(dpkg-deb -f "$package" Version)" = "$version"
+    dpkg-deb -f "$package" Depends | grep -Eq '(^|, *)zenity(,|$)'
     dpkg-deb --extract "$package" "$stage/check-deb"
     cmp "$binary" "$stage/check-deb/usr/bin/runepad"
     if [[ "$arch" == amd64 ]]; then
@@ -90,6 +91,7 @@ EOF
         rpm="$stage/rpm/RPMS/x86_64/runepad-$version-1.x86_64.rpm"
         test "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm")" = "runepad-$version-1.x86_64"
         rpm -qp --list "$rpm" > "$stage/rpm-files"
+        rpm -qp --requires "$rpm" | grep -Fx zenity
         grep -Fx /usr/bin/runepad "$stage/rpm-files"
         grep -Fx /usr/share/applications/Runepad.desktop "$stage/rpm-files"
         cp "$rpm" "$out/Runepad-$version-1.x86_64.rpm"

@@ -91,14 +91,25 @@ impl Tree {
 
 impl Workspace {
     pub(super) fn pick_folder(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(path) = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_parent(w)
-            .set_title(self.tr("打开文件夹", "Open folder"))
-            .pick_folder()
-        {
-            self.layout.collapsed = false;
-            self.load_dir(path, true, cx);
-        }
+            .set_title(self.tr("打开文件夹", "Open folder"));
+        let generation = self.tree.generation;
+        let request = self.tree.root_request;
+        self.show_dialog(
+            w,
+            cx,
+            async move { dialog.pick_folder().await },
+            move |this, picked, _, cx| {
+                if let Some(folder) = picked
+                    && this.tree.generation == generation
+                    && this.tree.root_request == request
+                {
+                    this.layout.collapsed = false;
+                    this.load_dir(folder.path().to_owned(), true, cx);
+                }
+            },
+        );
     }
 
     pub(super) fn load_dir(&mut self, path: PathBuf, root: bool, cx: &mut Cx) {

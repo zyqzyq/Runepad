@@ -2,7 +2,7 @@
 //! Disk I/O runs off the UI thread. A stale read never replaces newer input.
 use super::*;
 use notify::{EventKind, RecursiveMode, Watcher};
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
@@ -15,8 +15,17 @@ pub(super) struct Monitor {
     next_read: u64,
     reads: HashMap<usize, u64>,
     recheck: HashSet<usize>,
-    conflicts: HashSet<usize>,
+    // The disk fingerprint identifies the conflict shown to the user.
+    // Repeated notifications for identical bytes are the same conflict.
+    conflicts: HashMap<usize, Conflict>,
+    retry_conflict: bool,
     unavailable: HashSet<usize>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Conflict {
+    fingerprint: Option<String>,
+    kept: bool,
 }
 
 impl Monitor {
@@ -32,6 +41,33 @@ impl Monitor {
 
     pub fn take_recheck(&mut self, id: usize) -> bool {
         self.recheck.remove(&id)
+    }
+
+    fn reload_is_current(&self, id: usize, shown: Option<&Conflict>) -> bool {
+        !self.reads.contains_key(&id) && self.conflicts.get(&id) == shown
+    }
+
+    // Acknowledging a conflict must never change the document's write baseline.
+    // Ignore later watcher events for those bytes until an explicit reopen.
+    fn record_conflict(&mut self, id: usize, fingerprint: Option<String>) {
+        if self
+            .conflicts
+            .get(&id)
+            .is_some_and(|old| old.fingerprint == fingerprint)
+        {
+            return;
+        }
+        self.conflicts.insert(
+            id,
+            Conflict {
+                fingerprint,
+                kept: false,
+            },
+        );
+    }
+
+    pub(super) fn reopen(&mut self, id: usize) {
+        self.conflicts.remove(&id);
     }
 
     pub fn forget(&mut self, id: usize) {
@@ -151,19 +187,13 @@ enum Action {
     Reload,
 }
 
-fn decide(
-    same_bytes: bool,
-    intervening_input: bool,
-    dirty: bool,
-    explicit: bool,
-    emptied: bool,
-) -> Action {
+fn decide(same_bytes: bool, stale: bool, dirty: bool, explicit: bool, emptied: bool) -> Action {
     if same_bytes && !explicit {
         return Action::Ignore;
     }
     // A truncate followed by a delayed or failed external write can leave
     // the editor holding the only remaining copy, even for a clean tab.
-    if intervening_input || ((dirty || emptied) && !explicit) {
+    if stale || ((dirty || emptied) && !explicit) {
         return Action::Conflict;
     }
     Action::Reload
@@ -309,7 +339,7 @@ impl Workspace {
             );
             return;
         }
-        if tab.doc.eol == "Mixed" && !self.watch.conflicts.contains(&tab.id) {
+        if tab.doc.eol == "Mixed" && !self.watch.conflicts.contains_key(&tab.id) {
             self.warn(
                 self.tr(
                     "文件含混合换行。保存前请从格式菜单选择换行符。",
@@ -320,47 +350,43 @@ impl Workspace {
             );
             return;
         }
-        if tab.saving || !self.watch.conflicts.contains(&tab.id) {
+        if tab.saving
+            || self.watch.reads.contains_key(&tab.id)
+            || self.watch.conflicts.get(&tab.id).is_none_or(|c| c.kept)
+            || self.store().is_none()
+        {
             return;
         }
-        if self.composing(cx) {
+        if self.native_dialog || self.composing(cx) {
+            // Coalesce notifications while another dialog or an IME owns focus.
+            if self.watch.retry_conflict {
+                return;
+            }
+            self.watch.retry_conflict = true;
             let delay = cx.background_executor().timer(Duration::from_millis(400));
             cx.spawn_in(w, async move |weak, cx| {
                 delay.await;
-                let _ = weak.update_in(cx, |this, w, cx| this.check_conflict(w, cx));
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    this.watch.retry_conflict = false;
+                    this.check_conflict(w, cx);
+                });
             })
             .detach();
             return;
         }
-        self.watch.conflicts.remove(&tab.id);
-        let answer = MessageDialog::new()
-            .set_parent(w).set_title("Runepad")
-            .set_level(MessageLevel::Warning)
-            .set_buttons(MessageButtons::YesNoCancel)
-            .set_description(format!("{}\n{}", tab.name(), self.tr(
-                "磁盘上的文件已更改。是否保留当前内容？\n是：保留并稍后另存。否：丢弃当前内容并重新加载磁盘版本。",
-                "File changed on disk. Keep your edits?\nYes keeps your edits for Save As. No discards them and reloads from disk."
-            )))
-            .show();
-        if answer == MessageDialogResult::No {
-            self.read_again(self.layout.active, true, None, w, cx);
-        } else {
-            self.warn(
-                self.tr(
-                    "已保留当前内容，请另存到其他位置。",
-                    "Edits kept. Save As to a different location.",
-                )
-                .into(),
-                cx,
-            );
-        }
+        self.confirm_reload(true, None, w, cx);
     }
 
     pub(super) fn reload(&mut self, encoding: Option<&str>, w: &mut Window, cx: &mut Cx) {
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return;
         };
-        if tab.doc.path.is_none() || tab.saving || self.composing(cx) {
+        if self.native_dialog
+            || self.store().is_none()
+            || tab.doc.path.is_none()
+            || tab.saving
+            || self.composing(cx)
+        {
             return self.warn(
                 self.tr(
                     "当前无法重新加载此文件。",
@@ -371,25 +397,82 @@ impl Workspace {
             );
         }
         if tab.dirty {
-            let answer = MessageDialog::new()
-                .set_parent(w)
-                .set_title("Runepad")
-                .set_level(MessageLevel::Warning)
-                .set_buttons(MessageButtons::YesNo)
-                .set_description(format!(
-                    "{}\n{}",
-                    tab.name(),
-                    self.tr(
-                        "丢弃所有未保存的修改，重新加载磁盘文件？",
-                        "Discard all unsaved edits and reload from disk?"
-                    )
-                ))
-                .show();
-            if answer != MessageDialogResult::Yes {
-                return;
-            }
+            return self.confirm_reload(false, encoding, w, cx);
         }
         self.read_again(self.layout.active, true, encoding, w, cx);
+    }
+
+    fn confirm_reload(
+        &mut self,
+        conflict: bool,
+        encoding: Option<&str>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let tab = &self.tabs[self.layout.active];
+        let (id, revision, path) = (tab.id, tab.revision, tab.doc.path.clone());
+        let shown = self.watch.conflicts.get(&id).cloned();
+        let encoding = encoding.map(str::to_owned);
+        let (buttons, discard, prompt) = if conflict {
+            (MessageButtons::YesNoCancel, MessageDialogResult::No, self.tr(
+                "磁盘上的文件已更改。是否保留当前内容？\n是：保留并稍后另存。否：丢弃当前内容并重新加载磁盘版本。",
+                "File changed on disk. Keep your edits?\nYes keeps your edits for Save As. No discards them and reloads from disk."
+            ))
+        } else {
+            (
+                MessageButtons::YesNo,
+                MessageDialogResult::Yes,
+                self.tr(
+                    "丢弃所有未保存的修改，重新加载磁盘文件？",
+                    "Discard all unsaved edits and reload from disk?",
+                ),
+            )
+        };
+        let dialog = AsyncMessageDialog::new()
+            .set_parent(w)
+            .set_title("Runepad")
+            .set_level(MessageLevel::Warning)
+            .set_buttons(buttons)
+            .set_description(format!("{}\n{prompt}", tab.name()));
+        self.show_dialog(
+            w,
+            cx,
+            async move { dialog.show().await },
+            move |this, answer, w, cx| {
+                let index = this.layout.active;
+                let Some(tab) = this.tabs.get(index) else {
+                    return;
+                };
+                // A discard is specific to the draft the user was shown. The
+                // watcher may also have established that the conflict is gone.
+                if tab.id != id
+                    || tab.revision != revision
+                    || tab.doc.path != path
+                    || !tab.dirty
+                    || tab.saving
+                    || this.watch.conflicts.get(&id) != shown.as_ref()
+                {
+                    return;
+                }
+                if answer == discard {
+                    if this.watch.reload_is_current(id, shown.as_ref()) {
+                        this.read_again(index, true, encoding.as_deref(), w, cx);
+                    }
+                } else if conflict {
+                    if let Some(current) = this.watch.conflicts.get_mut(&id) {
+                        current.kept = true;
+                    }
+                    this.warn(
+                        this.tr(
+                            "已保留当前内容，请另存到其他位置。",
+                            "Edits kept. Save As to a different location.",
+                        )
+                        .into(),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     pub(super) fn read_again(
@@ -417,6 +500,13 @@ impl Workspace {
             return;
         }
         let (id, rev) = (tab.id, tab.revision);
+        // A conflict can change again after confirmation but before I/O
+        // completes. Only discard for the disk version that was confirmed.
+        let confirmed = if explicit {
+            self.watch.conflicts.remove(&id).and_then(|c| c.fingerprint)
+        } else {
+            None
+        };
         self.watch.next_read += 1;
         let token = self.watch.next_read;
         self.watch.reads.insert(id, token);
@@ -457,6 +547,7 @@ impl Workspace {
                     Err(e) => {
                         let name = tab.name();
                         if !explicit {
+                            this.watch.conflicts.remove(&id);
                             this.watch.unavailable.insert(id);
                             // A vanished file's open buffer may now be the only
                             // remaining copy. Keep it in the next checkpoint.
@@ -478,7 +569,10 @@ impl Workspace {
                 };
                 this.watch.unavailable.remove(&id);
                 let editor = tab.editor.read(cx);
-                let changed = tab.revision != rev || editor.is_composing();
+                let changed = tab.revision != rev
+                    || editor.is_composing()
+                    || tab.search.as_ref().is_some_and(|p| p.composing(cx))
+                    || (confirmed.is_some() && confirmed != doc.fingerprint);
                 let emptied = body.is_empty() && editor.text().len() > 0;
                 match decide(
                     tab.doc.fingerprint == doc.fingerprint,
@@ -489,7 +583,7 @@ impl Workspace {
                 ) {
                     Action::Ignore => return,
                     Action::Conflict => {
-                        this.watch.conflicts.insert(id);
+                        this.watch.record_conflict(id, doc.fingerprint);
                         tab.dirty = true;
                         tab.baseline = None;
                         this.schedule(cx);
@@ -583,6 +677,41 @@ mod tests {
         assert!(!changes.matches(Path::new("b/other")));
         assert!(changes.folders.contains(Path::new("a")));
         assert!(changes.folders.contains(Path::new("b")));
+    }
+
+    #[test]
+    fn stale_discard_does_not_supersede_newer_disk_checks() {
+        let mut monitor = Monitor::default();
+        let first = Conflict {
+            fingerprint: Some("first".to_owned()),
+            kept: false,
+        };
+        assert!(monitor.reload_is_current(7, None));
+        monitor.conflicts.insert(7, first.clone());
+        assert!(!monitor.reload_is_current(7, None));
+        assert!(monitor.reload_is_current(7, Some(&first)));
+        monitor.reads.insert(7, 2);
+        assert!(!monitor.reload_is_current(7, Some(&first)));
+        monitor.reads.remove(&7);
+        monitor.record_conflict(7, Some("second".to_owned()));
+        assert!(!monitor.reload_is_current(7, Some(&first)));
+        monitor.forget(7);
+        assert!(!monitor.reload_is_current(7, Some(&first)));
+    }
+
+    #[test]
+    fn keep_only_acknowledges_one_disk_version_until_reopen() {
+        let mut monitor = Monitor::default();
+        monitor.record_conflict(1, Some("b".into()));
+        monitor.conflicts.get_mut(&1).unwrap().kept = true;
+        monitor.record_conflict(1, Some("b".into()));
+        assert!(monitor.conflicts[&1].kept);
+        monitor.record_conflict(1, Some("c".into()));
+        assert!(!monitor.conflicts[&1].kept);
+        monitor.conflicts.get_mut(&1).unwrap().kept = true;
+        monitor.reopen(1);
+        monitor.record_conflict(1, Some("c".into()));
+        assert!(!monitor.conflicts[&1].kept);
     }
 
     #[test]

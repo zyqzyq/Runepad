@@ -66,6 +66,8 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 ## macOS 与 Linux
 
+Linux 下现有的 `rfd` 使用系统 `zenity` 显示确认框，缺失时关闭脏标签等操作可能静默取消。DEB 和 RPM 声明并检查该运行依赖。AppImage 和独立二进制需在宿主安装 `zenity`。依赖由系统包管理器提供，可能额外安装 GTK 相关组件。Runepad 不链接或分发 Zenity，程序和归档不增加它的二进制体积，Rust 依赖、锁文件和项目许可均未改变。
+
 ```sh
 cargo build --release --locked
 bash scripts/package-unix.sh

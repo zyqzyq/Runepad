@@ -1,7 +1,7 @@
 //! Windows handoff. Never load a user profile, watcher or inbox with elevated rights.
 //! The parent keeps its own draft. Only a deliberate Save in the child writes to disk.
 use super::*;
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{
     fs,
     io::{Read, Write},
@@ -111,40 +111,44 @@ impl Workspace {
         let Some(path) = doc.path.as_deref() else {
             return;
         };
-        let consent = MessageDialog::new()
+        if self.native_dialog || self.composing(cx) || self.tabs.iter().any(|t| t.saving) {
+            self.warn(self.tr(
+                "权限不足，原稿已保留。请关闭对话框并完成输入后重试。",
+                "Access denied. Original kept. Close dialogs and finish editing before retrying.",
+            ).into(), cx);
+            return;
+        }
+        let dialog = AsyncMessageDialog::new()
             .set_parent(w)
             .set_title("Runepad")
             .set_description(format!("{}\n{}", self.tr(
                 "权限不足。将副本交给只能写入以下目标的管理员窗口？本窗口会保留原稿。",
                 "Access denied. Open a copy in an administrator window limited to this destination? Your original will stay here.",
             ), path.display()))
-            .set_buttons(MessageButtons::YesNo)
-            .show();
-        if !matches!(consent, MessageDialogResult::Yes) {
-            return;
-        }
+            .set_buttons(MessageButtons::YesNo);
+        // Keep the destination reserved until cancellation or receipt, including
+        // while the user is choosing whether to grant permission.
         let tab = &mut self.tabs[index];
         let (id, revision) = (tab.id, tab.revision);
         let text = tab.editor.read(cx).text().clone();
         self.pending_save = doc.path.clone();
         tab.saving = true;
         self.watch.cancel_read(id);
-        let work = cx.background_spawn(async move {
-            prepare(
-                &home()?,
-                Draft {
-                    doc,
-                    text: text.to_string(),
-                },
-            )
-        });
+        self.native_dialog = true;
+        cx.notify();
         cx.spawn_in(w, async move |weak, cx| {
-            let launch = work.await;
-            let valid = weak.update_in(cx, |this, _, cx| {
-                this.tabs.iter().any(|tab| {
-                    tab.id == id && tab.saving && tab.revision == revision
-                }) && !this.composing(cx)
-            }).unwrap_or(false);
+            let consent = dialog.show().await;
+            let Ok(true) = weak.update_in(cx, |this, w, cx| {
+                this.approve_reservation(id, revision, consent, w, cx)
+            }) else {
+                return;
+            };
+            let launch = cx.background_spawn(async move {
+                prepare(&home()?, Draft { doc, text: text.to_string() })
+            }).await;
+            let valid = weak
+                .update_in(cx, |this, _, cx| this.reservation_current(id, revision, cx))
+                .unwrap_or(false);
             let result = if !valid {
                 Err("草稿已更改，请确认输入后重试保存。Draft changed. Finish editing and retry the save.".into())
             } else {
@@ -167,14 +171,9 @@ impl Workspace {
                 }
             };
             let _ = weak.update_in(cx, |this, w, cx| {
-                let Some(index) = this.tabs.iter().position(|t| t.id == id && t.saving) else {
+                let Some(index) = this.release_reservation(id, w, cx) else {
                     return;
                 };
-                this.pending_save = None;
-                this.tabs[index].saving = false;
-                if this.watch.take_recheck(id) {
-                    this.read_again(index, false, None, w, cx);
-                }
                 let message = match result {
                     Err(e) => format!("{} · {e}", this.tr("管理员移交未确认，原稿已保留", "Handoff unconfirmed. Original kept")),
                     Ok(()) if this.tabs[index].revision != revision || this.composing(cx) => this.tr(
@@ -371,20 +370,50 @@ impl Workspace {
         }
     }
 
-    fn can_close_restricted(&self, w: &Window, cx: &App) -> bool {
-        !self.tabs.iter().any(|t| t.saving)
-            && !self.composing(cx)
-            && (!self.tabs.iter().any(|t| t.dirty)
-                || MessageDialog::new()
-                    .set_parent(w)
-                    .set_title("Runepad")
-                    .set_description(self.tr("放弃此窗口的修改？", "Discard edits in this window?"))
-                    .set_buttons(MessageButtons::YesNo)
-                    .show()
-                    == MessageDialogResult::Yes)
+    fn confirm_restricted(
+        &mut self,
+        dialog: impl Future<Output = MessageDialogResult> + 'static,
+        w: &mut Window,
+        cx: &mut Cx,
+        approved: fn(&mut Self, &mut Window, &mut Cx),
+    ) {
+        let [tab] = self.tabs.as_slice() else { return };
+        let (id, revision) = (tab.id, tab.revision);
+        self.show_dialog(w, cx, dialog, move |this, answer, w, cx| {
+            if answer == MessageDialogResult::Yes
+                && let (Access::Restricted(Destination(doc)), [tab]) =
+                    (&this.access, this.tabs.as_slice())
+                && tab.id == id
+                && tab.revision == revision
+                && tab.doc.path == doc.path
+                && tab.dirty
+                && !tab.saving
+            {
+                approved(this, w, cx);
+            }
+        });
     }
 
-    pub(super) fn close_restricted(&self, w: &mut Window, cx: &App) {
+    fn can_close_restricted(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
+        if self.native_dialog || self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
+            return false;
+        }
+        if !self.tabs.iter().any(|t| t.dirty) {
+            return true;
+        }
+        let dialog = AsyncMessageDialog::new()
+            .set_parent(w)
+            .set_title("Runepad")
+            .set_description(self.tr("放弃此窗口的修改？", "Discard edits in this window?"))
+            .set_buttons(MessageButtons::YesNo);
+        self.confirm_restricted(async move { dialog.show().await }, w, cx, |_, w, _| {
+            w.remove_window()
+        });
+        // Reject the initial close event while confirmation is pending.
+        false
+    }
+
+    pub(super) fn close_restricted(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.can_close_restricted(w, cx) {
             w.remove_window();
         }
@@ -398,22 +427,35 @@ impl Workspace {
         let Some(path) = doc.path.as_deref() else {
             return;
         };
-        if tab.doc.path != doc.path || !tab.dirty || tab.saving || self.composing(cx) {
+        if self.native_dialog
+            || tab.doc.path != doc.path
+            || !tab.dirty
+            || tab.saving
+            || self.composing(cx)
+        {
             return;
         }
-        if MessageDialog::new()
+        let dialog = AsyncMessageDialog::new()
             .set_parent(w)
             .set_title("Runepad · Administrator")
             .set_description(format!(
                 "确认以管理员权限写入此文件？\nSave this file with administrator rights?\n{}",
                 path.display()
             ))
-            .set_buttons(MessageButtons::YesNo)
-            .show()
-            != MessageDialogResult::Yes
-        {
+            .set_buttons(MessageButtons::YesNo);
+        self.confirm_restricted(
+            async move { dialog.show().await },
+            w,
+            cx,
+            Self::write_restricted,
+        );
+    }
+
+    fn write_restricted(&mut self, w: &mut Window, cx: &mut Cx) {
+        let (Access::Restricted(Destination(doc)), [tab]) = (&self.access, self.tabs.as_slice())
+        else {
             return;
-        }
+        };
         let (id, revision) = (tab.id, tab.revision);
         let doc = doc.clone();
         let text = tab.editor.read(cx).text().clone();
@@ -445,10 +487,19 @@ impl Workspace {
                         this.complete_write(0, doc, text, revision, w, cx);
                         this.sync_title(w);
                     }
-                    Err(storage::SaveError::Failed(e)) => alert(&e),
-                    Err(storage::SaveError::PermissionDenied(_)) => alert(
-                        "管理员窗口仍无写入权限。\nAccess denied even with administrator rights.",
-                    ),
+                    Err(error) => {
+                        let message = match error {
+                            storage::SaveError::Failed(e) => e,
+                            storage::SaveError::PermissionDenied(_) =>
+                                "管理员窗口仍无写入权限。\nAccess denied even with administrator rights.".into(),
+                        };
+                        if this.native_dialog || this.composing(cx) {
+                            this.warn(message, cx);
+                        } else {
+                            let dialog = error_dialog(message).set_parent(w);
+                            this.show_dialog(w, cx, async move { dialog.show().await }, |_, _, _, _| {});
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -456,6 +507,14 @@ impl Workspace {
         .detach();
     }
 }
+
+fn error_dialog(message: String) -> AsyncMessageDialog {
+    AsyncMessageDialog::new()
+        .set_title("Runepad")
+        .set_level(MessageLevel::Error)
+        .set_description(message)
+}
+
 pub fn run_request() -> Result<(), String> {
     let (draft, receipt) = receive()?;
     gpui_kit::application()
@@ -472,14 +531,16 @@ pub fn run_request() -> Result<(), String> {
             cx.spawn(async move |cx| match window.await {
                 Ok(_) => {
                     if let Err(e) = receipt.signal(true) {
-                        alert(&format!(
+                        error_dialog(format!(
                             "无法确认已收到副本。Could not acknowledge the copy.\n{e}"
-                        ));
+                        ))
+                        .show()
+                        .await;
                     }
                 }
                 Err(e) => {
                     let _ = receipt.signal(false);
-                    alert(&e.to_string());
+                    error_dialog(e.to_string()).show().await;
                     cx.update(|cx| cx.quit());
                 }
             })
@@ -494,11 +555,8 @@ mod tests {
     use core::prelude::v1::test;
 
     #[cfg(feature = "ui-tests")]
-    #[gpui_kit::test]
-    fn restricted_workspace_shares_editing_without_profile_or_open_actions(
-        cx: &mut TestAppContext,
-    ) {
-        use gpui_kit::{base::Root, test::TestWindowExt};
+    fn restricted_fixture(cx: &mut TestAppContext) -> crate::ui_tests::Fixture {
+        use gpui_kit::base::Root;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("one.txt");
         fs::write(&path, "disk").unwrap();
@@ -523,8 +581,22 @@ mod tests {
             view = Some(workspace.clone());
             Root::new(workspace, w, cx)
         });
-        let view = view.unwrap();
         cx.run_until_parked();
+        crate::ui_tests::Fixture {
+            view: view.unwrap(),
+            window,
+            _home: dir,
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn restricted_workspace_shares_editing_without_profile_or_open_actions(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let app = restricted_fixture(cx);
+        let (window, view, path) = (app.window, app.view, app._home.path().join("one.txt"));
         let render = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
                 .unwrap();
@@ -560,6 +632,64 @@ mod tests {
             assert_eq!(s.tabs[0].editor.read(cx).text().to_string(), "draft");
         });
         assert_eq!(fs::read(&path).unwrap(), b"disk");
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn restricted_confirmation_accepts_only_the_original_revision(cx: &mut TestAppContext) {
+        use MessageDialogResult::{Cancel, No, Yes};
+        let app = restricted_fixture(cx);
+        for (answer, changed) in [(No, false), (Cancel, false), (Yes, true), (Yes, false)] {
+            let expected = answer == Yes && !changed;
+            cx.update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.confirm_restricted(std::future::ready(answer), w, cx, |s, _, _| {
+                        s.notice = Some("approved".into());
+                    });
+                    assert!(s.native_dialog);
+                    assert!(!s.can_close_restricted(w, cx));
+                    s.save_restricted(w, cx);
+                    if changed {
+                        s.tabs[0].revision += 1;
+                    }
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let s = app.view.read(cx);
+                assert!(!s.native_dialog);
+                assert!(s.tabs[0].dirty && !s.tabs[0].saving);
+                assert_eq!(s.notice.as_deref() == Some("approved"), expected);
+            });
+        }
+        assert_eq!(fs::read(app._home.path().join("one.txt")).unwrap(), b"disk");
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn cancelled_or_stale_handoff_releases_the_save_reservation(cx: &mut TestAppContext) {
+        use MessageDialogResult::{No, Yes};
+        let app = crate::ui_tests::Fixture::new(cx, "draft");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let id = s.tabs[0].id;
+                for (answer, changed) in [(No, false), (Yes, true)] {
+                    let rev = s.tabs[0].revision;
+                    s.tabs[0].saving = true;
+                    s.pending_save = Some(app._home.path().join("target.txt"));
+                    s.native_dialog = true;
+                    if changed {
+                        s.tabs[0].revision += 1;
+                    }
+                    assert!(!s.approve_reservation(id, rev, answer, w, cx));
+                    assert!(!s.native_dialog && s.pending_save.is_none());
+                    assert!(s.tabs[0].dirty && !s.tabs[0].saving);
+                    assert_eq!(s.tabs[0].editor.read(cx).text().to_string(), "draft");
+                }
+            });
+        })
+        .unwrap();
     }
 
     #[test]

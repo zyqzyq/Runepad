@@ -169,6 +169,7 @@ struct Workspace {
     generation: u64,
     checkpoint_due: Option<Instant>,
     pending_save: Option<PathBuf>,
+    native_dialog: bool,
     debounce: Option<Task<()>>,
     tree: sidebar::Tree,
     watch: watch::Monitor,
@@ -269,6 +270,7 @@ impl Workspace {
             generation: 0,
             checkpoint_due: None,
             pending_save: None,
+            native_dialog: false,
             debounce: None,
             tree: Default::default(),
             tab_scroll: ScrollHandle::new(),
@@ -510,9 +512,20 @@ impl Workspace {
             });
         }
         tab.editor.focus_handle(cx).focus(w, cx);
+        let id = tab.id;
         self.refresh_preview(cx);
         self.sync_title(w);
-        self.check_conflict(w, cx);
+        // Removing a tab can activate several others during a batch close.
+        // Let the close prompt start first and only check the final active tab.
+        cx.defer_in(w, move |this, w, cx| {
+            if this
+                .tabs
+                .get(this.layout.active)
+                .is_some_and(|t| t.id == id)
+            {
+                this.check_conflict(w, cx);
+            }
+        });
         self.schedule(cx);
         cx.notify();
     }
@@ -623,11 +636,11 @@ impl Workspace {
         if self.loading {
             return true;
         } // never replace the previous recovery data during startup
-        if self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
+        if self.native_dialog || self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
             self.warn(
                 self.tr(
-                    "请等待保存完成或确认输入法候选，再关闭窗口。",
-                    "Finish saving or composing text before closing.",
+                    "请先关闭对话框、等待保存完成或确认输入法候选。",
+                    "Close any dialog and finish saving or composing text first.",
                 )
                 .into(),
                 cx,
@@ -642,9 +655,9 @@ impl Workspace {
         match store.commit(self.generation, self.snapshot(cx)) {
             Ok(()) => true,
             Err(e) => {
-                alert(&format!(
+                self.warn(format!(
                     "{}\n{e}", self.tr("无法写入恢复文件，窗口已保留。请先另存未保存的内容。", "Recovery file could not be written. Window kept open. Save drafts separately first.")
-                ));
+                ), cx);
                 false
             }
         }
