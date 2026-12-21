@@ -689,6 +689,7 @@ impl Render for Workspace {
         .child(self.title_bar(w.viewport_size().width, p, cx))
         .child(
             h_flex()
+                .items_stretch()
                 .min_h_0()
                 .flex_1()
                 .w_full()

@@ -102,9 +102,30 @@ struct Opened {
 }
 
 impl Opened {
+    fn new(path: PathBuf, result: Result<Loaded, String>) -> Self {
+        // A failed read has no canonical document path. Resolve the parent
+        // anyway: a recent entry may refer to a short name or directory alias
+        // even after the child has disappeared.
+        let path = if result.is_err() {
+            storage::canonical(&path)
+                .ok()
+                .or_else(|| {
+                    Some(
+                        storage::canonical(path.parent()?)
+                            .ok()?
+                            .join(path.file_name()?),
+                    )
+                })
+                .unwrap_or(path)
+        } else {
+            path
+        };
+        Self { path, result }
+    }
+
     fn read(path: PathBuf, pending: Option<&Path>) -> Self {
         let result = Loaded::from_disk(&path).and_then(|t| t.check_pending(pending));
-        Self { path, result }
+        Self::new(path, result)
     }
 }
 
@@ -307,12 +328,13 @@ impl Workspace {
             return;
         }
         let pending = self.pending_save.clone();
+        let requested = path.clone();
         let work = cx.background_spawn(async move { Opened::read(path, pending.as_deref()) });
         cx.spawn_in(w, async move |weak, cx| {
             let opened = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if opened.result.is_err() && this.open_tab(&opened.path).is_none() {
-                    this.layout.recent.retain(|p| p != &opened.path);
+                    this.layout.recent.retain(|p| p != &requested);
                     menus::native(&this.layout, cx);
                     this.schedule(cx);
                 }
@@ -396,7 +418,7 @@ impl Workspace {
                 }
                 .check_pending(pending.as_deref())
             });
-            Opened { path, result }
+            Opened::new(path, result)
         });
         cx.spawn_in(w, async move |weak, cx| {
             let entry = task.await;

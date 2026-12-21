@@ -4,9 +4,10 @@
 
 ## 最后一轮复核
 
-本轮从本地 `8c5cd98` 开始。Windows x64 普通 Release 位于 `target/release/runepad.exe`，40,316,416 字节，SHA-256 为 `9753502AADC9590D266B93524DED3C72C42CD9ECF4DD692E70DDA20D6F2F4E38`。本次通过格式检查、Cargo check、Clippy、普通 Release 88 项及含 GPUI 内存窗口的 153 项测试。测试使用独立临时目录，普通交付程序没有启用测试或性能特性。
+本轮从本地 `8c5cd98` 开始。Windows x64 普通 Release 位于 `target/release/runepad.exe`，40,335,872 字节，SHA-256 为 `D0C81DE800C4569C2DB6E9287082BCFA90F5A4513609BA185D0E05B9BA5F02A3`。本次通过格式检查、Cargo check、Clippy、普通 Release 88 项及含 GPUI 内存窗口的 154 项测试。测试使用独立临时目录，普通交付程序没有启用测试或性能特性。
 
-- Windows 真实窗口正常关窗与强制终止恢复各通过 32 项检查。先验证未经改写的检查点，再给两个合成文件设置相同的反向选区，只改写一个，重启时仅原字节一致的文件保留选区。强制终止首次运行中，对照标签已有额外草稿，断言失败。全新隔离目录重测通过。5 MiB 样本下，UI Automation 并发查询关窗 20/20 通过，每轮均访问了子元素。
+- Windows 真实窗口正常关窗与强制终止恢复各通过 32 项检查。先验证未经改写的检查点，再给两个合成文件设置相同的反向选区，只改写一个，重启时仅原字节一致的文件保留选区。前一构建 1854ec7 的强制终止首次运行中，对照标签已有额外草稿，断言失败。全新隔离目录重测通过。5 MiB 样本下，UI Automation 并发查询关窗 20/20 通过，每轮均访问了子元素。
+- 1854ec7 在 Windows 真窗口验证 Ctrl+/ 保持单光标、Esc 收起全选、10 MiB 文件连续增加两个字节并分别保存。该轮实测发现正文区域在横向容器内垂直居中，1100×740 窗口中标签栏上沿位于第 320 像素。已修正高度约束，在两种窗口尺寸下回归标签栏和编辑区边界。Windows CI 另发现重开已删除的文件时可能未复核磁盘，已补查父目录规范路径。
 - 确认已有 Esc 处理可收起普通正反向选区。修复行注释及单光标撤销误选整行、Unicode 部分分解预览和替换计数不同。多光标编辑后保留映射选区，Kit 对不同内容的多处编辑撤销只保证主选区。
 - 回归覆盖占位只读、文件恢复、重新打开脏稿、硬链接目标、超限连续保存与恢复、未命名草稿名称、目录暂时离线及标签栏按实际溢出显示箭头。会话仍为版本 1，使用既有 `layout.scratch`。会话和实例在释放所有者时显式解锁，避免重复描述符延迟重新获取锁。
 - macOS 调整 `lipo` 参数并复核解包后的归档。NSIS 按原 UpgradeCode 检测 MSI，提示用户先备份并卸载，禁止静默混装。详见[打包指南](PACKAGING.md)及[测试步骤](TESTING.md)。
@@ -41,7 +42,7 @@
 | Windows NSIS | 恢复旧卸载项、选择目录、维护页、快捷方式、完成后启动、占用检查和常用安装参数。NSIS 严格编译通过。 | 已识别的旧版本原位更新，不强制结束运行中的编辑器。此前单独安装过 `Runepad.Native` 测试包的环境需先备份并卸载该测试包。 |
 | Windows MSI | 保留 x64 UpgradeCode、交互式安装目录提示及完成后启动。WiX 编译和只读表检查通过。 | 同版本不同包会被阻止。首次从旧 MSI 无人值守迁移到自选路径时显式传 `INSTALLDIR`。 |
 | Microsoft Store / MSIX | 保留 `zyqzyq.Runepad`、App ID、34 项文件关联、Explorer CLSID 和打开参数。清单与 `85d2f66` 一致。8 个合成升级检查通过，MakeAppx 解包比对 8 个文件通过。 | 当前 `0.6.4.0` 不能覆盖同版本。相对 v0.6.4 增加的 `allowElevation` 已存在于迁移前提交。正式升级还需更高版本、匹配的 Publisher、签名及权限审核。 |
-| macOS 与 Linux | 恢复两个架构的应用归档及 DMG，Linux DEB、RPM 和 AppImage，并保留旧桌面文件名。Bash 语法及 macOS plist 解析通过。 | 未在目标系统构建、安装或启动。原生 Wayland 开窗前无法取得精确缩放，旧坐标按 1 倍回退。 |
+| macOS 与 Linux | 恢复两个架构的应用归档及 DMG，Linux DEB、RPM 和 AppImage，并保留旧桌面文件名。Bash 语法及 macOS plist 解析通过。 | [1854ec7 构建](https://github.com/zyqzyq/Runepad/actions/runs/50761451403)的两个 macOS 任务和 Linux 任务均通过，仍需目标桌面安装及启动测试。原生 Wayland 开窗前无法取得精确缩放，旧坐标按 1 倍回退。 |
 | GitHub Release | 已解析[工作流](../.github/workflows/release.yml)，四个构建目标全部通过才允许发布。手动执行默认只构建。使用两份真实 Windows 包和七份模拟格式头验证九个附件，错误标签、缺失、空文件、错误格式及缺少日志均被拒绝。 | 云端矩阵按对应 Git 提交核查。推送匹配版本标签或在已有标签上显式开启手动发布才会走发布任务。 |
 
 上一轮本地产物位于 `target/gpui-parity-final/`。用 7-Zip 独立提取 NSIS、MSI 和未签名 MSIX 中的主程序，三个 SHA-256 均等于上面的普通 Release。

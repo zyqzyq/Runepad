@@ -243,6 +243,29 @@ fn unavailable_folder_retains_expansion_until_refresh(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn editor_fills_the_space_between_tabs_and_status_after_resize(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let app = Fixture::new(cx, &"test\n".repeat(100));
+    for (width, height) in [(1100., 740.), (480., 400.)] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(height)));
+        app.render(cx);
+        cx.update(|cx| {
+            let workspace = app.view.read(cx);
+            let tabs = workspace.tab_scroll.bounds();
+            let pane = workspace.tabs[0].editor.read(cx).input_bounds();
+            assert!(tabs.top() < px(80.), "tabs: {tabs:?}");
+            assert!(
+                pane.top() >= tabs.bottom() && pane.top() < tabs.bottom() + px(20.),
+                "pane: {pane:?}"
+            );
+            assert!(pane.bottom() >= px(height - 50.), "pane: {pane:?}");
+            assert!(pane.size.height > px(height - 150.), "pane: {pane:?}");
+        });
+        app.shortcut(cx, "b");
+    }
+}
+
+#[gpui_kit::test]
 fn tab_arrows_follow_actual_overflow_and_scroll_direction(cx: &mut TestAppContext) {
     use gpui_kit::{InputEvent, ScrollDelta, ScrollEvent, point, px, size};
     let app = Fixture::new(cx, "first");

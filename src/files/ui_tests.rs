@@ -76,7 +76,8 @@ fn placeholder_blocks_typing_commands_and_format_until_reopen(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn reopening_a_dirty_tab_rechecks_the_disk_even_without_a_watch_event(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("dirty.txt");
+    // The recent path need not have the same spelling as the saved path.
+    let file = dir.path().join(".").join("dirty.txt");
     fs::write(&file, "disk").unwrap();
     let doc = storage::read(&file).unwrap().0;
     let app = Fixture::with_tab(cx, doc.clone(), None);
@@ -90,7 +91,11 @@ fn reopening_a_dirty_tab_rechecks_the_disk_even_without_a_watch_event(cx: &mut T
     cx.run_until_parked();
     cx.update(|cx| {
         let s = app.view.read(cx);
-        assert!(s.tabs[0].baseline.is_none());
+        assert!(
+            s.tabs[0].baseline.is_none(),
+            "No missing-file check after recent open: {:?}",
+            s.notice
+        );
         assert_eq!(s.tabs[0].doc.fingerprint, doc.fingerprint);
         assert!(s.tabs[0].dirty);
     });
