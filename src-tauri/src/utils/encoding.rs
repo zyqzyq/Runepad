@@ -1,6 +1,8 @@
 // Runepad | Module: encoding | Depends on: encoding_rs
 
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, GB18030, GBK, BIG5, EUC_KR, SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{
+    Encoding, BIG5, EUC_KR, GB18030, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252,
+};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
@@ -11,7 +13,8 @@ pub fn decode_file_content(bytes: &[u8]) -> Result<(String, String), String> {
     }
 
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
-        let (decoded, _, had_errors) = encoding.decode(&bytes[bom_len..]);
+        // Strip exactly one BOM. A second U+FEFF is part of the document.
+        let (decoded, had_errors) = encoding.decode_without_bom_handling(&bytes[bom_len..]);
         if had_errors {
             return Err(
                 "Failed to decode file: data is invalid for the detected BOM encoding.".to_string(),
@@ -47,8 +50,18 @@ pub fn encode_file_content(content: &str, encoding: &str) -> Result<Vec<u8>, Str
             out.extend_from_slice(content.as_bytes());
             Ok(out)
         }
-        "UTF-16 LE" | "UTF-16LE" => encode_with(UTF_16LE, content),
-        "UTF-16 BE" | "UTF-16BE" => encode_with(UTF_16BE, content),
+        // encoding_rs maps UTF-16 output to UTF-8. Write code units directly.
+        "UTF-16 LE" | "UTF-16LE" | "UTF-16 BE" | "UTF-16BE" => {
+            let order = if encoding.ends_with("LE") {
+                u16::to_le_bytes
+            } else {
+                u16::to_be_bytes
+            };
+            Ok(std::iter::once(0xfeff)
+                .chain(content.encode_utf16())
+                .flat_map(order)
+                .collect())
+        }
         label => {
             let enc = encoding_from_label(label)?;
             encode_with(enc, content)
@@ -58,7 +71,8 @@ pub fn encode_file_content(content: &str, encoding: &str) -> Result<Vec<u8>, Str
 
 fn encode_with(encoding: &'static Encoding, content: &str) -> Result<Vec<u8>, String> {
     let (encoded, _, had_errors) = encoding.encode(content);
-    if had_errors {
+    // Some mappings are not bijective (e.g. Shift_JIS yen and backslash).
+    if had_errors || encoding.decode_without_bom_handling(&encoded).0 != content {
         return Err(format!(
             "Failed to encode file as {}: character cannot be represented.",
             encoding.name()
@@ -91,13 +105,12 @@ const DETECTION_CANDIDATES: &[(&Encoding, &str)] = &[
 fn encoding_from_label(label: &str) -> Result<&'static Encoding, String> {
     match label {
         "UTF-8" | "UTF-8-BOM" => Ok(UTF_8),
-        "GBK" | "GB18030" => Ok(GB18030),
+        "GBK" => Ok(GBK),
+        "GB18030" => Ok(GB18030),
         "Big5" => Ok(BIG5),
         "Shift_JIS" => Ok(SHIFT_JIS),
         "EUC-KR" => Ok(EUC_KR),
         "Windows-1252" => Ok(WINDOWS_1252),
-        "UTF-16 LE" | "UTF-16LE" => Ok(UTF_16LE),
-        "UTF-16 BE" | "UTF-16BE" => Ok(UTF_16BE),
         other => Err(format!("Unsupported encoding: {other}")),
     }
 }
@@ -136,5 +149,34 @@ mod tests {
         let (decoded, enc) = decode_file_content(&bytes).expect("decode");
         assert_eq!(decoded, "中文");
         assert!(enc == "GBK" || enc == "GB18030");
+    }
+
+    #[test]
+    fn preserves_bom_byte_order_and_surrogate_pairs() {
+        for (encoding, bytes) in [
+            ("UTF-16 LE", b"\xff\xfe\x2d\x4e\x3d\xd8\x00\xde"),
+            ("UTF-16 BE", b"\xfe\xff\x4e\x2d\xd8\x3d\xde\x00"),
+        ] {
+            let (text, label) = decode_file_content(bytes).expect("decode");
+            assert_eq!((text.as_str(), label.as_str()), ("中😀", encoding));
+            assert_eq!(encode_file_content(&text, &label).expect("encode"), bytes);
+        }
+        for encoding in ["UTF-8-BOM", "UTF-16 LE", "UTF-16 BE"] {
+            for text in ["", "\u{feff}a", "中文\r\n😀"] {
+                let bytes = encode_file_content(text, encoding).expect("encode");
+                let (body, label) = decode_file_content(&bytes).expect("decode");
+                assert_eq!(label, encoding);
+                assert_eq!(body, text);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_utf16_and_lossy_legacy_encodings() {
+        assert!(decode_file_content(b"\xff\xfe\x00").is_err());
+        assert!(decode_file_content(b"\xfe\xff\xd8\x00").is_err());
+        assert!(encode_file_content("😀", "GBK").is_err());
+        assert!(encode_file_content("中", "Windows-1252").is_err());
+        assert!(encode_file_content("¥", "Shift_JIS").is_err());
     }
 }

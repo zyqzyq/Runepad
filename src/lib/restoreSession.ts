@@ -1,274 +1,172 @@
-// Runepad | Module: restoreSession | Depends on: dirApi, openFileInTab, stores
+// Runepad | Module: restoreSession | Depends on: fileApi, editorInstances, stores
 
 import { readDir } from "@/api/dirApi";
 import { getFileMetadata } from "@/api/fileApi";
-import { disposeTabEditor } from "@/lib/editorInstances";
+import { getT } from "@/i18n";
+import {
+  disposeTabEditor,
+  getDocumentRevision,
+  getDocumentText,
+  isDocumentComposing,
+} from "@/lib/editorInstances";
 import { languageFromFilename } from "@/lib/languageFromFilename";
-import { pendingInitialDocs } from "@/lib/pendingDocs";
-import { loadTabContentFromDisk } from "@/lib/reloadTabFromDisk";
+import { normalizePath } from "@/lib/normalizePath";
+import { isSavePathReserved } from "@/lib/openFileInTab";
+import { isSaving, loadTabContentFromDisk } from "@/lib/reloadTabFromDisk";
 import { setEditorContent } from "@/lib/setEditorContent";
 import { startupMark, startupMeasure } from "@/lib/startupPerf";
-import { useFileChangeStore } from "@/stores/fileChangeStore";
+import { useEditorStore } from "@/stores/editorStore";
 import { useExplorerStore } from "@/stores/explorerStore";
+import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useTabStore } from "@/stores/tabStore";
-import {
-  DEFAULT_SIDEBAR_WIDTH,
-  useUiStore,
-  type ThemePreference,
-} from "@/stores/uiStore";
+import { DEFAULT_SIDEBAR_WIDTH, useUiStore } from "@/stores/uiStore";
 import type { SessionSnapshot, SessionTab } from "@/types/session";
-import type { LineEnding, Tab } from "@/types/tab";
+import type { Tab } from "@/types/tab";
 
-interface RestoreSessionOptions {
-  awaitActiveTabLoad?: boolean;
-  awaitExplorerRootLoad?: boolean;
-  reuseExistingTabIds?: boolean;
+/** Preview metadata is a hint only. It cannot create editable documents. */
+export function restoreLayout(snapshot: SessionSnapshot): void {
+  const ui = useUiStore.getState();
+  const { theme, sidebarCollapsed, sidebarWidth } = snapshot;
+  if (theme === "light" || theme === "dark" || theme === "system") {
+    if (theme !== ui.theme) ui.setTheme(theme);
+  }
+  if (ui.sidebarCollapsed !== !!sidebarCollapsed) {
+    ui.setSidebarCollapsed(!!sidebarCollapsed);
+  }
+  const width = sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
+  if (ui.sidebarWidth !== width) ui.setSidebarWidth(width);
 }
 
-function parseLineEnding(value: string): LineEnding {
-  return value === "CRLF" ? "CRLF" : "LF";
+export function isPristineScratch(tab: Tab): boolean {
+  return tab.isNew && !tab.filepath && !tab.isDirty &&
+    !isSaving(tab.id) && !isDocumentComposing(tab.id) &&
+    !getDocumentText(tab.id);
 }
 
-function sessionTabToTab(st: SessionTab, existingId?: string): Tab {
-  const filenameLanguage = languageFromFilename(st.filename);
+function sessionTabToTab(st: SessionTab): Tab {
+  if (st.content == null && (st.isDirty || (!st.filepath && !st.isNew))) {
+    throw new Error(getT()("toast.sessionMissingDraft", { filename: st.filename }));
+  }
   return {
-    id: existingId ?? crypto.randomUUID(),
+    id: crypto.randomUUID(),
     filename: st.filename,
     filepath: st.filepath,
     isNew: st.isNew,
-    isDirty: st.isDirty,
+    // Old snapshots may lack a reliable dirty flag. An explicit file body
+    // (even an intentional deletion) must survive the first checkpoint.
+    isDirty: st.isDirty || (st.content != null && (!!st.filepath || st.content.length > 0)),
     encoding: st.encoding,
-    lineEnding: parseLineEnding(String(st.lineEnding)),
+    lineEnding: st.lineEnding === "CRLF" ? "CRLF" : "LF",
     diskModifiedMs: st.diskModifiedMs,
-    language:
-      st.language && st.language !== "plaintext"
-        ? st.language
-        : filenameLanguage,
+    diskFingerprint: st.diskFingerprint,
+    byteLength: st.byteLength,
+    language: st.language && st.language !== "plaintext"
+      ? st.language
+      : languageFromFilename(st.filename),
   };
 }
 
-async function enqueueIfDirtySessionFileChanged(
-  tab: Tab,
-  st: SessionTab,
-): Promise<void> {
-  if (
-    !tab.filepath ||
-    !st.isDirty ||
-    st.diskModifiedMs == null ||
-    !sessionTabHasCachedContent(st)
-  ) {
-    return;
-  }
-
+async function checkDirtyFile(tab: Tab): Promise<void> {
+  if (!tab.filepath || !tab.isDirty || tab.diskModifiedMs == null) return;
+  const revision = getDocumentRevision(tab.id);
   try {
     const metadata = await getFileMetadata(tab.filepath);
-    if (metadata.modifiedMs !== st.diskModifiedMs) {
+    const current = useTabStore.getState().tabs.find((t) => t.id === tab.id);
+    if (
+      current?.isDirty && current.filepath === tab.filepath &&
+      getDocumentRevision(tab.id) === revision &&
+      metadata.modifiedMs !== tab.diskModifiedMs
+    ) {
       useFileChangeStore.getState().enqueue(tab.id);
     }
   } catch {
-    // Missing or inaccessible files are handled by the existing reload paths.
+    // Keep the draft even if the original file is no longer accessible.
   }
 }
 
-function sessionTabHasCachedContent(st: SessionTab): boolean {
-  return (
-    st.content != null && (st.content !== "" || st.isDirty || st.isNew)
-  );
-}
-
-function applyCachedSessionContent(tab: Tab, st: SessionTab): void {
-  if (st.content != null) {
-    setEditorContent(tab.id, st.content);
-    if (st.isDirty) {
-      useTabStore.getState().markDirty(tab.id, true);
-    }
-    return;
-  }
-  pendingInitialDocs.set(tab.id, "");
-}
-
-function tabNeedsDiskLoad(tab: Tab, st: SessionTab): boolean {
-  return Boolean(
-    tab.filepath &&
-      !st.isDirty &&
-      !st.isNew &&
-      !sessionTabHasCachedContent(st),
-  );
-}
-
-async function loadExplorerTree(
-  root: string,
-  expandedPaths: string[],
-): Promise<void> {
-  const store = useExplorerStore.getState();
-  const pathsToLoad = Array.from(
-    new Set([root, ...expandedPaths.filter((p) => p !== root)]),
-  );
-  for (const [index, p] of pathsToLoad.entries()) {
+async function loadExplorerTree(root: string, expanded: string[]): Promise<void> {
+  for (const path of new Set([root, ...expanded])) {
+    const store = useExplorerStore.getState();
+    if (store.rootPath !== root) return;
+    if (!store.isExpanded(path) || store.childrenByPath[path]) continue;
     try {
-      if (index === 0) {
-        startupMark("explorer-root-load-start");
-      }
-      const entries = await readDir(p);
-      store.setChildren(p, entries);
-      if (index === 0) {
+      if (path === root) startupMark("explorer-root-load-start");
+      const entries = await readDir(path);
+      const current = useExplorerStore.getState();
+      if (current.rootPath !== root) return;
+      if (!current.childrenByPath[path]) current.setChildren(path, entries);
+      if (path === root) {
         startupMeasure("explorer-root-loaded", "explorer-root-load-start");
       }
     } catch {
-      // Skip paths that no longer exist
+      // Unavailable directories do not invalidate the text recovery data.
     }
   }
 }
 
-async function loadExplorerRoot(root: string): Promise<void> {
-  const store = useExplorerStore.getState();
-  try {
-    startupMark("explorer-root-load-start");
-    const entries = await readDir(root);
-    store.setChildren(root, entries);
-    startupMeasure("explorer-root-loaded", "explorer-root-load-start");
-  } catch {
-    // Skip paths that no longer exist
-  }
-}
-
-function restoreSessionInBackground(
-  restoredTabs: Tab[],
-  sessionTabs: SessionTab[],
-  activeTabId: string | null,
-  snapshot: SessionSnapshot,
-): void {
-  void (async () => {
-    const tabStore = useTabStore.getState();
-
-    if (snapshot.explorerRoot) {
-      void loadExplorerTree(snapshot.explorerRoot, snapshot.expandedPaths);
-    }
-
-    const loads = restoredTabs
-      .map((tab, i) => {
-        const st = sessionTabs[i];
-        if (!tab || !st || tab.id === activeTabId) return null;
-        if (!tabNeedsDiskLoad(tab, st)) return null;
-        return loadTabContentFromDisk(tab, { showErrorToast: false }).then(
-          (ok) => {
-            if (!ok) {
-              tabStore.closeTab(tab.id);
-            }
-          },
-        );
-      })
-      .filter((task): task is Promise<void> => task !== null);
-
-    await Promise.all(loads);
-  })();
-}
-
-/** Restores UI and active-tab content; other tabs and explorer load in the background. */
+/** Install the complete session once. Anything opened or typed while the
+ * snapshot was in flight stays live, including the user's active tab. */
 export async function restoreSession(
   snapshot: SessionSnapshot,
-  options: RestoreSessionOptions = {},
+  options: { awaitActiveTabLoad?: boolean; awaitExplorerRootLoad?: boolean } = {},
 ): Promise<void> {
-  const {
-    awaitActiveTabLoad = true,
-    awaitExplorerRootLoad = false,
-    reuseExistingTabIds = false,
-  } = options;
-  const tabStore = useTabStore.getState();
-  const existingTabs = tabStore.tabs;
-
-  if (!reuseExistingTabIds) {
-    for (const tab of existingTabs) {
-      disposeTabEditor(tab.id);
+  if (snapshot.version !== 1 && snapshot.version !== 2) {
+    throw new Error(getT()("toast.sessionRestoreBlocked"));
+  }
+  // Validate all drafts before replacing even the first tab.
+  const restored = snapshot.tabs.map(sessionTabToTab);
+  const store = useTabStore.getState();
+  const initial = store.tabs.length === 1 ? store.tabs[0] : undefined;
+  const removeInitial = initial && isPristineScratch(initial);
+  const live = removeInitial ? [] : store.tabs;
+  const paths = new Set(live.flatMap((t) => t.filepath ? [normalizePath(t.filepath)] : []));
+  const tabs: Tab[] = [];
+  let selected: Tab | undefined;
+  for (const [index, tab] of restored.entries()) {
+    const content = snapshot.tabs[index]!.content;
+    if (tab.filepath) {
+      const key = normalizePath(tab.filepath);
+      if (paths.has(key) || isSavePathReserved(tab.filepath)) {
+        if (!tab.isDirty) continue;
+        // Preserve both versions of a concurrently opened file. Recovery must
+        // never create two writers targeting the same on-disk path.
+        tab.filepath = null;
+        tab.isNew = true;
+        tab.diskFingerprint = undefined;
+        tab.diskModifiedMs = undefined;
+      }
+      paths.add(key);
     }
-  }
-
-  const sessionTabs = snapshot.tabs;
-  const restoredTabs = sessionTabs.map((tab, index) =>
-    sessionTabToTab(
-      tab,
-      reuseExistingTabIds ? existingTabs[index]?.id : undefined,
-    ),
-  );
-  const restoredIds = new Set(restoredTabs.map((tab) => tab.id));
-  for (const tab of existingTabs) {
-    if (!restoredIds.has(tab.id)) {
-      disposeTabEditor(tab.id);
+    if (tab.isDirty || tab.isNew || !tab.filepath) {
+      setEditorContent(tab.id, content ?? "");
     }
+    if (index === snapshot.activeIndex) selected = tab;
+    tabs.push(tab);
   }
-  const activeTab =
-    restoredTabs[snapshot.activeIndex] ?? restoredTabs[0] ?? null;
-
-  for (let i = 0; i < restoredTabs.length; i++) {
-    const tab = restoredTabs[i];
-    const st = sessionTabs[i];
-    if (!tab || !st) continue;
-
-    if (sessionTabHasCachedContent(st) || !tab.filepath) {
-      applyCachedSessionContent(tab, st);
-    }
+  if (removeInitial) {
+    disposeTabEditor(initial.id);
+    useEditorStore.getState().removeMeta(initial.id);
   }
-
-  const changedFileChecks = restoredTabs
-    .map((tab, i) => {
-      const st = sessionTabs[i];
-      if (!tab || !st) return null;
-      return enqueueIfDirtySessionFileChanged(tab, st);
-    })
-    .filter((task): task is Promise<void> => task !== null);
-
-  if (
-    snapshot.theme === "light" ||
-    snapshot.theme === "dark" ||
-    snapshot.theme === "system"
-  ) {
-    useUiStore.getState().setTheme(snapshot.theme as ThemePreference);
-  }
-  useUiStore
-    .getState()
-    .setSidebarCollapsed(snapshot.sidebarCollapsed === true);
-  useUiStore
-    .getState()
-    .setSidebarWidth(snapshot.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH);
-
-  tabStore.replaceTabs(restoredTabs, activeTab?.id ?? null);
+  const active = live.find((tab) => tab.id === store.activeId) ?? selected ?? tabs[0];
+  restoreLayout(snapshot);
+  store.replaceTabs([...tabs, ...live], active?.id ?? null);
   startupMeasure("session-ui-restored", "start");
 
-  if (snapshot.explorerRoot) {
-    useExplorerStore
-      .getState()
-      .restoreExplorer(snapshot.explorerRoot, snapshot.expandedPaths);
+  // Inactive clean tabs load lazily on activation. EditorArea shares this
+  // in-flight read, including when React mounts the view during restoration.
+  const activeLoad = active?.filepath && !active.isDirty && !active.isNew
+    ? loadTabContentFromDisk(active)
+    : undefined;
+  const { explorerRoot, expandedPaths } = snapshot;
+  let explorer: Promise<void> | undefined;
+  if (explorerRoot && !useExplorerStore.getState().rootPath) {
+    useExplorerStore.getState().restoreExplorer(explorerRoot, expandedPaths);
     startupMeasure("explorer-state-restored", "start");
+    explorer = loadExplorerTree(explorerRoot, expandedPaths);
   }
-
-  if (awaitExplorerRootLoad && snapshot.explorerRoot) {
-    await loadExplorerRoot(snapshot.explorerRoot);
+  for (const tab of tabs) {
+    if (tab.isDirty) void checkDirtyFile(tab);
   }
-
-  await Promise.all(changedFileChecks);
-
-  restoreSessionInBackground(
-    restoredTabs,
-    sessionTabs,
-    activeTab?.id ?? null,
-    snapshot,
-  );
-
-  const loadActiveTab = async (): Promise<void> => {
-    if (!activeTab) return;
-    const activeIndex = restoredTabs.indexOf(activeTab);
-    const activeSession = sessionTabs[activeIndex];
-    if (activeSession && tabNeedsDiskLoad(activeTab, activeSession)) {
-      const ok = await loadTabContentFromDisk(activeTab);
-      if (!ok) {
-        tabStore.closeTab(activeTab.id);
-      }
-    }
-  };
-
-  if (awaitActiveTabLoad) {
-    await loadActiveTab();
-  } else {
-    void loadActiveTab();
-  }
+  if (options.awaitActiveTabLoad !== false) await activeLoad;
+  if (options.awaitExplorerRootLoad) await explorer;
 }

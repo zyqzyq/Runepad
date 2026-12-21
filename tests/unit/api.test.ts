@@ -57,19 +57,25 @@ describe("Tauri API wrappers", () => {
     });
   });
 
-  it("passes write_file encoding and line ending options", async () => {
-    invokeMock.mockResolvedValue(undefined);
+  it("passes the expected disk version and returns the committed version", async () => {
+    const disk = { fingerprint: "after", modifiedMs: 5000, byteLength: 5 };
+    invokeMock.mockResolvedValue(disk);
 
-    await writeFile("C:/work/a.txt", "hello", {
+    const result = await writeFile("C:/work/a.txt", "hello", {
       encoding: "GBK",
       lineEnding: "CRLF",
+      expectedFingerprint: "before",
+      expectedModifiedMs: 1000,
     });
+    expect(result).toEqual(disk);
 
     expect(invokeMock).toHaveBeenCalledWith("write_file", {
       path: "C:/work/a.txt",
       content: "hello",
       encoding: "GBK",
       lineEnding: "CRLF",
+      expectedFingerprint: "before",
+      expectedModifiedMs: 1000,
     });
   });
 
@@ -90,6 +96,7 @@ describe("Tauri API wrappers", () => {
       encoding: "UTF-8",
       lineEnding: "CRLF",
       modifiedMs: 1234,
+      fingerprint: "protected-file-version",
     };
     invokeMock.mockResolvedValueOnce(launch);
     invokeMock.mockResolvedValueOnce(undefined);
@@ -104,6 +111,7 @@ describe("Tauri API wrappers", () => {
       encoding: launch.encoding,
       lineEnding: launch.lineEnding,
       modifiedMs: launch.modifiedMs,
+      fingerprint: launch.fingerprint,
     });
   });
 

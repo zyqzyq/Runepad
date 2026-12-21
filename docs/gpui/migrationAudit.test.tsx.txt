@@ -1,0 +1,136 @@
+// Run only as a baseline diagnostic. Observed results are logged, not enforced.
+import { undoDepth } from "@codemirror/commands";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import * as files from "@/api/fileApi";
+import * as sessions from "@/api/sessionApi";
+import * as system from "@/api/systemApi";
+import { EditorArea } from "@/components/editor/EditorArea";
+import { useFileActions } from "@/hooks/useFileActions";
+import { useSessionRestore } from "@/hooks/useSessionRestore";
+import { buildSessionSnapshot } from "@/lib/buildSessionSnapshot";
+import { editorInstances } from "@/lib/editorInstances";
+import { handleChangedTabFromDisk } from "@/lib/fileChangeDecision";
+import { pendingInitialDocs } from "@/lib/pendingDocs";
+import { useEditorStore } from "@/stores/editorStore";
+import { useTabStore } from "@/stores/tabStore";
+import { makeTab, resetStores } from "../helpers/storeState";
+
+// jsdom has no range geometry. Only synchronous editor state is under test.
+if (!Range.prototype.getClientRects) {
+  Object.defineProperties(Range.prototype, {
+    getClientRects: { value: () => [] },
+    getBoundingClientRect: { value: () => new DOMRect() },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+async function mount(original?: string) {
+  const a = makeTab(original === undefined
+    ? { id: "A" }
+    : { id: "A", filename: "a.txt", filepath: "C:/a.txt", isNew: false });
+  resetStores([a, makeTab({id: "B"})]);
+  if (original !== undefined) pendingInitialDocs.set("A", original);
+  render(<EditorArea />);
+  await waitFor(() => expect(editorInstances.has("A")).toBe(true), { timeout: 5000 });
+  return editorInstances.get("A")!;
+}
+
+test.each(["new", "existing", "saved"])("switch tabs, %s", async (scenario) => {
+  const view = await mount(scenario === "new" ? undefined : "disk");
+  const { result } = renderHook(() => useFileActions());
+  const write = vi.spyOn(files, "writeFile").mockResolvedValue(undefined);
+  vi.spyOn(files, "getFileMetadata").mockResolvedValue({modifiedMs: 1});
+  act(() => view.dispatch({changes: {from: view.state.doc.length, insert: "草稿"}}));
+  expect(undoDepth(view.state)).toBe(1);
+  const before = view.state.doc.toString();
+  if (scenario === "saved") {
+    await act(async () => expect(await result.current.saveTabById("A")).toBe(true));
+    expect(write.mock.calls[0]?.[1]).toBe(before);
+  }
+  act(() => useTabStore.getState().setActiveTab("B"));
+  expect(editorInstances.has("B")).toBe(true);
+  const session = buildSessionSnapshot().tabs[0]!;
+  const canSaveBackground = scenario === "existing"
+    ? await result.current.saveTabById("A") : undefined;
+  act(() => useTabStore.getState().setActiveTab("A"));
+  const after = editorInstances.get("A")!.state;
+  console.info(JSON.stringify({scenario, before, after: after.doc.toString(),
+    undoDepth: undoDepth(after), dirty: session.isDirty, snapshot: session.content,
+    canSaveBackground}));
+});
+
+test("edit while save awaits IPC", async () => {
+  const view = await mount("disk");
+  const { result } = renderHook(() => useFileActions());
+  const write = vi.spyOn(files, "writeFile").mockResolvedValue(undefined);
+  vi.spyOn(files, "getFileMetadata").mockResolvedValue({modifiedMs: 1});
+  act(() => view.dispatch({changes: {from: 4, insert: "1"}}));
+  await act(async () => {
+    const saving = result.current.saveTabById("A");
+    view.dispatch({changes: {from: 5, insert: "2"}});
+    expect(await saving).toBe(true);
+  });
+  console.info(JSON.stringify({written: write.mock.calls[0]?.[1],
+    buffer: view.state.doc.toString(), dirty: useTabStore.getState().getActiveTab()?.isDirty}));
+});
+
+test("edit while reload awaits IPC", async () => {
+  const view = await mount("disk");
+  vi.spyOn(files, "readFile").mockResolvedValue({
+    content: "external", encoding: "UTF-8", lineEnding: "LF", modifiedMs: 2,
+  });
+  await act(async () => {
+    const reload = handleChangedTabFromDisk(useTabStore.getState().getActiveTab()!);
+    view.dispatch({changes: {from: 4, insert: "1"}});
+    expect(view.state.doc.toString()).toBe("disk1");
+    await reload;
+  });
+  console.info(JSON.stringify({reloaded: view.state.doc.toString(),
+    dirty: useTabStore.getState().getActiveTab()?.isDirty}));
+});
+
+test("snapshot scheduling on selection only", async () => {
+  const view = await mount("disk");
+  vi.spyOn(system, "getLaunchFiles").mockResolvedValue([]);
+  vi.spyOn(sessions, "loadSessionPreview").mockResolvedValue(null);
+  vi.spyOn(sessions, "loadSession").mockResolvedValue(null);
+  const save = vi.spyOn(sessions, "saveSession").mockResolvedValue(undefined);
+  vi.useFakeTimers({toFake: ["setTimeout", "clearTimeout"]});
+  renderHook(() => useSessionRestore());
+  await act(async () => vi.advanceTimersByTimeAsync(3000).then(() => {}));
+  expect(save.mock.calls.length).toBe(0);
+  view.dispatch({selection: {anchor: 1}});
+  await vi.advanceTimersByTimeAsync(499);
+  const at499 = save.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(1);
+  console.info(JSON.stringify({at499, at500: save.mock.calls.length}));
+});
+
+test.each([1, 5, 10])("selection-only transaction, %i MiB", async (mib) => {
+  const line = "Runepad 0123456789 abcdef ".padEnd(63) + "\n";
+  const view = await mount(line.repeat(mib * 16384));
+  const doc = view.state.doc;
+  const wordCount = () => useEditorStore.getState().getMeta("A").wordCount;
+  expect(doc.length).toBe(mib * 1048576);
+  expect(wordCount()).toBe(mib * 16384 * 3);
+  const move = (anchor: number) => view.dispatch({selection: {anchor}});
+  for (let i = 1; i <= 4; i++) move(i);
+  const times: number[] = [];
+  for (let i = 5; i < 36; i++) {
+    const start = performance.now();
+    move(i);
+    times.push(performance.now() - start);
+    expect(view.state.doc).toBe(doc);
+    expect(wordCount()).toBe(mib * 16384 * 3);
+  }
+  // Count separately. A spy retains full return values, affecting GC.
+  const stringify = vi.spyOn(doc, "toString");
+  for (let i = 36; i < 46; i++) move(i);
+  console.info(JSON.stringify({mib, sampledMoves: times.length, trackedMoves: 10,
+    fullReads: stringify.mock.calls.length, medianMs: times.sort((a,b) => a-b)[15]}));
+}, 30000);

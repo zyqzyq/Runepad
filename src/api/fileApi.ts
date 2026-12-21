@@ -9,6 +9,14 @@ export interface ReadFileResponse {
   encoding: string;
   lineEnding: LineEnding;
   modifiedMs: number;
+  fingerprint?: string;
+  byteLength?: number;
+}
+
+export interface WriteFileResponse {
+  modifiedMs: number;
+  fingerprint: string;
+  byteLength: number;
 }
 
 export interface FileMetadataResponse {
@@ -26,18 +34,11 @@ export function isFilePermissionDenied(error: unknown): boolean {
 }
 
 export async function readFile(path: string): Promise<ReadFileResponse> {
-  const result = await invoke<{
-    content: string;
-    encoding: string;
-    lineEnding: string;
-    modifiedMs: number;
-  }>("read_file", { path });
+  const result = await invoke<ReadFileResponse>("read_file", { path });
 
   return {
-    content: result.content,
-    encoding: result.encoding,
+    ...result,
     lineEnding: result.lineEnding === "CRLF" ? "CRLF" : "LF",
-    modifiedMs: result.modifiedMs,
   };
 }
 
@@ -50,13 +51,20 @@ export async function getFileMetadata(
 export async function writeFile(
   path: string,
   content: string,
-  options?: { encoding?: string; lineEnding?: LineEnding },
-): Promise<void> {
-  await invoke("write_file", {
+  options?: {
+    encoding?: string;
+    lineEnding?: LineEnding;
+    expectedFingerprint?: string;
+    expectedModifiedMs?: number;
+  },
+): Promise<WriteFileResponse> {
+  return invoke<WriteFileResponse>("write_file", {
     path,
     content,
     encoding: options?.encoding ?? "UTF-8",
     lineEnding: options?.lineEnding,
+    expectedFingerprint: options?.expectedFingerprint,
+    expectedModifiedMs: options?.expectedModifiedMs,
   });
 }
 

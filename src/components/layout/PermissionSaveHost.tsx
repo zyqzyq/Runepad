@@ -22,7 +22,7 @@ export function PermissionSaveHost(): JSX.Element {
   const tabs = useTabStore((state) => state.tabs);
   const locale = useSettingsStore((state) => state.locale);
   const { t } = useI18n();
-  const { forceCloseTab } = useCloseTab();
+  const { closeTransferredTab } = useCloseTab();
   const { reopenTabAsAdministrator } = useFileActions();
   const [launching, setLaunching] = useState(false);
   const tab = request
@@ -41,9 +41,9 @@ export function PermissionSaveHost(): JSX.Element {
         request.tabId,
         request.path,
       );
-      if (!opened) return;
+      if (!opened || usePermissionSaveStore.getState().request !== request) return;
       clearRequest();
-      forceCloseTab(request.tabId);
+      closeTransferredTab(request.tabId);
       toast.success(
         t("toast.elevatedOpened", { filename: tab?.filename ?? "" }),
       );

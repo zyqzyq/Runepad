@@ -5,9 +5,11 @@ import { resetStores, makeTab } from "../helpers/storeState";
 import { buildSessionSnapshot } from "@/lib/buildSessionSnapshot";
 import { collectWatchTargets } from "@/lib/collectWatchTargets";
 import {
-  destroyEditorInstance,
+  attachDocument,
+  detachDocument,
   disposeTabEditor,
   editorInstances,
+  getDocumentText,
 } from "@/lib/editorInstances";
 import { pendingInitialDocs } from "@/lib/pendingDocs";
 import { restoreSession } from "@/lib/restoreSession";
@@ -19,6 +21,7 @@ import type { SessionSnapshot } from "@/types/session";
 function fakeEditorView(content: string): EditorView {
   return {
     state: EditorState.create({ doc: content }),
+    destroy: () => {},
   } as unknown as EditorView;
 }
 
@@ -100,24 +103,26 @@ describe("session and watch helpers", () => {
 
   it("preserves editor text across remounts but clears it on tab disposal", () => {
     const destroy = vi.fn();
-    editorInstances.set("tab-a", {
-      state: EditorState.create({ doc: "latest editor text" }),
-      destroy,
-    } as unknown as EditorView);
     pendingInitialDocs.set("tab-a", "stale initial text");
-
-    destroyEditorInstance("tab-a");
+    const view = attachDocument("tab-a", () => ({
+      state: EditorState.create({ doc: "latest editor text" }),
+      scrollSnapshot: vi.fn(),
+      destroy,
+    } as unknown as EditorView), vi.fn());
+    detachDocument("tab-a", view);
 
     expect(destroy).toHaveBeenCalledOnce();
     expect(editorInstances.has("tab-a")).toBe(false);
-    expect(pendingInitialDocs.get("tab-a")).toBe("latest editor text");
+    expect(pendingInitialDocs.has("tab-a")).toBe(false);
+    expect(buildSessionSnapshot().tabs[0]?.content).toBe("latest editor text");
 
     disposeTabEditor("tab-a");
 
-    expect(pendingInitialDocs.has("tab-a")).toBe(false);
+    expect(getDocumentText("tab-a")).toBeUndefined();
   });
 
   it("restores tabs, active tab, explorer, theme, and cached content", async () => {
+    resetStores();
     const snapshot: SessionSnapshot = {
       version: 2,
       activeIndex: 1,
@@ -174,6 +179,7 @@ describe("session and watch helpers", () => {
   });
 
   it("restores session UI state even when no tabs were saved", async () => {
+    resetStores();
     const snapshot: SessionSnapshot = {
       version: 2,
       activeIndex: 0,

@@ -24,6 +24,7 @@ pub struct ElevatedDraft {
     pub encoding: String,
     pub line_ending: String,
     pub modified_ms: Option<u64>,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Default)]
@@ -233,6 +234,7 @@ pub async fn launch_elevated_editor(
     encoding: String,
     line_ending: String,
     modified_ms: Option<u64>,
+    fingerprint: Option<String>,
 ) -> Result<(), String> {
     if app.state::<ElevatedModeState>().allowed_path()?.is_some() {
         return Err("The editor is already running with administrator permission.".to_string());
@@ -248,6 +250,7 @@ pub async fn launch_elevated_editor(
         encoding,
         line_ending,
         modified_ms,
+        fingerprint,
     };
     let dir = expected_handoff_dir(&app)?;
     tokio::fs::create_dir_all(&dir)

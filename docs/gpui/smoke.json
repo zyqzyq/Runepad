@@ -1,0 +1,13 @@
+{
+  "preedit": true,
+  "commit": true,
+  "backgroundDraft": true,
+  "switch": true,
+  "undo": true,
+  "redo": true,
+  "replace": true,
+  "twoDirty": true,
+  "flush": true,
+  "snapshot": true,
+  "fold": true
+}

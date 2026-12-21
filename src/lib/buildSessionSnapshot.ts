@@ -1,7 +1,7 @@
 // Runepad | Module: buildSessionSnapshot | Depends on: editorInstances, stores
 
-import { editorInstances } from "@/lib/editorInstances";
-import { pendingInitialDocs } from "@/lib/pendingDocs";
+import { getT } from "@/i18n";
+import { getDocumentText } from "@/lib/editorInstances";
 import { useExplorerStore } from "@/stores/explorerStore";
 import { useTabStore } from "@/stores/tabStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -24,11 +24,15 @@ function tabNeedsContent(tab: Tab): boolean {
 
 function tabToSessionTab(tab: Tab): SessionTab {
   const needsContent = tabNeedsContent(tab);
-  const content = needsContent
-    ? (editorInstances.get(tab.id)?.state.doc.toString() ??
-      pendingInitialDocs.get(tab.id) ??
-      "")
-    : undefined;
+  let content = needsContent ? getDocumentText(tab.id) : undefined;
+  if (needsContent && content === undefined) {
+    // A pristine untitled tab may never have mounted. A missing draft is
+    // different from an intentionally emptied document and must block the write.
+    if (!tab.isNew || tab.isDirty) {
+      throw new Error(getT()("toast.sessionMissingDraft", { filename: tab.filename }));
+    }
+    content = "";
+  }
 
   return {
     filepath: tab.filepath,
@@ -40,6 +44,8 @@ function tabToSessionTab(tab: Tab): SessionTab {
     content,
     isDirty: tab.isDirty,
     diskModifiedMs: tab.diskModifiedMs,
+    diskFingerprint: tab.diskFingerprint,
+    byteLength: tab.byteLength,
   };
 }
 

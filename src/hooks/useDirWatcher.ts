@@ -17,6 +17,7 @@ import { useExplorerStore } from "@/stores/explorerStore";
 import { useTabStore } from "@/stores/tabStore";
 
 const DEBOUNCE_MS = 300;
+const MAX_BATCH_MS = 1000;
 
 interface PendingChange {
   path: string;
@@ -28,7 +29,7 @@ function isReloadKind(kind: DirChangedKind): boolean {
 }
 
 export function useDirWatcher(): void {
-  const pendingChanges = useRef<PendingChange[]>([]);
+  const pendingChanges = useRef(new Map<string, PendingChange>());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const syncWatches = async (): Promise<void> => {
@@ -58,6 +59,7 @@ export function useDirWatcher(): void {
     });
 
     const unsubTabs = useTabStore.subscribe((state, prev) => {
+      if (state.tabs === prev.tabs) return;
       const prevPaths = prev.tabs
         .map((t) => t.filepath)
         .filter(Boolean)
@@ -80,6 +82,8 @@ export function useDirWatcher(): void {
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let active = true;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
 
     const reloadMatchingTabs = async (
       eventPath: string,
@@ -98,69 +102,80 @@ export function useDirWatcher(): void {
     };
 
     const flush = async (): Promise<void> => {
-      const changes = [...pendingChanges.current];
-      pendingChanges.current = [];
+      if (timerRef.current) clearTimeout(timerRef.current);
+      clearTimeout(deadline);
+      deadline = undefined;
+      const changes = [...pendingChanges.current.values()];
+      pendingChanges.current.clear();
       timerRef.current = null;
 
-      const { rootPath, expandedPaths, setChildren } =
+      const { rootPath, expandedPaths, childrenByPath, setChildren } =
         useExplorerStore.getState();
 
       const dirsToRefresh = new Set<string>();
-
-      for (const { path: eventPath } of changes) {
-        const normalized = normalizePath(eventPath);
-        const parent = parentDir(normalized);
-
-        if (rootPath) {
-          const rootNorm = normalizePath(rootPath);
-          if (
-            normalized === rootNorm ||
-            parent === rootNorm ||
-            parent.startsWith(`${rootNorm}/`) ||
-            expandedPaths[parent] ||
-            expandedPaths[normalized]
-          ) {
-            if (expandedPaths[normalized] || normalized === rootNorm) {
-              dirsToRefresh.add(normalized);
-            } else {
-              dirsToRefresh.add(parent);
-            }
-          }
+      if (rootPath) {
+        // Compare normalized paths but preserve the exact keys used by the
+        // file tree, including cached folders that are currently collapsed.
+        const directories = new Map<string, string>();
+        for (const dir of [...Object.keys(childrenByPath), ...Object.keys(expandedPaths), rootPath]) {
+          directories.set(normalizePath(dir), dir);
+        }
+        for (const { path, kind } of changes) {
+          const key = normalizePath(path);
+          const parent = directories.get(parentDir(key));
+          const directory = directories.get(key);
+          if (parent) dirsToRefresh.add(parent);
+          if (directory && kind !== "remove") dirsToRefresh.add(directory);
         }
       }
 
       for (const dir of dirsToRefresh) {
         try {
           const entries = await readDir(dir);
-          setChildren(dir, entries);
+          if (active && useExplorerStore.getState().rootPath === rootPath) setChildren(dir, entries);
         } catch {
           // Directory may have been removed
         }
       }
 
       for (const { path, kind } of changes) {
+        if (!active) return;
         await reloadMatchingTabs(path, kind);
       }
     };
 
     const schedule = (payload: DirChangedEvent): void => {
-      pendingChanges.current.push({ path: payload.path, kind: payload.kind });
+      // The same update may be reported by both file and directory watches.
+      if (!active) return;
+      pendingChanges.current.set(normalizePath(payload.path), payload);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => {
         void flush();
       }, DEBOUNCE_MS);
+      deadline ??= setTimeout(() => { void flush(); }, MAX_BATCH_MS);
     };
 
     const setupListener = async (): Promise<void> => {
-      unlisten = await listen<DirChangedEvent>("dir-changed", (event) => {
-        schedule(event.payload);
-      });
+      try {
+        const dispose = await listen<DirChangedEvent>("dir-changed", (event) => {
+          schedule(event.payload);
+        });
+        if (active) unlisten = dispose;
+        else dispose();
+      } catch (e) {
+        if (active) toast.error(getT()("toast.fileWatchFailed", {
+          message: e instanceof Error ? e.message : String(e),
+        }));
+      }
     };
 
     void setupListener();
 
     return () => {
+      active = false;
       if (timerRef.current) clearTimeout(timerRef.current);
+      clearTimeout(deadline);
+      pendingChanges.current.clear();
       unlisten?.();
     };
   }, []);

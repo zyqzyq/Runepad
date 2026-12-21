@@ -200,8 +200,8 @@ export function TabBar(): JSX.Element {
     });
   };
 
-  const closeTabsByIds = (ids: string[]): void => {
-    requestCloseTabs(ids);
+  const closeRange = (start: number, end?: number): void => {
+    requestCloseTabs(tabs.slice(start, end).map((item) => item.id));
   };
 
   const savedTabIds = tabs
@@ -232,9 +232,6 @@ export function TabBar(): JSX.Element {
             dropIndex === index &&
             dragFromIndex !== null &&
             dragFromIndex !== index;
-          const leftTabIds = tabs.slice(0, index).map((item) => item.id);
-          const rightTabIds = tabs.slice(index + 1).map((item) => item.id);
-          const allTabIds = tabs.map((item) => item.id);
           return (
             <ContextMenu key={tab.id}>
               <ContextMenuTrigger
@@ -287,24 +284,24 @@ export function TabBar(): JSX.Element {
                 </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem
-                  disabled={leftTabIds.length === 0}
-                  onClick={() => closeTabsByIds(leftTabIds)}
+                  disabled={index === 0}
+                  onClick={() => closeRange(0, index)}
                 >
                   {t("tab.closeLeft")}
                 </ContextMenuItem>
                 <ContextMenuItem
-                  disabled={rightTabIds.length === 0}
-                  onClick={() => closeTabsByIds(rightTabIds)}
+                  disabled={index === tabs.length - 1}
+                  onClick={() => closeRange(index + 1)}
                 >
                   {t("tab.closeRight")}
                 </ContextMenuItem>
                 <ContextMenuItem
                   disabled={savedTabIds.length === 0}
-                  onClick={() => closeTabsByIds(savedTabIds)}
+                  onClick={() => requestCloseTabs(savedTabIds)}
                 >
                   {t("tab.closeSaved")}
                 </ContextMenuItem>
-                <ContextMenuItem onClick={() => closeTabsByIds(allTabIds)}>
+                <ContextMenuItem onClick={() => closeRange(0)}>
                   {t("tab.closeAll")}
                 </ContextMenuItem>
               </ContextMenuContent>

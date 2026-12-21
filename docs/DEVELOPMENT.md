@@ -67,8 +67,9 @@ Windows exe 使用 `src-tauri/windows/app.manifest.xml` 声明 `asInvoker`，避
 | 类型 | 命令 / 方式 |
 |------|-------------|
 | TS 类型 | `pnpm tsc --noEmit` |
+| 测试类型 | `pnpm exec tsc --noEmit -p tsconfig.test.json` |
 | 前端单测 | `pnpm test:run` |
-| 浏览器 E2E（mock Tauri IPC） | `pnpm e2e` |
+| 浏览器 E2E（mock Tauri IPC） | `pnpm e2e`。可在 PowerShell 先设 `$env:PLAYWRIGHT_CHANNEL='chrome'` 使用本机 Chrome |
 | Rust 单测 | `cd src-tauri && cargo test` |
 | Rust 检查 | `cd src-tauri && cargo check && cargo clippy` |
 | MSIX 脚本 | 需要传 PowerShell 参数时直接调用 `scripts/windows/pack-msix.ps1`；`pnpm run pack:msix` 走默认参数 |
@@ -77,3 +78,5 @@ Windows exe 使用 `src-tauri/windows/app.manifest.xml` 声明 `asInvoker`，避
 | 右键菜单 | NSIS 安装后检查文件右键 `Open with Runepad`；MSIX 安装/升级后重启 `explorer.exe` |
 
 核心新建/编辑/脏关闭、打开去重、保存 IPC 参数、会话快照/恢复、目录监听目标、编码/换行读写应优先由自动化测试覆盖；人工只补真实桌面集成能力。
+
+参见 [Tauri 文档安全回归与性能复测](TAURI_SAFETY.md)。早期 GPUI 对照实验中的 `-DeferWordCount` 只适用于旧版 `b3ad830`，修复后的版本使用增量统计。

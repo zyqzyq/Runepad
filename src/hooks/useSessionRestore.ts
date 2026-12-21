@@ -1,23 +1,26 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
-import { getT, toastErrorMessage } from "@/i18n";
-import {
-  getElevatedLaunch,
-  getLaunchFiles,
-  listenOpenFiles,
-} from "@/api/systemApi";
-import { loadSession, loadSessionPreview, saveSession } from "@/api/sessionApi";
-import { finishWindowClose } from "@/api/windowApi";
+import { formatErrorMessage, getT, toastErrorMessage } from "@/i18n";
+import { getElevatedLaunch, getLaunchFiles, listenOpenFiles } from "@/api/systemApi";
+import { loadSession, loadSessionPreview } from "@/api/sessionApi";
+import { confirmCloseWithoutSession, finishWindowClose } from "@/api/windowApi";
+import { useCloseTab } from "@/hooks/useCloseTab";
 import { syncFileWatchesNow } from "@/hooks/useDirWatcher";
-import { buildSessionSnapshot } from "@/lib/buildSessionSnapshot";
-import { disposeTabEditor } from "@/lib/editorInstances";
+import {
+  disposeTabEditor,
+  getDocumentRevision,
+  subscribeDocumentChanges,
+} from "@/lib/editorInstances";
 import { basename, languageFromFilename } from "@/lib/languageFromFilename";
 import { openFileInTab } from "@/lib/openFileInTab";
-import { persistSessionSnapshot } from "@/lib/persistSession";
-import { restoreSession } from "@/lib/restoreSession";
+import {
+  isSessionBusy,
+  persistSessionSnapshot,
+  SessionBusyError,
+} from "@/lib/persistSession";
+import { isPristineScratch, restoreLayout, restoreSession } from "@/lib/restoreSession";
 import { startupMark, startupMeasure } from "@/lib/startupPerf";
-import { readCurrentWindowState } from "@/lib/windowState";
 import { useEditorStore } from "@/stores/editorStore";
 import { useExplorerStore } from "@/stores/explorerStore";
 import { useRuntimeStore } from "@/stores/runtimeStore";
@@ -26,262 +29,255 @@ import { useUiStore } from "@/stores/uiStore";
 
 const SAVE_DEBOUNCE_MS = 2000;
 const DIRTY_SAVE_DEBOUNCE_MS = 500;
+const MAX_SAVE_WAIT_MS = 5000;
 const WINDOW_CLOSING_EVENT = "runepad://window-closing";
 
-function waitForNextPaint(): Promise<void> {
-  return new Promise((resolve) => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => resolve());
-    });
-  });
-}
-
-function getDebounceMs(): number {
-  const hasDirty = useTabStore.getState().tabs.some((t) => t.isDirty);
-  return hasDirty ? DIRTY_SAVE_DEBOUNCE_MS : SAVE_DEBOUNCE_MS;
-}
-
 async function openLaunchFiles(paths: string[]): Promise<void> {
-  const initialTabs = useTabStore.getState().tabs;
-  const replaceInitialTab =
-    initialTabs.length === 1 &&
-    initialTabs[0]?.isNew === true &&
-    initialTabs[0].filepath === null &&
-    !initialTabs[0].isDirty;
-  const initialTabId = replaceInitialTab ? initialTabs[0]?.id : null;
-  let openedAny = false;
-
+  const { tabs } = useTabStore.getState();
+  const initial = tabs.length === 1 && isPristineScratch(tabs[0]!) ? tabs[0] : null;
+  const revision = initial && getDocumentRevision(initial.id);
+  let opened = false;
   for (const path of paths) {
     try {
       await openFileInTab(path);
-      openedAny = true;
+      opened = true;
     } catch (e) {
       toast.error(toastErrorMessage(e));
     }
   }
+  if (!opened || !initial) return;
 
-  if (openedAny && initialTabId) {
-    disposeTabEditor(initialTabId);
-    useEditorStore.getState().removeMeta(initialTabId);
-    useTabStore.getState().closeTab(initialTabId);
-  }
+  // The user could have typed, saved, or closed the blank tab during readFile.
+  const current = useTabStore.getState().tabs.find((t) => t.id === initial.id);
+  if (!current || getDocumentRevision(current.id) !== revision || !isPristineScratch(current)) return;
+  disposeTabEditor(initial.id);
+  useEditorStore.getState().removeMeta(initial.id);
+  useTabStore.getState().closeTab(initial.id);
 }
 
 export function useSessionRestore(): void {
-  const restoreStarted = useRef(false);
   const restoreDone = useRef(false);
-  const elevatedMode = useRef(false);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const queuedOpenPaths = useRef<string[]>([]);
-
-  const persistSession = async (): Promise<void> => {
-    if (!restoreDone.current || elevatedMode.current) return;
-    try {
-      await persistSessionSnapshot();
-    } catch (e) {
-      toast.error(toastErrorMessage(e));
-    }
-  };
-
-  const scheduleSave = (delayMs?: number): void => {
-    if (!restoreDone.current || elevatedMode.current) return;
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    const delay = delayMs ?? getDebounceMs();
-    saveTimer.current = setTimeout(() => {
-      saveTimer.current = null;
-      void persistSession();
-    }, delay);
-  };
-
-  const flushSessionBeforeClose = async (): Promise<void> => {
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-    }
-
-    if (!restoreDone.current || elevatedMode.current) return;
-
-    try {
-      const windowState = await readCurrentWindowState();
-      const snapshot = buildSessionSnapshot({ windowState });
-      await saveSession(snapshot);
-    } catch {
-      // Do not block window close on snapshot build failure
-    }
-  };
+  const { requestCloseTab } = useCloseTab();
 
   useEffect(() => {
-    if (restoreStarted.current) return;
-    restoreStarted.current = true;
+    let active = true;
+    let elevated = false;
+    let blocked = false;
+    let closing = false;
+    let generation = 0;
+    let editedAtStartup = false;
+    let saveTimer: ReturnType<typeof setTimeout> | undefined;
+    let saveDeadline: ReturnType<typeof setTimeout> | undefined;
+    const queuedPaths: string[] = [];
 
-    const run = async (): Promise<void> => {
-      let restoredPreview = false;
+    const cancelTimers = (): void => {
+      clearTimeout(saveTimer);
+      clearTimeout(saveDeadline);
+      saveTimer = undefined;
+      saveDeadline = undefined;
+    };
+    const showSaveError = (error: unknown): void => {
+      toast.error(getT()("toast.sessionSaveFailed", { message: formatErrorMessage(error) }));
+    };
+    const persist = (): void => {
+      cancelTimers();
+      if (!active || !restoreDone.current || elevated || blocked || closing) return;
+      void persistSessionSnapshot().catch((e: unknown) => {
+        if (!(e instanceof SessionBusyError)) showSaveError(e);
+        else if (active && !closing) saveDeadline ??= setTimeout(persist, DIRTY_SAVE_DEBOUNCE_MS);
+      });
+    };
+    const changed = (text = false): void => {
+      generation++;
+      if (!restoreDone.current) {
+        editedAtStartup ||= text;
+        return;
+      }
+      if (elevated || blocked || closing) return;
+      clearTimeout(saveTimer);
+      const dirty = text || useTabStore.getState().tabs.some((t) => t.isDirty);
+      saveTimer = setTimeout(persist, dirty ? DIRTY_SAVE_DEBOUNCE_MS : SAVE_DEBOUNCE_MS);
+      // Continued typing should not postpone a recovery checkpoint forever.
+      saveDeadline ??= setTimeout(persist, MAX_SAVE_WAIT_MS);
+    };
+
+    const restore = async (): Promise<void> => {
+      let launch: Promise<string[]> | undefined;
       try {
-        const elevatedLaunch = await getElevatedLaunch();
-        if (elevatedLaunch) {
-          elevatedMode.current = true;
-          useRuntimeStore
-            .getState()
-            .setElevatedTargetPath(elevatedLaunch.path);
+        const draft = await getElevatedLaunch();
+        if (!active) return;
+        if (draft) {
+          elevated = true;
+          useRuntimeStore.getState().setElevatedTargetPath(draft.path);
           useExplorerStore.getState().closeRoot();
-          const filename = basename(elevatedLaunch.path);
+          const filename = basename(draft.path);
           await restoreSession({
             version: 2,
             activeIndex: 0,
-            tabs: [
-              {
-                filepath: elevatedLaunch.path,
-                filename,
-                isNew: false,
-                encoding: elevatedLaunch.encoding,
-                lineEnding: elevatedLaunch.lineEnding,
-                language: languageFromFilename(filename),
-                content: elevatedLaunch.content,
-                isDirty: true,
-                diskModifiedMs: elevatedLaunch.modifiedMs,
-              },
-            ],
+            tabs: [{
+              filepath: draft.path,
+              filename,
+              isNew: false,
+              encoding: draft.encoding,
+              lineEnding: draft.lineEnding,
+              language: languageFromFilename(filename),
+              content: draft.content,
+              isDirty: true,
+              diskModifiedMs: draft.modifiedMs,
+              diskFingerprint: draft.fingerprint,
+            }],
             explorerRoot: null,
             expandedPaths: [],
             theme: null,
           });
+          if (active) restoreDone.current = true;
           return;
         }
-
-        const launchFiles = await getLaunchFiles();
-
+        launch = getLaunchFiles().catch((e: unknown) => {
+          toast.error(toastErrorMessage(e));
+          return [];
+        });
         startupMark("session-preview-load-start");
-        const preview = await loadSessionPreview();
+        // A broken preview is recoverable if the authoritative snapshot loads.
+        let previewError: unknown;
+        const preview = await loadSessionPreview().catch((e: unknown) => {
+          previewError = e;
+          return null;
+        });
+        if (!active) return;
         startupMeasure("session-preview-load", "session-preview-load-start");
-        if (preview) {
-          await restoreSession(preview, {
-            awaitActiveTabLoad: true,
-            awaitExplorerRootLoad: true,
-          });
-          restoredPreview = true;
-          syncFileWatchesNow();
-          await waitForNextPaint();
-        } else if (useTabStore.getState().tabs.length === 0) {
-          useTabStore.getState().addNewTab();
-        }
+        if (preview) restoreLayout(preview);
 
         startupMark("session-load-start");
         const snapshot = await loadSession();
+        if (!active) return;
         startupMeasure("session-load", "session-load-start");
         if (snapshot) {
-          await restoreSession(snapshot, {
-            awaitActiveTabLoad: !restoredPreview,
-            reuseExistingTabIds: restoredPreview,
-          });
-          syncFileWatchesNow();
-        } else if (!restoredPreview && useTabStore.getState().tabs.length === 0) {
-          useTabStore.getState().addNewTab();
-        }
-
-        if (launchFiles.length > 0) {
-          await openLaunchFiles(launchFiles);
-          syncFileWatchesNow();
+          await restoreSession(snapshot, { awaitActiveTabLoad: false });
+        } else if (preview || previewError) {
+          // Never promote metadata without content to a valid empty session.
+          throw previewError ?? new Error(getT()("toast.sessionRestoreBlocked"));
         }
       } catch (e) {
-        toast.error(
-          getT()("toast.sessionRestoreFailed", {
-            message: e instanceof Error ? e.message : String(e),
-          }),
-        );
-      } finally {
-        restoreDone.current = true;
-        if (queuedOpenPaths.current.length > 0) {
-          const paths = queuedOpenPaths.current;
-          queuedOpenPaths.current = [];
-          await openLaunchFiles(paths);
-          syncFileWatchesNow();
+        if (!active) return;
+        blocked = true;
+        const message = formatErrorMessage(e);
+        const warning = getT()("toast.sessionRestoreBlocked");
+        toast.error(warning, { description: message === warning ? undefined : message });
+      }
+
+      if (!active) return;
+      if (!useTabStore.getState().tabs.length) useTabStore.getState().addNewTab();
+      // A slow or unreachable file must not hold up checkpoints or window close.
+      restoreDone.current = true;
+      if (elevated) return;
+      syncFileWatchesNow();
+      if (editedAtStartup) changed(true);
+      if (queuedPaths.length) void openLaunchFiles(queuedPaths.splice(0)).catch(reportError);
+      const paths = await launch;
+      if (!active) return;
+      if (paths?.length) await openLaunchFiles(paths);
+      startupMeasure("launch-files-opened");
+    };
+
+    const close = async (): Promise<void> => {
+      if (!active || closing) return;
+      if (!restoreDone.current || isSessionBusy()) {
+        toast.error(getT()("toast.sessionCloseBusy"));
+        return;
+      }
+      // The isolated editor has no recovery session. Confirm unsaved changes
+      // through the same guard used when closing its single tab.
+      if (elevated) {
+        const { activeId } = useTabStore.getState();
+        if (activeId) requestCloseTab(activeId);
+        return;
+      }
+      const hasDraft = () => useTabStore.getState().tabs.some((t) => t.isDirty);
+      if (blocked && hasDraft()) {
+        toast.error(getT()("toast.sessionRestoreBlocked"));
+        return;
+      }
+
+      closing = true;
+      cancelTimers();
+      const before = generation;
+      const wasInert = document.body.inert;
+      try {
+        if (!blocked) {
+          try {
+            await persistSessionSnapshot({ includeWindowState: true });
+          } catch (e) {
+            if (!active) return;
+            if (e instanceof SessionBusyError || hasDraft() || generation !== before || isSessionBusy()) {
+              throw e;
+            }
+            const confirmed = await confirmCloseWithoutSession(
+              getT()("dialog.closeWithoutSession", { message: formatErrorMessage(e) }),
+            );
+            if (!confirmed || hasDraft()) return;
+          }
         }
+        if (!active) return;
+        // Committing the snapshot may have taken a while. Block input only for
+        // the final handoff, then re-check in case losing focus ended an IME edit.
+        document.body.inert = true;
+        if (generation !== before || isSessionBusy()) {
+          toast.error(getT()("toast.sessionCloseBusy"));
+          return;
+        }
+        await finishWindowClose();
+      } catch (e) {
+        if (e instanceof SessionBusyError) {
+          toast.error(getT()("toast.sessionCloseBusy"));
+          changed(true);
+        } else {
+          showSaveError(e);
+        }
+      } finally {
+        document.body.inert = wasInert;
+        closing = false;
+        if (active && generation !== before) changed(true);
       }
     };
-
-    void run();
-  }, []);
-
-  useEffect(() => {
-    let unlistenOpenFiles: (() => void) | undefined;
-    let active = true;
-
-    void listenOpenFiles((paths) => {
-      if (!restoreDone.current) {
-        queuedOpenPaths.current.push(...paths);
-        return;
-      }
-
-      void openLaunchFiles(paths).then(syncFileWatchesNow);
-    }).then((unlisten) => {
-      if (!active) {
-        unlisten();
-        return;
-      }
-      unlistenOpenFiles = unlisten;
-    });
-
-    return () => {
-      active = false;
-      unlistenOpenFiles?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    let unlistenClosing: (() => void) | undefined;
-    let active = true;
-
-    // Window X is handled in Rust (CloseRequested -> emit). JS onCloseRequested
-    // + destroy() is unreliable in dev; finish_window_close uses Rust destroy().
-    void listen(WINDOW_CLOSING_EVENT, () => {
-      void (async () => {
-        await flushSessionBeforeClose();
-        await finishWindowClose().catch(() => {
-          // Ignore; ExitRequested may still flush session cache
-        });
-      })();
-    }).then((unlisten) => {
-      if (!active) {
-        unlisten();
-        return;
-      }
-      unlistenClosing = unlisten;
-    });
-
-    const unsubTab = useTabStore.subscribe(() => scheduleSave());
-    const unsubEditor = useEditorStore.subscribe(() =>
-      scheduleSave(DIRTY_SAVE_DEBOUNCE_MS),
-    );
-    const unsubExplorer = useExplorerStore.subscribe(() =>
-      scheduleSave(SAVE_DEBOUNCE_MS),
-    );
-    const unsubUi = useUiStore.subscribe((state, prev) => {
-      if (
-        state.theme !== prev.theme ||
-        state.sidebarCollapsed !== prev.sidebarCollapsed ||
-        state.sidebarWidth !== prev.sidebarWidth
-      ) {
-        scheduleSave(SAVE_DEBOUNCE_MS);
-      }
-    });
 
     const onVisibility = (): void => {
-      if (document.visibilityState === "hidden") {
-        void persistSession();
-      }
+      if (document.visibilityState === "hidden" && saveDeadline !== undefined) persist();
     };
-
+    const unsubs = [
+      useTabStore.subscribe(() => changed()),
+      subscribeDocumentChanges(() => changed(true)),
+      useExplorerStore.subscribe((state, prev) => {
+        if (state.rootPath !== prev.rootPath || state.expandedPaths !== prev.expandedPaths) changed();
+      }),
+      useUiStore.subscribe((state, prev) => {
+        if (state.theme !== prev.theme || state.sidebarCollapsed !== prev.sidebarCollapsed ||
+            state.sidebarWidth !== prev.sidebarWidth) changed();
+      }),
+    ];
     document.addEventListener("visibilitychange", onVisibility);
+    const register = (unlisten: () => void): void => {
+      if (active) unsubs.push(unlisten);
+      else unlisten();
+    };
+    const reportError = (e: unknown): void => { toast.error(toastErrorMessage(e)); };
+    void listen(WINDOW_CLOSING_EVENT, () => { void close(); }).then(register, reportError);
+    void listenOpenFiles((paths) => {
+      if (!active || elevated || closing) return;
+      if (!restoreDone.current) queuedPaths.push(...paths);
+      else void openLaunchFiles(paths).then(syncFileWatchesNow, reportError);
+    }).then(register, reportError);
 
+    // StrictMode mounts the effect twice. Only the surviving mount starts IO.
+    void Promise.resolve().then(() => {
+      if (active) return restore();
+    }).catch(reportError);
     return () => {
       active = false;
-      unlistenClosing?.();
-      unsubTab();
-      unsubEditor();
-      unsubExplorer();
-      unsubUi();
+      restoreDone.current = false;
+      cancelTimers();
+      for (const unsub of unsubs) unsub();
       document.removeEventListener("visibilitychange", onVisibility);
-      if (saveTimer.current) clearTimeout(saveTimer.current);
     };
-  }, []);
+  }, [requestCloseTab]);
 }

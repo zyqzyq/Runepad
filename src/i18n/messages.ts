@@ -85,6 +85,21 @@ export type MessageKey =
   | "tab.scrollRight"
   | "status.lineCol"
   | "status.words"
+  | "status.largeFile"
+  | "editor.unavailable"
+  | "editor.retry"
+  | "toast.savedOversize"
+  | "toast.saveAsHint"
+  | "toast.fileBusy"
+  | "toast.destinationOpen"
+  | "toast.changedDuringSave"
+  | "toast.changedDuringHandoff"
+  | "toast.documentNotReady"
+  | "toast.sessionMissingDraft"
+  | "toast.sessionCloseBusy"
+  | "dialog.closeWithoutSession"
+  | "toast.sessionRestoreBlocked"
+  | "toast.sessionSaveFailed"
   | "explorer.emptyFolder"
   | "dialog.filter.textFiles"
   | "dialog.filter.allFiles"
@@ -181,7 +196,22 @@ const zhCN: Record<MessageKey, string> = {
   "tab.scrollLeft": "向左滚动标签",
   "tab.scrollRight": "向右滚动标签",
   "status.lineCol": "行 {line}，列 {col}",
-  "status.words": "{count} 字",
+  "status.words": "{count} 词",
+  "status.largeFile": "大文件 · 已停用语法高亮",
+  "editor.unavailable": "无法读取「{filename}」。请检查文件位置和权限。",
+  "editor.retry": "重新读取",
+  "toast.savedOversize": "文件已保存，大小超过 10 MiB，当前版本无法重新打开。",
+  "toast.saveAsHint": "如果磁盘上的文件已更改，可用 Ctrl+Shift+S 另存副本。",
+  "toast.fileBusy": "请先等待文件操作完成并确认输入法候选。",
+  "toast.destinationOpen": "该文件已在其他标签中打开，请选择其他路径。",
+  "toast.changedDuringSave": "已保存较早的版本，最新修改仍未保存。",
+  "toast.changedDuringHandoff": "管理员窗口已打开较早的版本，最新修改仍保留在当前标签中。",
+  "toast.documentNotReady": "正文尚未就绪，无法保存。",
+  "toast.sessionMissingDraft": "找不到「{filename}」的草稿，已停止覆盖会话。",
+  "toast.sessionCloseBusy": "正在恢复、保存或输入，或文档已更新，请稍后再次关闭窗口。",
+  "dialog.closeWithoutSession": "无法保存会话。{message}\n\n所有文档都已保存。仍要退出吗？下次启动可能恢复旧标签和旧草稿。",
+  "toast.sessionRestoreBlocked": "原会话读取失败，已暂停自动保存。请手动保存当前文件后关闭。",
+  "toast.sessionSaveFailed": "会话保存失败，请先保存文档或重试。{message}",
   "explorer.emptyFolder": "文件夹为空",
   "dialog.filter.textFiles": "文本文件",
   "dialog.filter.allFiles": "所有文件",
@@ -282,6 +312,21 @@ const enUS: Record<MessageKey, string> = {
   "tab.scrollRight": "Scroll tabs right",
   "status.lineCol": "Ln {line}, Col {col}",
   "status.words": "{count} words",
+  "status.largeFile": "Large file · Highlighting disabled",
+  "editor.unavailable": "Could not read “{filename}”. Check its location and permissions.",
+  "editor.retry": "Retry",
+  "toast.savedOversize": "File saved. This version cannot reopen files larger than 10 MiB.",
+  "toast.saveAsHint": "If the file changed on disk, use Ctrl+Shift+S to save a copy.",
+  "toast.fileBusy": "Wait for the file operation to finish and confirm any pending input.",
+  "toast.destinationOpen": "The file is open in another tab. Choose a different path.",
+  "toast.changedDuringSave": "An earlier version was saved. Newer edits are still unsaved.",
+  "toast.changedDuringHandoff": "The administrator window opened an earlier version. Your latest edits are still in this tab.",
+  "toast.documentNotReady": "The document is not ready to save.",
+  "toast.sessionMissingDraft": "Draft for “{filename}” is missing. Session writing has stopped.",
+  "toast.sessionCloseBusy": "Restore, save or input is pending, or a document changed. Try closing again.",
+  "dialog.closeWithoutSession": "Could not save the session. {message}\n\nAll documents are saved. Quit anyway? Older tabs and drafts may reappear on the next launch.",
+  "toast.sessionRestoreBlocked": "Recovery failed. Automatic session saving is paused. Save your files before closing.",
+  "toast.sessionSaveFailed": "Session save failed. Save your documents or retry. {message}",
   "explorer.emptyFolder": "Empty folder",
   "dialog.filter.textFiles": "Text files",
   "dialog.filter.allFiles": "All files",

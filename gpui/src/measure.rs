@@ -1,0 +1,199 @@
+//! Compiled only for the isolated benchmark binary. No event injection in normal builds.
+use super::*;
+use serde_json::json;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+struct Trial {
+    file: PathBuf,
+    report: serde_json::Value,
+    index: usize,
+    tabs: usize,
+    chars: usize,
+}
+
+pub(super) fn start(workspace: &Workspace, w: &mut Window, cx: &mut Cx) {
+    let (Some(file), Some(_)) = (
+        std::env::var_os("RUNEPAD_BENCH_RESULT"),
+        std::env::var_os("RUNEPAD_GPUI_HOME"),
+    ) else {
+        return;
+    };
+    if workspace.tabs.iter().any(|t| t.dirty) {
+        return;
+    }
+    let editor = &workspace.tabs[workspace.layout.active].editor;
+    let chars = editor.read(cx).text().len();
+    let tabs = workspace.tabs.len();
+    if std::env::var_os("RUNEPAD_GPUI_SMOKE").is_some()
+        && tabs == 1
+        && chars == 0
+        && workspace.tabs[0].doc.path.is_none()
+    {
+        cx.on_next_frame(w, move |s, w, cx| {
+            exercise(s, w, cx, file.into(), 0, json!({}))
+        });
+        return;
+    }
+    let mut trial = Trial {
+        file: file.into(),
+        index: 0,
+        tabs,
+        chars,
+        report: json!({"readyEpochMs":now(),"tabs":tabs,"chars":chars,
+            "focused":editor.focus_handle(cx).is_focused(w),
+            "editMs":[],"editFrameMs":[],"cursorMs":[],"cursorFrameMs":[],
+            "scrollMs":[],"scrollFrameMs":[],"switchMs":[],"switchFrameMs":[]}),
+    };
+    if tabs == 1 {
+        let t = Instant::now();
+        editor.update(cx, |s, cx| s.insert("x", w, cx));
+        trial.report["firstMs"] = json!(t.elapsed().as_secs_f64() * 1000.);
+        trial.report["firstEndEpochMs"] = json!(now());
+    }
+    cx.on_next_frame(w, move |s, w, cx| trial.step(s, w, cx));
+}
+
+impl Trial {
+    fn step(mut self, s: &mut Workspace, w: &mut Window, cx: &mut Cx) {
+        let editor = &s.tabs[s.layout.active].editor;
+        let i = self.index;
+        if self.tabs == 1
+            && (editor.read(cx).text().len() != self.chars + 1 + i.min(20)
+                || editor.read(cx).cursor() != if i < 20 { 1 + i } else { 21 - (i - 20).min(20) })
+        {
+            self.report["error"] = json!("Unexpected edit or cursor");
+            return self.finish();
+        }
+        if self.tabs > 1 && i == 20 || self.tabs == 1 && (i == 60 || i == 40 && self.chars == 0) {
+            self.report["scrollEnd"] = json!(-editor.read(cx).scroll_y_f64());
+            return self.finish();
+        }
+        let started = Instant::now();
+        let kind = if self.tabs > 1 {
+            s.step(true, w, cx);
+            "switch"
+        } else if i < 20 {
+            editor.update(cx, |state, cx| state.insert("x", w, cx));
+            "edit"
+        } else if i < 40 {
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(0, (40 - i) as u32), w, cx)
+            });
+            "cursor"
+        } else {
+            let page = f32::from(w.viewport_size().height) - 106.;
+            editor.update(cx, |state, cx| state.scroll_by_y_f64(-f64::from(page), cx));
+            "scroll"
+        };
+        let elapsed = started.elapsed().as_secs_f64() * 1000.;
+        self.report[format!("{kind}Ms")]
+            .as_array_mut()
+            .expect("measurement array")
+            .push(json!(elapsed));
+        self.index += 1;
+        cx.on_next_frame(w, move |s, w, cx| {
+            let delta = started.elapsed().as_secs_f64() * 1000.;
+            self.report[format!("{kind}FrameMs")]
+                .as_array_mut()
+                .expect("measurement array")
+                .push(json!(delta));
+            self.step(s, w, cx);
+        });
+    }
+    fn finish(self) {
+        if let Ok(data) = serde_json::to_vec(&self.report) {
+            let _ = storage::atomic_write(&self.file, &data);
+        }
+    }
+}
+
+// Run only in a dedicated temporary profile on an initially empty document.
+// This drives GPUI's UTF-16 composition API, not the platform candidate window.
+fn exercise(
+    s: &mut Workspace,
+    w: &mut Window,
+    cx: &mut Cx,
+    file: PathBuf,
+    step: usize,
+    mut result: serde_json::Value,
+) {
+    use component::input::{Redo, Undo};
+    let editor = s.tabs[0].editor.clone();
+    match step {
+        0 => {
+            editor.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                result["preedit"] = json!(state.is_composing());
+                state.replace_text_in_range(None, "中文📝", w, cx);
+            });
+        }
+        1 => {
+            result["commit"] =
+                json!(s.tabs[0].dirty && editor.read(cx).value().as_str() == "中文📝");
+            s.new_tab(w, cx);
+        }
+        2 => {
+            result["backgroundDraft"] =
+                json!(s.snapshot(cx).materialize().tabs[0].draft.as_deref() == Some("中文📝"));
+            s.tabs[1]
+                .editor
+                .update(cx, |state, cx| state.insert("second", w, cx));
+            s.activate(0, w, cx);
+        }
+        3 => {
+            result["switch"] = json!(editor.read(cx).value().as_str() == "中文📝");
+            w.dispatch_action(Box::new(Undo), cx);
+        }
+        4 => {
+            result["undo"] = json!(editor.read(cx).text().len() == 0);
+            w.dispatch_action(Box::new(Redo), cx);
+        }
+        5 => {
+            result["redo"] = json!(editor.read(cx).value().as_str() == "中文📝");
+            editor.update(cx, |state, cx| {
+                state.set_search_query("中文", false, cx);
+                let count = state.replace_all_search_matches("草稿", w, cx);
+                result["replace"] = json!(count == 1 && state.value().as_str() == "草稿📝");
+                state.close_search(cx);
+            });
+        }
+        6 => {
+            result["twoDirty"] = json!(s.tabs.iter().all(|t| t.dirty));
+            result["flush"] = json!(s.flush(cx));
+            let loaded = s.store.load().ok();
+            result["snapshot"] = json!(loaded.is_some_and(|v| v.tabs.len() == 2
+                && v.tabs[0].draft.as_deref() == Some("草稿📝")
+                && v.tabs[1].draft.as_deref() == Some("second")));
+            editor.update(cx, |state, cx| {
+                state.set_highlighter("rust", cx);
+                state.set_folding(true, w, cx);
+                state.set_value(
+                    "fn main() {\n    let name = 1;\n    println!(\"{name}\");\n}\n",
+                    w,
+                    cx,
+                );
+            });
+        }
+        7..=65 => {
+            if editor.read(cx).fold_candidates().is_empty() && step < 65 {
+                cx.notify();
+            } else {
+                result["fold"] =
+                    json!(editor.update(cx, |state, cx| state.set_folded(0, true, cx)));
+                let _ = storage::atomic_write(&file, result.to_string().as_bytes());
+                return;
+            }
+        }
+        _ => return,
+    }
+    cx.on_next_frame(w, move |s, w, cx| {
+        exercise(s, w, cx, file, step + 1, result)
+    });
+}

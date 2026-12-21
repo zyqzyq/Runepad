@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { useI18n } from "@/i18n";
 import { FileChangeHost } from "@/components/layout/FileChangeHost";
-import { editorInstances } from "@/lib/editorInstances";
-import { pendingInitialDocs } from "@/lib/pendingDocs";
+import { hasDocument } from "@/lib/editorInstances";
 import { loadTabContentFromDisk } from "@/lib/reloadTabFromDisk";
 import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useTabStore } from "@/stores/tabStore";
@@ -24,6 +24,9 @@ function EditorAreaFallback(): JSX.Element {
 }
 
 export function EditorArea(): JSX.Element {
+  const { t } = useI18n();
+  const [failed, setFailed] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const tabs = useTabStore((s) => s.tabs);
   const activeId = useTabStore((s) => s.activeId);
   const pendingFileChangeCount = useFileChangeStore(
@@ -31,17 +34,17 @@ export function EditorArea(): JSX.Element {
   );
   const activeTab = tabs.find((tab) => tab.id === activeId);
 
-  useEffect(() => {
-    if (!activeId) return;
-    const view = editorInstances.get(activeId);
-    view?.focus();
-  }, [activeId]);
+  const loading = Boolean(activeTab?.filepath && !hasDocument(activeTab.id));
 
   useEffect(() => {
-    if (!activeTab?.filepath) return;
-    if (pendingInitialDocs.has(activeTab.id)) return;
-    void loadTabContentFromDisk(activeTab);
-  }, [activeTab]);
+    setFailed(null);
+    if (!activeTab || !loading || activeTab.isDirty) return;
+    let active = true;
+    void loadTabContentFromDisk(activeTab).then((ok) => {
+      if (active && !ok) setFailed(activeTab.id);
+    });
+    return () => { active = false; };
+  }, [activeTab, loading, attempt]);
 
   return (
     <div
@@ -49,13 +52,24 @@ export function EditorArea(): JSX.Element {
       className="relative min-h-0 flex-1 overflow-hidden bg-[var(--editor-background)]"
     >
       <Suspense fallback={<EditorAreaFallback />}>
-        {activeTab ? (
+        {activeTab && !loading ? (
           <EditorPanel
             key={activeTab.id}
             docId={activeTab.id}
             language={activeTab.language}
             isActive
           />
+        ) : activeTab && failed === activeTab.id ? (
+          <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 text-sm">
+            {t("editor.unavailable", { filename: activeTab.filename })}
+            <button
+              type="button"
+              onClick={() => setAttempt((value) => value + 1)}
+              className="rounded-md border px-3 py-1 hover:bg-accent"
+            >
+              {t("editor.retry")}
+            </button>
+          </div>
         ) : (
           <EditorAreaFallback />
         )}

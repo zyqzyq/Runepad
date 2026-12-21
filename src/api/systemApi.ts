@@ -11,6 +11,7 @@ export interface ElevatedLaunch {
   encoding: string;
   lineEnding: string;
   modifiedMs?: number;
+  fingerprint?: string;
 }
 
 export async function getLaunchFiles(): Promise<string[]> {
@@ -30,6 +31,7 @@ export async function launchElevatedEditor(
     encoding: launch.encoding,
     lineEnding: launch.lineEnding,
     modifiedMs: launch.modifiedMs,
+    fingerprint: launch.fingerprint,
   });
 }
 

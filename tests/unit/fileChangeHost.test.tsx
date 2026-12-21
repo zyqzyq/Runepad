@@ -6,7 +6,7 @@ import { FileChangeHost } from "@/components/layout/FileChangeHost";
 import { useFileChangeStore } from "@/stores/fileChangeStore";
 import { useTabStore } from "@/stores/tabStore";
 
-const reloadTabFromDisk = vi.fn(async () => true);
+const reloadTabFromDisk = vi.fn(async (_tab: unknown) => true);
 
 vi.mock("@/lib/reloadTabFromDisk", () => ({
   reloadTabFromDisk: (tab: unknown) => reloadTabFromDisk(tab),

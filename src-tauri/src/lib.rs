@@ -10,8 +10,7 @@ use commands::elevated_ops::{
 use commands::file_ops::{get_file_metadata, read_file, write_file};
 use commands::menu_ops::set_app_menu_locale;
 use commands::session_ops::{
-    clear_session, flush_session_cache, load_session, load_session_preview, save_session,
-    SessionCache,
+    clear_session, load_session, load_session_preview, save_session, SessionStore,
 };
 use commands::system_ops::{get_launch_files, launch_files_from_args, OPEN_FILES_EVENT};
 use commands::watch_ops::{sync_watched_dirs, unwatch_dir, WatchState};
@@ -28,34 +27,35 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let elevated_request = elevated_request_from_args();
-    let is_elevated = elevated_request.is_some();
-    let builder = tauri::Builder::default()
+    let setup_request = elevated_request_from_args();
+    let mut builder = tauri::Builder::default();
+    if setup_request.is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            // On Windows this callback runs in the WM_COPYDATA handler.
+            // Slow paths (e.g. a disconnected network drive) must not stall it.
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let files = launch_files_from_args(
+                    args.into_iter().map(OsString::from),
+                    Some(std::path::Path::new(&cwd)),
+                );
+                if files.is_empty() {
+                    return;
+                }
+
+                if let Some(window) = app.get_webview_window("main") {
+                    reveal_main_window(&window);
+                }
+                let _ = app.emit(OPEN_FILES_EVENT, files);
+            });
+        }));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(ElevatedModeState::default())
         .manage(WatchState::default())
-        .manage(SessionCache::default());
-    let builder = if is_elevated {
-        builder
-    } else {
-        builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let files = launch_files_from_args(
-                args.into_iter().map(OsString::from),
-                Some(std::path::Path::new(&cwd)),
-            );
-            if files.is_empty() {
-                return;
-            }
-
-            if let Some(window) = app.get_webview_window("main") {
-                reveal_main_window(&window);
-            }
-            let _ = app.emit(OPEN_FILES_EVENT, files);
-        }))
-    };
-    let setup_request = elevated_request.clone();
-    builder
+        .manage(SessionStore::default())
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 if let Some(request_path) = setup_request.as_deref() {
@@ -111,13 +111,8 @@ pub fn run() {
             finish_window_close,
             set_app_menu_locale
         ])
-        .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(move |app_handle, event| {
-            if !is_elevated && matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-                if let Some(cache) = app_handle.try_state::<SessionCache>() {
-                    let _ = flush_session_cache(app_handle, &cache);
-                }
-            }
-        });
+        // CloseRequested already waits for the frontend's final save. Replaying
+        // an older cache on ExitRequested could undo that commit.
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }

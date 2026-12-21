@@ -8,14 +8,16 @@ describe("tabStore", () => {
   });
 
   it("adds a new editable tab and makes it active", () => {
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("tab-new");
+    const nextId = "00000000-0000-4000-8000-000000000001";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(nextId);
 
     const id = useTabStore.getState().addNewTab();
 
-    expect(id).toBe("tab-new");
-    expect(useTabStore.getState().activeId).toBe("tab-new");
-    expect(useTabStore.getState().tabs.at(-1)).toMatchObject({
-      id: "tab-new",
+    expect(id).toBe(nextId);
+    const { tabs, activeId } = useTabStore.getState();
+    expect(activeId).toBe(nextId);
+    expect(tabs[tabs.length - 1]).toMatchObject({
+      id: nextId,
       isDirty: false,
       isNew: true,
       language: "plaintext",
@@ -32,15 +34,32 @@ describe("tabStore", () => {
   });
 
   it("keeps one fresh tab when closing the last tab", () => {
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("replacement");
+    const nextId = "00000000-0000-4000-8000-000000000002";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(nextId);
 
     useTabStore.getState().closeTab("tab-1");
 
     expect(useTabStore.getState().tabs).toHaveLength(1);
-    expect(useTabStore.getState().activeId).toBe("replacement");
+    expect(useTabStore.getState().activeId).toBe(nextId);
     expect(useTabStore.getState().tabs[0]).toMatchObject({
-      id: "replacement",
+      id: nextId,
       isNew: true,
     });
+  });
+
+  it("ignores stale closes and redundant dirty notifications", () => {
+    const listener = vi.fn();
+    const unsubscribe = useTabStore.subscribe(listener);
+    const store = useTabStore.getState();
+    try {
+      store.closeTab("stale");
+      store.setActiveTab("stale");
+      store.markDirty("tab-1");
+      store.markDirty("tab-1");
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(useTabStore.getState().activeId).toBe("tab-1");
+    } finally {
+      unsubscribe();
+    }
   });
 });

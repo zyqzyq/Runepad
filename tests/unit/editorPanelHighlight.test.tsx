@@ -1,16 +1,13 @@
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, test } from "vitest";
 import { EditorPanel } from "@/components/editor/EditorPanel";
-import { editorInstances } from "@/lib/editorInstances";
+import { disposeTabEditor } from "@/lib/editorInstances";
 import { pendingInitialDocs } from "@/lib/pendingDocs";
 
 describe("EditorPanel syntax highlighting", () => {
   afterEach(() => {
     cleanup();
-    for (const view of editorInstances.values()) {
-      view.destroy();
-    }
-    editorInstances.clear();
+    disposeTabEditor("json-doc");
     pendingInitialDocs.clear();
   });
 
