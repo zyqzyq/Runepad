@@ -317,6 +317,7 @@ impl Workspace {
                 .indent_guides(lang != "text")
                 .folding(lang != "text")
                 .searchable(false)
+                .undo_group_interval(Duration::from_millis(500))
                 .replaceable(true)
                 .default_value(text)
         });
@@ -352,6 +353,15 @@ impl Workspace {
                 }
                 this.notice = None;
                 this.count_words(id, w, cx);
+                // Kit can notify observers before emitting Change. Re-index
+                // after advancing the revision, including replace-all/undo.
+                if this
+                    .tabs
+                    .get(this.layout.active)
+                    .is_some_and(|t| t.id == id)
+                {
+                    this.refresh_preview(cx);
+                }
                 this.schedule(cx);
                 if title_changed {
                     this.sync_title(w);
@@ -366,11 +376,7 @@ impl Workspace {
             if let Some(tab) = this.tabs.get_mut(this.layout.active).filter(|t| t.id == id) {
                 let state = editor.read(cx);
                 tab.commands.observe(tab.revision, state);
-                let next = (
-                    state.cursor(),
-                    state.search_session().open,
-                    state.search_session().replace_mode,
-                );
+                let next = (state.cursor(), state.selected_range().len());
                 if last.replace(next) != Some(next) {
                     cx.notify();
                 }

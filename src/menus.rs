@@ -209,14 +209,10 @@ impl Workspace {
                     )
                     .separator()
                     .item(item(tr("全部折叠", "Fold All"), &weak, |s, _, cx| {
-                        s.tabs[s.layout.active]
-                            .editor
-                            .update(cx, |s, cx| s.fold_all(cx))
+                        s.fold(true, true, cx)
                     }))
                     .item(item(tr("全部展开", "Unfold All"), &weak, |s, _, cx| {
-                        s.tabs[s.layout.active]
-                            .editor
-                            .update(cx, |s, cx| s.unfold_all(cx))
+                        s.fold(false, true, cx)
                     }))
                     .separator()
                     .menu(tr("放大", "Zoom In"), Box::new(ZoomIn))

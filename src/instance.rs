@@ -149,6 +149,22 @@ impl Instance {
     }
 }
 
+// A Windows lookup can briefly fail with ACCESS_DENIED while the other
+// process is deleting the request to acknowledge it. Recheck only the
+// existing request. Never repost it or count an error as a receipt.
+fn request_pending(check: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+    #[cfg(windows)]
+    for _ in 0..4 {
+        match check() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            result => return result,
+        }
+    }
+    check()
+}
+
 fn forward(inbox: &Path, paths: &[PathBuf]) -> io::Result<()> {
     let paths = paths
         .iter()
@@ -165,7 +181,7 @@ fn forward(inbox: &Path, paths: &[PathBuf]) -> io::Result<()> {
     let request = temp.path().with_extension("request");
     drop(temp.persist_noclobber(&request)?);
     let start = Instant::now();
-    while request.try_exists()? {
+    while request_pending(|| request.try_exists())? {
         if start.elapsed() >= Duration::from_secs(15) {
             match fs::remove_file(request) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -183,6 +199,29 @@ fn forward(inbox: &Path, paths: &[PathBuf]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_denial_while_acknowledging_does_not_repost_or_hide_failure() {
+        let attempts = std::cell::Cell::new(0);
+        let pending = request_pending(|| {
+            let n = attempts.get();
+            attempts.set(n + 1);
+            match n {
+                0 => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Ok(false),
+            }
+        })
+        .unwrap();
+        assert!(!pending);
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(
+            request_pending(|| Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+    }
 
     #[test]
     fn transfers_unicode_paths_and_activation_then_releases_lock() {

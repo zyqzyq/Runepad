@@ -1,6 +1,5 @@
-//! A single per-tab panel. Kit paints literal highlights, but its current
-//! highlight is not an editor selection. Use the live selection as the anchor
-//! and apply validated ranges for every command, even after the panel closes.
+//! One panel per tab. Every command and preview reads the same source ranges.
+//! Preview marks never replace the editor selection or change the undo history.
 mod engine;
 mod keys;
 mod preview;
@@ -51,7 +50,7 @@ pub(super) struct Panel {
     options: Options,
     open: bool,
     request: u64,
-    running: bool,
+    running: Option<SharedString>,
     preview: preview::Preview,
     _changed: Subscription,
 }
@@ -71,21 +70,6 @@ impl Panel {
         self.open
     }
 
-    // Kit rejects whole-word punctuation adjacent to a word. Use the same
-    // ranges as navigation for these queries as well as regular expressions.
-    fn custom_preview(&self, cx: &App) -> bool {
-        if self.options.regex {
-            return true;
-        }
-        if !self.options.word {
-            return false;
-        }
-        let raw = self.query.read(cx).value();
-        !raw.starts_with(engine::word_char)
-            || !raw.ends_with(engine::word_char)
-            || raw.contains('\\')
-    }
-
     pub(super) fn deactivate(&mut self, cx: &mut Cx) {
         self.cancel();
         self.preview.reset(cx);
@@ -93,7 +77,7 @@ impl Panel {
 
     fn cancel(&mut self) {
         self.request += 1;
-        self.running = false;
+        self.running = None;
     }
 }
 
@@ -119,7 +103,7 @@ impl Workspace {
                 line: None,
                 open: false,
                 request: 0,
-                running: false,
+                running: None,
                 _changed: changed,
             }
         })
@@ -130,18 +114,18 @@ impl Workspace {
         let Some(panel) = tab.search.as_mut() else {
             return;
         };
-        let raw = panel.query.read(cx).value();
-        let opts = panel.options;
-        let custom = panel.custom_preview(cx);
+        // Change may be delivered after a button click in the same frame.
+        // Only invalidate a job that actually read a different query.
+        if panel
+            .running
+            .as_ref()
+            .is_some_and(|q| *q != panel.query.read(cx).value())
+        {
+            panel.cancel();
+        }
         panel.preview.reset(cx);
         tab.editor.update(cx, |s, cx| {
             s.set_selection_focus(panel.open.then(|| panel.focus.clone()), cx);
-            if panel.open && panel.line.is_none() && !custom && raw.len() <= MAX_PATTERN {
-                s.set_search_whole_word(opts.word, cx);
-                s.set_search_query(engine::unquote(&raw), !opts.case, cx);
-            } else {
-                s.close_search(cx);
-            }
         });
         self.refresh_preview(cx);
         cx.notify();
@@ -274,7 +258,7 @@ impl Workspace {
         else {
             return self.find(false, false, false, w, cx);
         };
-        if panel.running || panel.line.is_some() {
+        if panel.running.is_some() || panel.line.is_some() {
             return;
         }
         let query = panel.query.read(cx).value();
@@ -285,23 +269,24 @@ impl Workspace {
         let editor = tab.editor.read(cx);
         let rope = editor.text().clone();
         let selections = editor.selections();
-        let cursor = editor.selected_range();
-        panel.running = true;
+        let mut mapped = selections.clone();
+        panel.running = Some(query.clone());
         cx.notify();
         let work_query = query.clone();
         let work_replacement = replacement.clone();
         let work = cx.background_spawn(async move {
-            engine::run(
+            let result = engine::run_mapped(
                 &rope.to_string(),
                 &work_query,
                 &work_replacement,
-                cursor,
+                &mut mapped,
                 op,
                 options,
-            )
+            );
+            (result, mapped)
         });
         cx.spawn_in(w, async move |weak, cx| {
-            let result = work.await;
+            let (result, mapped) = work.await;
             let _ = weak.update_in(cx, |s, w, cx| {
                 let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
@@ -309,7 +294,7 @@ impl Workspace {
                 let Some(panel) = tab.search.as_mut().filter(|p| p.request == token) else {
                     return;
                 };
-                panel.running = false;
+                panel.running = None;
                 cx.notify();
                 if panel.query.read(cx).value() != query
                     || panel.replacement.read(cx).value() != replacement
@@ -361,18 +346,21 @@ impl Workspace {
                             s.hide_search(w, cx);
                         }
                     }
-                    Ok(Some(Outcome::Replace(range, text, next))) => {
-                        editor.update(cx, |state, cx| {
-                            state.set_selected_range(range, cx);
-                            state.replace(text, w, cx);
-                            if let Some(next) = next {
-                                state.unfold_at(state.text().offset_to_position(next.start), cx);
-                                state.set_selected_range(next, cx);
-                            }
-                        })
-                    }
+                    Ok(Some(Outcome::Replace(range, text))) => editor.update(cx, |state, cx| {
+                        let inserted = range.start..range.start + text.len();
+                        state.set_selected_range(range, cx);
+                        state.replace(text, w, cx);
+                        state.set_selected_range(inserted, cx);
+                    }),
                     Ok(Some(Outcome::ReplaceAll(text, count))) => {
-                        editor.update(cx, |state, cx| state.replace_all(text, w, cx));
+                        editor.update(cx, |state, cx| {
+                            let offset = state.scroll_offset();
+                            let y = state.scroll_y_f64();
+                            state.replace_all(text, w, cx);
+                            state.set_selections(mapped, cx);
+                            state.set_scroll_offset(offset, cx);
+                            state.set_scroll_y_f64(y, cx);
+                        });
                         // InputEvent::Change clears the preceding notice.
                         cx.defer_in(w, move |s, _, cx| {
                             if s.tabs
@@ -426,7 +414,18 @@ impl Workspace {
                 }
             }))
         } else {
-            root
+            root.on_action(cx.listener(|s, _: &input::Escape, w, cx| {
+                let editor = &s.tabs[s.layout.active].editor;
+                let state = editor.read(cx);
+                if editor.focus_handle(cx).is_focused(w)
+                    && !s.composing(cx)
+                    && !state.selected_range().is_empty()
+                {
+                    editor.update(cx, |s, cx| s.unselect(w, cx));
+                } else {
+                    cx.propagate();
+                }
+            }))
         }
     }
 
@@ -532,19 +531,10 @@ impl Workspace {
                 }))
         };
         let state = self.tabs[self.layout.active].editor.read(cx);
-        let label = if panel.running {
+        let label = if panel.running.is_some() {
             "…".to_owned()
-        } else if panel.custom_preview(cx) {
-            String::new()
         } else {
-            let ranges = state.search_session().matcher.matched_ranges();
-            let current = state.selected_range();
-            let index = ranges
-                .binary_search_by_key(&current.start, |r| r.start)
-                .ok()
-                .filter(|&i| ranges[i] == current)
-                .map_or(0, |i| i + 1);
-            format!("{index}/{}", ranges.len())
+            panel.preview.label(state.selected_range(), self)
         };
         bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
             cx.stop_propagation();

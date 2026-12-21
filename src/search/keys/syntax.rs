@@ -2,6 +2,7 @@
 //! tree for this revision. Never retain the highlighter or its source Rope.
 use super::*;
 use component::highlighter::SyntaxHighlighter;
+use std::{cell::RefCell, time::Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Navigation {
@@ -11,7 +12,7 @@ pub(super) enum Navigation {
     Right,
 }
 
-type Resolve = dyn Fn(Range<usize>, Navigation) -> Option<Range<usize>>;
+type Resolve = dyn Fn(&Rope, Range<usize>, Navigation, Instant) -> Option<Range<usize>>;
 pub(super) struct Structure {
     language: SharedString,
     resolve: Box<Resolve>,
@@ -35,27 +36,169 @@ pub(super) fn pair(open: &str, close: &str) -> bool {
 impl Structure {
     fn new(editor: &EditorState) -> Self {
         let tree = parsed(editor).and_then(|parser| parser.tree().cloned());
-        let resolve = move |range: Range<usize>, nav: Navigation| {
-            let root = tree.as_ref()?.root_node();
-            if nav == Navigation::Parent {
-                let mut node = root.named_descendant_for_byte_range(range.start, range.end)?;
-                while node.byte_range() == range {
+        let markdown = editor.language_name() == "markdown";
+        // Markdown block trees don't describe inline markup. Parse only the
+        // active paragraph, reusing that tree across successive commands.
+        let inline = RefCell::new(None);
+        let resolve = move |text: &Rope,
+                            range: Range<usize>,
+                            nav: Navigation,
+                            deadline: Instant| {
+            let mut cached = inline.borrow_mut();
+            let Some(mut root) = tree.as_ref().map(|tree| tree.root_node()) else {
+                return if nav == Navigation::Pair {
+                    plain_pair(text, range.start, |_| true)
+                } else {
+                    None
+                };
+            };
+            let mut paragraph = None;
+            if markdown && nav != Navigation::Pair {
+                let mut block = root.descendant_for_byte_range(range.start, range.end);
+                while let Some(region) = block {
+                    block = region.parent();
+                    if region.kind() != "inline" || region.byte_range() == range {
+                        continue;
+                    }
+                    let span = region.byte_range();
+                    if cached.as_ref().is_none_or(|(key, _)| *key != span) {
+                        let Some(time) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if time.is_zero() || span.len() > 65536 {
+                            break;
+                        }
+                        let mut parser = SyntaxHighlighter::new("markdown_inline");
+                        if !parser.update(None, &Rope::from(text.slice(span.clone())), Some(time)) {
+                            break;
+                        }
+                        *cached = Some((span.clone(), parser.tree()?.clone()));
+                    }
+                    root = cached.as_ref()?.1.root_node();
+                    paragraph = Some(span.start);
+                    break;
+                }
+            }
+            let offset = paragraph.unwrap_or(0);
+            let range = range.start - offset..range.end - offset;
+            let mut node = if nav == Navigation::Parent {
+                // Resolve both sides at a boundary. The token to the right
+                // wins unless it encloses the one that just ended.
+                let mut node = root
+                    .descendant_for_byte_range(range.start, range.end.max(range.start + 1))
+                    .unwrap_or(root);
+                if range.is_empty()
+                    && range.start > 0
+                    && let Some(left) = root.descendant_for_byte_range(range.start - 1, range.start)
+                    && left.start_byte() >= node.start_byte()
+                    && left.end_byte() <= node.end_byte()
+                {
+                    node = left;
+                }
+                while node.byte_range() == range
+                    || matches!(node.kind(), "link_text" | "image_description")
+                {
                     node = node.parent()?;
                 }
-                return Some(node.byte_range());
+                if node.parent().is_none() && paragraph.is_none() {
+                    return None;
+                }
+                node
+            } else if nav == Navigation::Pair {
+                root.descendant_for_byte_range(range.start, range.end)?
+            } else {
+                let at = range.start;
+                let forward = nav == Navigation::Right;
+                let mut node = root
+                    .descendant_for_byte_range(at.saturating_sub(1), at + 1)
+                    .unwrap_or(root);
+                // Start at the smallest node strictly enclosing the cursor,
+                // then descend in the requested direction past separators.
+                while node.parent().is_some()
+                    && (node.start_byte() == at
+                        || node.end_byte() == at
+                        || matches!(node.kind(), "link_text" | "image_description"))
+                {
+                    node = node.parent()?;
+                }
+                while node.kind() != "string" {
+                    let mut next = if forward {
+                        node.first_child_for_byte(at)
+                    } else {
+                        match node.first_child_for_byte(at) {
+                            Some(child) => child.prev_sibling(),
+                            None => node.child(node.child_count().saturating_sub(1)),
+                        }
+                    };
+                    while let Some(child) = next.filter(|child| {
+                        matches!(
+                            child.kind(),
+                            "," | "." | ":" | ";" | "link_text" | "image_description"
+                        )
+                    }) {
+                        next = if forward {
+                            child.next_sibling()
+                        } else {
+                            child.prev_sibling()
+                        };
+                    }
+                    let Some(child) = next else { break };
+                    node = child;
+                }
+                node
+            };
+            if node.parent().is_some_and(|p| p.kind() == "string") {
+                node = node.parent()?;
             }
-            let node = root.descendant_for_byte_range(range.start, range.end)?;
-            if let Some(parent) = node.parent()
-                && let Some(first) = parent.child(0)
+            // Index expressions have a receiver before the opening bracket.
+            // Only inspect a bounded prefix, even for large array literals.
+            if nav != Navigation::Parent
+                && paragraph.is_none()
+                && let Some(parent) = node.parent()
                 && let Some(last) = parent.child(parent.child_count().saturating_sub(1))
-                && pair(first.kind(), last.kind())
+                && let Some(first) = (0..parent.child_count().min(4))
+                    .filter_map(|i| parent.child(i))
+                    .find(|first| pair(first.kind(), last.kind()))
+                && !last.is_missing()
                 && ((node == first && nav != Navigation::Left)
                     || (node == last && nav != Navigation::Right))
             {
                 return Some(first.start_byte()..last.end_byte());
             }
-            (nav != Navigation::Pair && !node.is_missing() && node.child_count() == 0)
-                .then(|| node.byte_range())
+            if nav == Navigation::Pair {
+                // A ')' inside a string must not jump to the '(' surrounding
+                // the call. CodeMirror's fallback only counts like tokens.
+                let scope = |index| {
+                    let token = root.descendant_for_byte_range(index, index + 1)?;
+                    Some(match token.kind() {
+                        "(" | ")" | "[" | "]" | "{" | "}" => "bracket",
+                        kind => kind,
+                    })
+                };
+                let category = scope(range.start);
+                return plain_pair(text, range.start, |at| scope(at) == category);
+            }
+            let mut bytes = node.byte_range();
+            // Tree-sitter reports each '*' in '**' separately. CodeMirror
+            // treats the opening and closing strong markers as units.
+            if node.kind() == "emphasis_delimiter"
+                && let Some(parent) = node.parent().filter(|p| p.kind() == "strong_emphasis")
+            {
+                let strong = parent.byte_range();
+                bytes = if bytes.start < strong.start + 2 {
+                    strong.start..strong.start + 2
+                } else {
+                    strong.end.saturating_sub(2)..strong.end
+                };
+            }
+            let moved = match nav {
+                Navigation::Parent => bytes != range,
+                Navigation::Left => bytes.start < range.start,
+                Navigation::Right => bytes.end > range.start,
+                Navigation::Pair => false,
+            };
+            (moved && !node.is_missing() && bytes.end + offset <= text.len())
+                .then_some(bytes.start + offset..bytes.end + offset)
         };
         Self {
             language: editor.language_name(),
@@ -69,6 +212,7 @@ impl Structure {
         selection: &(Range<usize>, bool),
         nav: Navigation,
         extend: bool,
+        deadline: Instant,
     ) -> Option<(Range<usize>, bool)> {
         let (range, reversed) = selection;
         let (cursor, anchor) = if *reversed {
@@ -77,7 +221,7 @@ impl Structure {
             (range.end, range.start)
         };
         if nav == Navigation::Parent {
-            if let Some(parent) = (self.resolve)(range.clone(), nav) {
+            if let Some(parent) = (self.resolve)(text, range.clone(), nav, deadline) {
                 return Some((parent, true));
             }
             return range
@@ -87,25 +231,23 @@ impl Structure {
                 .map(|r| (r, true));
         }
         let at = if nav == Navigation::Pair {
-            let mut found = None;
-            for index in [cursor, cursor.saturating_sub(1)] {
-                if index >= text.len() || !text.is_char_boundary(index) {
-                    continue;
-                }
-                if let Some(r) = (self.resolve)(index..index + 1, nav) {
-                    found = Some(if cursor == r.start {
-                        r.end
-                    } else if cursor == r.end {
-                        r.start
-                    } else if index == r.start {
-                        r.end - 1
-                    } else {
-                        r.start + 1
-                    });
-                    break;
-                }
+            let index = bracket(text, cursor)?;
+            let r = (self.resolve)(text, index..index + 1, nav, deadline)?;
+            if cursor == r.start {
+                r.end
+            } else if cursor == r.end {
+                r.start
+            } else if index == r.start {
+                r.end - 1
+            } else {
+                r.start + 1
             }
-            found.or_else(|| plain_pair(text, cursor))?
+        } else if let Some(token) = (self.resolve)(text, cursor..cursor, nav, deadline) {
+            if nav == Navigation::Right {
+                token.end
+            } else {
+                token.start
+            }
         } else {
             let forward = nav == Navigation::Right;
             let mut index = cursor;
@@ -127,9 +269,7 @@ impl Structure {
                 index = index.checked_sub(text.chars_at(index).reversed().next()?.len_utf8())?;
             }
             let end = index + text.char_at(index)?.len_utf8();
-            let token = (self.resolve)(index..end, nav)
-                .or_else(|| word(text, index))
-                .unwrap_or(index..end);
+            let token = word(text, index).unwrap_or(index..end);
             if forward { token.end } else { token.start }
         };
         let anchor = if extend { anchor } else { at };
@@ -157,42 +297,55 @@ fn word(text: &Rope, index: usize) -> Option<Range<usize>> {
     Some(index - before..index + after)
 }
 
-fn plain_pair(text: &Rope, cursor: usize) -> Option<usize> {
-    for index in [cursor, cursor.saturating_sub(1)] {
-        if !text.is_char_boundary(index) {
-            continue;
-        }
-        let Some(c) = text.char_at(index) else {
-            continue;
-        };
-        let Some(pos) = "()[]{}".find(c) else {
-            continue;
-        };
-        let other = "()[]{}".as_bytes()[pos ^ 1] as char;
-        let forward = pos % 2 == 0;
-        let mut offset = index;
-        let mut depth = 0;
-        let chars: Box<dyn Iterator<Item = char> + '_> = if forward {
-            Box::new(text.chars_at(index))
-        } else {
-            Box::new(text.chars_at(index + 1).reversed())
-        };
-        for ch in chars.take(65536) {
-            if ch == c {
+fn bracket(text: &Rope, cursor: usize) -> Option<usize> {
+    let before = cursor.checked_sub(1);
+    // Prefer a pair surrounding the previous token at a boundary like ")[";
+    // for an empty pair the two inward-facing alternatives follow.
+    [
+        (before, ")]}"),
+        (Some(cursor), "([{"),
+        (before, "([{"),
+        (Some(cursor), ")]}"),
+    ]
+    .into_iter()
+    .find_map(|(index, kinds)| {
+        let index = index.filter(|&i| i < text.len() && text.is_char_boundary(i))?;
+        let c = text.char_at(index)?;
+        kinds.contains(c).then_some(index)
+    })
+}
+
+fn plain_pair(
+    text: &Rope,
+    index: usize,
+    same_token: impl Fn(usize) -> bool,
+) -> Option<Range<usize>> {
+    let forward = "([{".contains(text.char_at(index)?);
+    let mut offset = index;
+    let mut depth = 0;
+    let chars: Box<dyn Iterator<Item = char> + '_> = if forward {
+        Box::new(text.chars_at(index))
+    } else {
+        Box::new(text.chars_at(index + 1).reversed())
+    };
+    for ch in chars.take(65536) {
+        if let Some(pos) = "()[]{}".find(ch)
+            && same_token(offset)
+        {
+            if (pos % 2 == 0) == forward {
                 depth += 1;
-            }
-            if ch == other {
-                depth -= 1;
-            }
-            if depth == 0 {
-                return Some(if index == cursor { offset + 1 } else { offset });
-            }
-            offset = if forward {
-                offset + ch.len_utf8()
             } else {
-                offset.saturating_sub(ch.len_utf8())
-            };
+                depth -= 1;
+                if depth == 0 {
+                    return Some(offset.min(index)..offset.max(index) + 1);
+                }
+            }
         }
+        offset = if forward {
+            offset + ch.len_utf8()
+        } else {
+            offset.saturating_sub(ch.len_utf8())
+        };
     }
     None
 }
@@ -215,17 +368,25 @@ impl Workspace {
         let Some(syntax) = syntax else {
             return;
         };
-        let selections = state
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let selections: Selections = state
             .selections()
             .into_iter()
             .map(|sel| {
                 syntax
-                    .selection(state.text(), &sel, nav, extend)
+                    .selection(state.text(), &sel, nav, extend, deadline)
                     .unwrap_or(sel)
             })
             .collect();
-        tab.editor
-            .update(cx, |s, cx| s.set_selections(selections, cx));
+        tab.editor.update(cx, |s, cx| {
+            if !s.display_map().folded_ranges().is_empty() {
+                for (range, reversed) in &selections {
+                    let head = if *reversed { range.start } else { range.end };
+                    s.unfold_at(s.text().offset_to_position(head), cx);
+                }
+            }
+            s.set_selections(selections, cx)
+        });
     }
 
     pub(super) fn reindent(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -256,11 +417,7 @@ impl Workspace {
         let Some(parser) = parsed(state) else {
             return;
         };
-        let Some(root) = parser
-            .tree()
-            .map(|t| t.root_node())
-            .filter(|n| !n.has_error())
-        else {
+        if parser.tree().is_none_or(|t| t.root_node().has_error()) {
             return self.warn(
                 self.tr(
                     "语法不完整，已保留缩进。",
@@ -269,64 +426,19 @@ impl Workspace {
                 .into(),
                 cx,
             );
-        };
+        }
         let text = state.text();
         let mut selections = state.selections();
-        let changes = if matches!(language.as_ref(), "python" | "yaml") {
-            let Some(changes) = indentation::checked(&language, text, &parser, &selections, width)
-            else {
-                return self.warn(
-                    self.tr(
-                        "缩进可能改变文档结构，已保留原文。",
-                        "Indentation may change the document structure. Text left unchanged.",
-                    )
-                    .into(),
-                    cx,
-                );
-            };
-            changes
-        } else {
-            let mut changes = edits::Changes::default();
-            let mut added = 0;
-            for row in edits::selected_rows(text, &selections) {
-                let line = text.slice_line(row).to_string();
-                let body = line.trim_start_matches([' ', '\t']);
-                let at = text.line_start_offset(row) + line.len() - body.len();
-                let mut depth = 0usize;
-                let mut node = root.descendant_for_byte_range(at, at.saturating_add(1));
-                let mut keep = body.is_empty();
-                while let Some(n) = node {
-                    if n.kind().contains("string")
-                        || n.kind().contains("comment")
-                        || n.kind().contains("jsx_text")
-                    {
-                        keep |= n.start_position().row < row;
-                    }
-                    if let Some(open) = n.child(0)
-                        && let Some(close) = n.child(n.child_count().saturating_sub(1))
-                        && pair(open.kind(), close.kind())
-                        && open.start_position().row < row
-                        && close.start_byte() > at
-                    {
-                        depth += 1;
-                        if depth > 128 {
-                            return;
-                        }
-                    }
-                    node = n.parent();
-                }
-                if !keep {
-                    let indent = " ".repeat(depth * width);
-                    if line[..line.len() - body.len()] != indent {
-                        added += indent.len();
-                        if added > 4 * LARGE {
-                            return;
-                        }
-                        changes.push(text.line_start_offset(row)..at, indent);
-                    }
-                }
-            }
-            changes
+        let Some(changes) = indentation::checked(&language, text, &parser, &selections, width)
+        else {
+            return self.warn(
+                self.tr(
+                    "缩进可能改变文档结构，已保留原文。",
+                    "Indentation may change the document structure. Text left unchanged.",
+                )
+                .into(),
+                cx,
+            );
         };
         for (range, _) in &mut selections {
             *range = changes.map(range.start)..changes.map(range.end);

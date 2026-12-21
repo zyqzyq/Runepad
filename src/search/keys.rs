@@ -255,7 +255,8 @@ impl Commands {
             return;
         }
         self.history.truncate(self.at + 1);
-        if self.history.len() >= 64 {
+        // CodeMirror keeps up to 200 selection updates per history event.
+        if self.history.len() >= 201 {
             self.history.pop_front();
         }
         self.history.push_back(selections);
@@ -390,6 +391,16 @@ impl Workspace {
             }
         } else {
             let matches = text.to_string();
+            // Keep extending the same selection, skipping substrings when
+            // the original selection spanned an entire word.
+            if selections
+                .iter()
+                .any(|(r, _)| matches.get(r.clone()) != Some(&needle))
+            {
+                return;
+            }
+            let word =
+                engine::whole_word(&matches, &range) && needle.chars().all(engine::word_char);
             let next = matches[range.end..]
                 .match_indices(&needle)
                 .map(|(i, _)| i + range.end)
@@ -399,6 +410,7 @@ impl Workspace {
                         .map(|(i, _)| i),
                 )
                 .map(|i| i..i + needle.len())
+                .filter(|r| !word || engine::whole_word(&matches, r))
                 .find(|r| {
                     !selections
                         .iter()
@@ -419,27 +431,67 @@ impl Workspace {
         editor.update(cx, |s, cx| s.set_selections(selections, cx));
     }
 
-    fn fold(&mut self, fold: bool, all: bool, cx: &mut Cx) {
+    pub(crate) fn fold(&mut self, fold: bool, all: bool, cx: &mut Cx) {
         if self.composing(cx) {
             return;
         }
-        self.tabs[self.layout.active].editor.update(cx, |s, cx| {
+        let Some(tab) = self.tabs.get(self.layout.active) else {
+            return;
+        };
+        tab.editor.update(cx, |s, cx| {
             if all {
                 if fold {
-                    s.fold_all(cx);
+                    // CodeMirror folds the visible outer regions only. Preserve
+                    // nested ranges the user had already folded individually.
+                    let mut previous_end = None;
+                    let mut lines = Vec::new();
+                    for candidate in s.fold_candidates() {
+                        if previous_end.is_none_or(|end| candidate.start_line >= end) {
+                            lines.push(candidate.start_line);
+                            previous_end = Some(candidate.end_line);
+                        }
+                    }
+                    s.set_initial_folded_lines(lines, cx);
                 } else {
                     s.unfold_all(cx);
                 }
-            } else {
-                let row = s.text().offset_to_point(s.cursor()).row;
-                if !s.set_folded(row, fold, cx)
-                    && let Some(range) = s
-                        .fold_candidates()
-                        .iter()
-                        .rev()
-                        .find(|r| r.start_line < row && r.end_line >= row)
+                return;
+            }
+            // Selection heads in document order. Fold stops at the first
+            // foldable head, whereas Unfold acts at every selected fold.
+            let mut rows = s
+                .selections()
+                .into_iter()
+                .map(|(range, reversed)| {
+                    s.text()
+                        .offset_to_point(if reversed { range.start } else { range.end })
+                        .row
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows.dedup();
+            if fold {
+                if let Some(row) = rows
+                    .into_iter()
+                    .find(|row| s.display_map().is_fold_candidate(*row))
                 {
-                    s.set_folded(range.start_line, fold, cx);
+                    s.set_folded(row, true, cx);
+                }
+            } else {
+                let mut folds = s.display_map().folded_ranges().iter().peekable();
+                let mut opened = Vec::new();
+                for row in rows {
+                    while folds.peek().is_some_and(|r| r.end_line <= row) {
+                        folds.next();
+                    }
+                    if let Some(range) = folds.peek().filter(|r| r.start_line <= row)
+                        && opened.last() != Some(&range.start_line)
+                    {
+                        opened.push(range.start_line);
+                    }
+                }
+                for row in opened {
+                    s.set_folded(row, false, cx);
                 }
             }
         });

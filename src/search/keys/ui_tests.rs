@@ -162,7 +162,11 @@ fn markdown_continues_tasks_and_exits_empty_markers(cx: &mut TestAppContext) {
     app.key(cx, "enter");
     assert_eq!(app.text(cx), "- [x] check\n- [ ] ");
     app.key(cx, "backspace");
+    assert_eq!(app.text(cx), "- [x] check\n      ");
+    app.key(cx, "backspace");
     assert_eq!(app.text(cx), "- [x] check\n");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "- [x] check\n      ");
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), "- [x] check\n- [ ] ");
 }
@@ -195,4 +199,125 @@ fn markdown_pastes_link_on_plain_selection(cx: &mut TestAppContext) {
     assert_eq!(app.text(cx), "[中文](https://www.example.org)");
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), "中文");
+}
+
+// Expected edits from the locked @codemirror/lang-markdown 6.5.0 used by
+// both Tauri baselines. All strings are synthetic. "|" marks the caret.
+#[gpui_kit::test]
+fn markdown_lists_and_quotes(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "notes.md", "hello");
+    for (input, expected) in [
+        ("- a\n  - b\n  - |", "- a\n  - b\n \n  - |"),
+        ("- a\n  - |", "- a\n- |"),
+        ("1. a\n   1. |", "1. a\n2. |"),
+        ("- hi\n  - foo\n    - |", "- hi\n  - foo\n  - |"),
+        ("- a\n  continued|", "- a\n  continued\n  |"),
+        ("- a\ncontinued|", "- a\ncontinued\n|"),
+        ("- a\nab- |", "- a\nab-\n|"),
+        ("> - parent\n> ab- |", "> - parent\n> ab-\n|"),
+        ("- a\n  5. |", "- a\n  5.\n  |"),
+        ("1. a\n   + |", "1. a\n   +\n   |"),
+        ("- parent\n    - |", "- parent\n- |"),
+        (
+            "- a\n  - abc\n    body\n    more|",
+            "- a\n  - abc\n    body\n    more\n    |",
+        ),
+        ("- a\n- |", "- a\n\n- |"),
+        ("- a\n\n- |", "- a\n\n|"),
+        ("- a\n\n- two|", "- a\n\n- two\n\n- |"),
+        ("- a\n- b\n- |", "- a\n- b\n|"),
+        ("> - a\n>\n> - b|", "> - a\n>\n> - b\n>\n> - |"),
+        ("> > a\n> > b|", "> > a\n> > b\n> > |"),
+        ("> > \n> > |", "> \n> |"),
+        ("> - a\n> - |", "> - a\n>\n> - |"),
+        ("- > hi|", "- > hi\n  > |"),
+        (
+            "1. A\n   1. child\n   2. child\n   3. |\n2. B",
+            "1. A\n   1. child\n   2. child\n2. |\n3. B",
+        ),
+        ("1. abc\n2. def\n3. |\n4. xxx", "1. abc\n2. def\n|\n3. xxx"),
+        ("-   [X]   hi|", "-   [X]   hi\n-   [ ]   |"),
+    ] {
+        let pos = input.find('|').unwrap();
+        let caret = expected.find('|').unwrap();
+        let initial = input.replace('|', "");
+        app.shortcut(cx, "a");
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(initial.clone())));
+        app.shortcut(cx, "v");
+        select(&app, cx, std::slice::from_ref(&(pos..pos)));
+        app.key(cx, "enter");
+        assert_eq!(app.text(cx), expected.replace('|', ""), "{input:?}");
+        assert_eq!(app.selections(cx), vec![caret..caret], "{input:?}");
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), initial, "undo {input:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn markdown_backspace_one_level(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "notes.md", "hello");
+    for (input, expected) in [
+        ("-   |text", "- |text"),
+        ("> - |text", "> |text"),
+        ("> > |", "> |"),
+        ("- a\n  + |", "- a\n  |"),
+        ("- a\n  - b\n  - |", "- a\n  - b\n    |"),
+        ("- a\n  |", "- a\n|"),
+        ("- a\n  |continuation", "- a\n|continuation"),
+        ("> - a\n> - |", "> - a\n>   |"),
+        ("  - a\n  - |", "  - a\n    |"),
+    ] {
+        let pos = input.find('|').unwrap();
+        let caret = expected.find('|').unwrap();
+        let initial = input.replace('|', "");
+        app.shortcut(cx, "a");
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(initial.clone())));
+        app.shortcut(cx, "v");
+        select(&app, cx, std::slice::from_ref(&(pos..pos)));
+        app.key(cx, "backspace");
+        assert_eq!(app.text(cx), expected.replace('|', ""), "{input:?}");
+        assert_eq!(app.selections(cx), vec![caret..caret], "{input:?}");
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), initial, "undo {input:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn markdown_link_paste_only_on_plain_parts_of_inline_text(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "notes.md", "hello");
+    for (input, wrap) in [
+        ("**bold** |中文| [site](other)", true),
+        ("[site](other) |中文|", true),
+        ("- |plain|", true),
+        ("*a |word| b*", true),
+        ("|one\ntwo|", true),
+        ("[|text|](url)", false),
+        ("|*intro* and text|", false),
+        ("> |one\n> two|", false),
+        ("~~~\n|text|\n~~~", false),
+        ("**|word|**", false),
+    ] {
+        let initial = input.replace('|', "");
+        let from = input.find('|').unwrap();
+        let to = input.rfind('|').unwrap() - 1;
+        app.shortcut(cx, "a");
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(initial.clone())));
+        app.shortcut(cx, "v");
+        select(&app, cx, std::slice::from_ref(&(from..to)));
+        let url = "https://example.org";
+        cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.into())));
+        app.shortcut(cx, "v");
+        let inserted = if wrap {
+            format!("[{}]({url})", &initial[from..to])
+        } else {
+            url.to_owned()
+        };
+        assert_eq!(
+            app.text(cx),
+            format!("{}{}{}", &initial[..from], inserted, &initial[to..]),
+            "{input:?}"
+        );
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), initial);
+    }
 }

@@ -1,15 +1,9 @@
 //! The old Markdown language package installed an editor keymap and a
 //! paste handler. Only claim a keystroke when the parser confirms its context.
 use super::*;
-use regex::Regex;
-use std::sync::LazyLock;
-
-static MARKER: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"^((?: {0,3}>[ \t]?)*)([ \t]*)(?:([-+*]|[0-9]{1,9}[.)])([ \t]+)(?:\[[ xX]\]([ \t]+))?)?",
-    )
-    .ok()
-});
+use component::highlighter::SyntaxHighlighter;
+mod context;
+use context::Layer;
 
 impl Workspace {
     pub(super) fn markdown_marker(&self, backspace: bool, w: &mut Window, cx: &mut Cx) {
@@ -23,100 +17,9 @@ impl Workspace {
         {
             return;
         }
-        let text = state.text();
-        let pos = state.cursor();
-        let row = text.offset_to_point(pos).row;
-        let start = text.line_start_offset(row);
-        let end = text.line_end_offset(row);
-        // Marker matching never needs to materialize an arbitrarily long line.
-        let limit = text.floor_char_boundary(end.min(start + 512));
-        let line = text.slice(start..limit).to_string();
-        let Some(re) = MARKER.as_ref() else { return };
-        let Some(prefix) = re.captures(&line) else {
-            return;
-        };
-        let marker = prefix.get(3);
-        let quotes = &prefix[1];
-        let Some(mark) = marker.map(|m| m.start()).or_else(|| quotes.rfind('>')) else {
-            return;
-        };
-        let at = start + mark;
-        let after = start + prefix[0].len();
-        if pos < after || (backspace && pos != after) || (limit < end && after == limit) {
-            return;
-        }
-        let Some(parser) = syntax::parsed(state) else {
-            return;
-        };
-        let Some(mut node) = parser
-            .tree()
-            .and_then(|tree| tree.root_node().descendant_for_byte_range(at, at + 1))
-        else {
-            return;
-        };
-        while !node.kind().starts_with("list_marker_") && node.kind() != "block_quote_marker" {
-            let Some(parent) = node.parent() else { return };
-            node = parent;
-        }
         let mut changes = edits::Changes::default();
-        let caret = if backspace || (marker.is_some() && after == end) {
-            let from = start + if marker.is_some() { quotes.len() } else { mark };
-            changes.push(from..pos, String::new());
-            from
-        } else {
-            let mut continuation = quotes.to_owned();
-            let mut ordered = None;
-            if let Some(m) = marker {
-                continuation.push_str(&prefix[2]);
-                let token = m.as_str();
-                if token.len() > 1 {
-                    let (num, sep) = token.split_at(token.len() - 1);
-                    let Ok(n) = num.parse::<usize>() else { return };
-                    ordered = Some((n + 1, sep));
-                    continuation.push_str(&(n + 1).to_string());
-                    continuation.push_str(sep);
-                } else {
-                    continuation.push_str(token);
-                }
-                continuation.push_str(&prefix[4]);
-                if let Some(padding) = prefix.get(5) {
-                    continuation.push_str("[ ]");
-                    continuation.push_str(padding.as_str());
-                }
-            } else if !continuation.ends_with([' ', '\t']) {
-                continuation.push(' ');
-            }
-            let trailing = text
-                .chars_at(pos)
-                .reversed()
-                .take(pos - start)
-                .take_while(|c| matches!(c, ' ' | '\t'))
-                .count();
-            let from = pos - trailing;
-            changes.push(from..pos, format!("\n{continuation}"));
-            // Only renumber a consecutive run of direct siblings. An
-            // explicitly different number or delimiter starts a new run.
-            if let Some((mut next, sep)) = ordered {
-                let mut sibling = node.parent().and_then(|p| p.next_named_sibling());
-                while let Some(item) = sibling.filter(|n| n.kind() == "list_item") {
-                    let Some(mark) = item
-                        .named_child(0)
-                        .filter(|n| n.kind().starts_with("list_marker_"))
-                    else {
-                        break;
-                    };
-                    let token = text.slice(mark.byte_range()).to_string();
-                    let digits = next.to_string();
-                    if token.trim() != format!("{digits}{sep}") {
-                        break;
-                    }
-                    let pos = mark.start_byte() + (token.len() - token.trim_start().len());
-                    next += 1;
-                    changes.push(pos..pos + digits.len(), next.to_string());
-                    sibling = item.next_named_sibling();
-                }
-            }
-            from + 1 + continuation.len()
+        let Some(caret) = plan(state, backspace, &mut changes) else {
+            return;
         };
         cx.stop_propagation();
         editor.update(cx, |s, cx| {
@@ -145,31 +48,185 @@ impl Workspace {
             return;
         }
         let range = state.selected_range();
-        let Some(parser) = syntax::parsed(state) else {
-            return;
-        };
-        let Some(node) = parser.tree().and_then(|tree| {
-            tree.root_node()
-                .descendant_for_byte_range(range.start, range.end)
-        }) else {
-            return;
-        };
-        // The block tree exposes inline regions, not their inner formatting.
-        // Prefer normal paste where the selection may cross markup.
-        if node.kind() != "inline"
-            || state
-                .text()
-                .slice(node.byte_range())
-                .chars()
-                .any(|c| matches!(c, '[' | ']' | '<' | '>' | '\x60' | '*' | '\\' | '\n'))
-        {
+        if plain_label(state, &range) != Some(true) {
             return;
         }
+        let reversed = state.is_selection_reversed();
         let value = format!("[{}]({link})", state.selected_text());
         cx.stop_propagation();
         editor.update(cx, |s, cx| {
             s.replace(value, w, cx);
-            s.set_selected_range(range.start + 1..range.end + 1, cx);
+            s.set_selected_range_with_direction(range.start + 1..range.end + 1, reversed, cx);
         });
+    }
+}
+
+// In a nested list, continuation columns are spaces except where a quote
+// marker has to be carried forward. Empty separator lines omit final padding.
+fn padding(parents: &[Layer], width: usize) -> String {
+    let mut value = String::new();
+    for quote in parents.iter().filter(|p| p.quote && p.start < width) {
+        value.push_str(&" ".repeat(quote.start.saturating_sub(value.len())));
+        value.push('>');
+    }
+    if !parents.is_empty() {
+        value.push_str(&" ".repeat(width.saturating_sub(value.len())));
+    }
+    value
+}
+
+fn plan(state: &EditorState, backspace: bool, changes: &mut edits::Changes) -> Option<usize> {
+    let levels = context::layers(state, backspace)?;
+    let (current, parents) = levels.split_last()?;
+    let text = state.text();
+    let pos = state.cursor();
+    let point = text.offset_to_point(pos);
+    let row = point.row;
+    let start = pos - point.column;
+    let line = text.slice_line(row).to_string();
+    let continued = !current.quote && current.row < row;
+    if point.column < current.end {
+        return None;
+    }
+    if backspace {
+        let stop = current.end + usize::from(current.content > current.end);
+        if point.column > stop && line.get(stop..point.column)?.trim().is_empty() {
+            changes.push(start + stop..pos, String::new());
+            return Some(start + stop);
+        }
+        if point.column != stop || current.start >= stop {
+            return None;
+        }
+        let marker = line.get(current.start..point.column)?;
+        if (continued && !marker.trim().is_empty()) || (current.quote && marker.trim() != ">") {
+            return None;
+        }
+        let from = start + current.start;
+        if !current.quote && !continued && !current.first {
+            changes.push(
+                from..start + current.content,
+                " ".repeat(current.content - current.start),
+            );
+            return Some(start + current.content);
+        }
+        changes.push(from..pos, String::new());
+        return Some(from);
+    }
+    let separator = || padding(parents, parents.last().map_or(0, |p| p.end));
+    let empty = line
+        .get(current.content..)
+        .is_some_and(|s| s.trim().is_empty());
+    if !current.quote && !continued && empty {
+        // An empty second item first turns a tight list into a loose one.
+        // Another Enter, or an empty later item, exits just the inner list.
+        if current.second && row > 0 && !context::blank(text, row - 1) {
+            let value = format!("{}\n", separator());
+            let caret = pos + value.len();
+            changes.push(start..start, value);
+            return Some(caret);
+        }
+        let (from, value) = match parents.last() {
+            None => (0, String::new()),
+            Some(p) if p.quote => (p.content, String::new()),
+            Some(p) => (p.start, p.next.clone()),
+        };
+        if from > point.column || !line.is_char_boundary(from) {
+            return None;
+        }
+        let caret = start + from + value.len();
+        changes.push(start + from..pos, value);
+        current.renumber(changes, false);
+        if let Some(p) = parents.last() {
+            p.renumber(changes, true)
+        }
+        return Some(caret);
+    }
+    if current.quote && empty && row > 0 && line.get(current.start..)?.trim() == ">" {
+        let previous = text.slice_line(row - 1).to_string();
+        if previous
+            .get(current.start..)
+            .is_some_and(|s| s.trim_end() == ">")
+        {
+            changes.push(
+                text.line_start_offset(row - 1) + current.start..start - 1,
+                String::new(),
+            );
+            changes.push(
+                start + current.start..text.line_end_offset(row),
+                String::new(),
+            );
+            return Some(changes.map(pos));
+        }
+    }
+    let mut insert = String::from("\n");
+    if current.loose {
+        insert.push_str(&separator());
+        insert.push('\n');
+    }
+    if continued {
+        if line.trim().is_empty() {
+            return None;
+        }
+        let prefix = line
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_digit() || b".)-+*>".contains(b))
+            .count();
+        if prefix >= current.content {
+            insert.push_str(&padding(&levels, current.content));
+        }
+    } else {
+        insert.push_str(&padding(parents, current.start));
+        insert.push_str(&current.next);
+    }
+    let from = start + line.get(..point.column)?.trim_end().len();
+    let caret = from + insert.len();
+    changes.push(from..pos, insert);
+    current.renumber(changes, true);
+    Some(caret)
+}
+
+fn plain_label(state: &EditorState, selection: &Range<usize>) -> Option<bool> {
+    let parser = syntax::parsed(state)?;
+    let region = parser
+        .tree()?
+        .root_node()
+        .descendant_for_byte_range(selection.start, selection.end)?;
+    if region.kind() != "inline" {
+        return Some(false);
+    }
+    // A quote/list continuation prefix inside a selection is block markup.
+    if region.named_children(&mut region.walk()).any(|child| {
+        child.kind() == "block_continuation"
+            && child.start_byte() < selection.end
+            && child.end_byte() > selection.start
+    }) {
+        return Some(false);
+    }
+    let range = selection.start - region.start_byte()..selection.end - region.start_byte();
+    let text = Rope::from(state.text().slice(region.byte_range()).to_string().as_str());
+    let mut inline = SyntaxHighlighter::new("markdown_inline");
+    if !inline.update(None, &text, Some(Duration::from_millis(50))) {
+        return None;
+    }
+    let mut parent = inline.tree()?.root_node();
+    // Formatting elsewhere in this same paragraph is irrelevant. Follow
+    // enclosing emphasis but reject labels crossing a delimiter or nested
+    // in a link, code span, HTML, image, escape or other inline construct.
+    'scan: loop {
+        let mut cursor = parent.walk();
+        for child in parent.named_children(&mut cursor) {
+            if child.end_byte() < range.start || child.start_byte() > range.end {
+                continue;
+            }
+            if matches!(child.kind(), "emphasis" | "strong_emphasis")
+                && child.start_byte() < range.start
+                && child.end_byte() > range.end
+            {
+                parent = child;
+                continue 'scan;
+            }
+            return Some(false);
+        }
+        return Some(true);
     }
 }

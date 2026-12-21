@@ -502,6 +502,13 @@ impl Workspace {
                 tab.revision += 1;
                 let name = tab.name();
                 this.count_words(id, w, cx);
+                if this
+                    .tabs
+                    .get(this.layout.active)
+                    .is_some_and(|t| t.id == id)
+                {
+                    this.refresh_preview(cx);
+                }
                 this.sync_title(w);
                 this.schedule(cx);
                 this.warn(

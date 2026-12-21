@@ -1,14 +1,22 @@
-//! Regex decorations are independent of the editor selection and undo history.
+//! A query is evaluated on one immutable revision. Cache only its byte ranges.
+//! Moving the caret or the viewport never searches the full document again.
 use super::*;
 use input::{RangeDecoration, RangeDecorationCollection, RangeDecorationStyle};
+use std::ops::Range;
 
+const BLOCK: usize = 4096;
+const MAX_MARKS: usize = 16_384;
 pub(super) struct Preview {
     marks: RangeDecorationCollection,
-    // An edit, a query change or a scroll outside the cached region invalidates
-    // the pending job. Even a completed task may have a queued UI callback.
-    key: Option<(u64, usize)>,
+    revision: Option<u64>,
     serial: u64,
     job: Option<Task<()>>,
+    ranges: Vec<Range<usize>>,
+    painted: Option<usize>,
+    error: Option<Error>,
+    // When a literal query exceeds the bounded full-document index, fetch
+    // only a neighborhood on demand. Navigation remains unrestricted.
+    dense: bool,
 }
 
 impl Preview {
@@ -17,17 +25,68 @@ impl Preview {
             marks: editor.update(cx, |s, cx| {
                 s.create_range_decorations_collection(vec![], cx)
             }),
-            key: None,
+            revision: None,
             serial: 0,
             job: None,
+            ranges: vec![],
+            painted: None,
+            error: None,
+            dense: false,
         }
     }
 
     pub(super) fn reset(&mut self, cx: &mut Cx) {
         self.serial += 1;
         self.job = None;
-        self.key = None;
+        self.revision = None;
+        self.painted = None;
+        self.ranges = vec![];
+        self.dense = false;
+        self.error = None;
         self.marks.clear(cx);
+    }
+
+    pub(super) fn label(&self, current: Range<usize>, s: &Workspace) -> String {
+        if self.revision.is_none() || self.dense {
+            return String::new();
+        }
+        if self.job.is_some() {
+            return "…".into();
+        }
+        if let Some(e) = &self.error {
+            return match e {
+                Error::Matches => s.tr("匹配过多", "Too many"),
+                _ => s.tr("查询无效", "Invalid query"),
+            }
+            .into();
+        }
+        // Include zero-width regex matches in navigation and in the count.
+        let index = self
+            .ranges
+            .binary_search_by_key(&current.start, |r| r.start)
+            .ok()
+            .filter(|&i| self.ranges[i] == current)
+            .map_or(0, |i| i + 1);
+        format!("{index}/{}", self.ranges.len())
+    }
+
+    fn paint(&mut self, block: usize, cx: &mut Cx) {
+        let anchor = block * BLOCK;
+        let first = self.ranges.partition_point(|r| r.end < anchor);
+        let color = cx.theme().primary.opacity(0.24);
+        let marks = self.ranges[first.saturating_sub(BLOCK)..]
+            .iter()
+            .take_while(|r| r.start < anchor.saturating_add(128 * 1024))
+            .take(MAX_MARKS)
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                RangeDecoration::new(r.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        self.painted = Some(block);
+        self.marks.set(marks, cx);
     }
 }
 
@@ -36,99 +95,96 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.layout.active) else {
             return;
         };
-        let Some(p) = tab
-            .search
-            .as_mut()
-            .filter(|p| p.open && p.custom_preview(cx) && p.line.is_none())
-        else {
+        let Some(p) = tab.search.as_mut().filter(|p| p.open && p.line.is_none()) else {
             return;
         };
         let query = p.query.read(cx).value();
         let state = tab.editor.read(cx);
         if query.is_empty() || query.len() > MAX_PATTERN || state.is_composing() || p.composing(cx)
         {
-            if p.preview.key.is_some() {
+            if p.preview.revision.is_some() {
                 p.preview.reset(cx);
             }
             return;
         }
-        // Anchor a bounded interval near the viewport, with overlap for
-        // multiline matches and lookarounds, including on very long lines.
-        const BLOCK: usize = 32 * 1024;
-        let text = state.text();
-        let block = if text.len() <= BLOCK * 4 {
-            0
-        } else {
-            state.text_bounds().map_or(state.cursor(), |b| {
-                state.index_for_mouse_position(b.origin).0
-            }) / BLOCK
-        };
+        let block = state.text_bounds().map_or(state.cursor(), |b| {
+            state.index_for_mouse_position(b.origin).0
+        }) / BLOCK;
         let (id, revision) = (tab.id, tab.revision);
-        if p.preview.key == Some((revision, block)) {
-            return;
+        let preview = &mut p.preview;
+        if preview.revision == Some(revision) {
+            if preview.job.is_some() || preview.painted == Some(block) {
+                return;
+            }
+            if !preview.dense {
+                preview.paint(block, cx);
+                return;
+            }
+        } else {
+            preview.reset(cx);
+            preview.revision = Some(revision);
         }
-        let rope = text.clone();
+        let serial = preview.serial;
+        let dense = preview.dense;
+        let rope = tab.editor.read(cx).text().clone();
         let options = p.options;
-        p.preview.reset(cx);
-        p.preview.key = Some((revision, block));
-        let serial = p.preview.serial;
         let wait = cx.background_executor().timer(Duration::from_millis(65));
-        p.preview.job = Some(cx.spawn(async move |weak, cx| {
+        preview.job = Some(cx.spawn(async move |weak, cx| {
             wait.await;
-            let ranges = cx
+            let result = cx
                 .background_spawn(async move {
-                    let mut start = block.saturating_sub(1) * BLOCK;
-                    let mut end = (start + 4 * BLOCK).min(rope.len());
-                    while start > 0 && !rope.is_char_boundary(start) {
-                        start -= 1;
-                    }
-                    while end < rope.len() && !rope.is_char_boundary(end) {
-                        end += 1;
-                    }
-                    let slice = rope.slice(start..end).to_string();
-                    let Ok(Some(Outcome::Select(matches))) =
-                        engine::run(&slice, &query, "", 0..0, Operation::Preview, options)
-                    else {
-                        return vec![];
+                    let span = if dense {
+                        let start =
+                            rope.floor_char_boundary((block * BLOCK).saturating_sub(32 * 1024));
+                        let end = rope.ceil_char_boundary((start + 128 * 1024).min(rope.len()));
+                        start..end
+                    } else {
+                        0..rope.len()
                     };
-                    matches
-                        .into_iter()
-                        .filter_map(|m| {
-                            // A clipped edge can look like a false ^ or $.
-                            if (start > 0 && m.start == 0)
-                                || (end < rope.len() && m.end == slice.len())
-                            {
-                                return None;
-                            }
-                            Some(start + m.start..start + m.end)
-                        })
-                        .collect::<Vec<_>>()
+                    let text = rope.slice(span.clone()).to_string();
+                    let mut ranges =
+                        match engine::run(&text, &query, "", 0..0, Operation::Preview, options)? {
+                            Some(Outcome::Select(ranges)) => ranges,
+                            _ => Vec::new(),
+                        };
+                    if span.start != 0 {
+                        for r in &mut ranges {
+                            r.start += span.start;
+                            r.end += span.start;
+                        }
+                    }
+                    Ok::<_, Error>(ranges)
                 })
                 .await;
             let _ = weak.update(cx, |s, cx| {
                 let Some(tab) = s
                     .tabs
-                    .get(s.layout.active)
+                    .get_mut(s.layout.active)
                     .filter(|t| t.id == id && t.revision == revision)
                 else {
                     return;
                 };
-                let Some(panel) = tab.search.as_ref().filter(|p| p.preview.serial == serial) else {
+                let Some(panel) = tab.search.as_mut().filter(|p| p.preview.serial == serial) else {
                     return;
                 };
-                if s.composing(cx) {
+                if tab.editor.read(cx).is_composing() || panel.composing(cx) {
+                    panel.preview.reset(cx);
                     return;
                 }
-                let color = cx.theme().primary.opacity(0.24);
-                let marks = ranges
-                    .into_iter()
-                    .map(|range| {
-                        RangeDecoration::new(range)
-                            .with_style(RangeDecorationStyle::Fill)
-                            .with_color(color)
-                    })
-                    .collect();
-                panel.preview.marks.set(marks, cx);
+                let preview = &mut panel.preview;
+                preview.job = None;
+                match result {
+                    Err(Error::Matches) if !options.regex && !dense => preview.dense = true,
+                    Err(error) => preview.error = Some(error),
+                    Ok(ranges) => {
+                        preview.ranges = ranges;
+                        if dense {
+                            preview.paint(block, cx);
+                        }
+                    }
+                }
+                s.refresh_preview(cx);
+                cx.notify();
             });
         }));
     }

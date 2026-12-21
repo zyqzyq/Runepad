@@ -1,5 +1,8 @@
 //! Compute a single editor transaction on a read-only snapshot. Literal and
 //! regex navigation use the same UTF-8 ranges, including when the panel is shut.
+mod literal;
+mod pattern;
+mod positions;
 use std::ops::Range;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -22,7 +25,7 @@ pub(super) enum Operation {
 #[derive(Debug, PartialEq)]
 pub(super) enum Outcome {
     Select(Vec<Range<usize>>),
-    Replace(Range<usize>, String, Option<Range<usize>>),
+    Replace(Range<usize>, String),
     ReplaceAll(String, usize),
 }
 
@@ -64,6 +67,7 @@ pub(super) fn unquote(raw: &str) -> String {
 }
 
 enum Capture<'a> {
+    Literal(Range<usize>, bool),
     Linear(regex::Captures<'a>),
     Extended(fancy_regex::Captures<'a, str>),
 }
@@ -71,6 +75,7 @@ enum Capture<'a> {
 impl Capture<'_> {
     fn range(&self, index: usize) -> Option<Range<usize>> {
         match self {
+            Self::Literal(range, _) => (index == 0).then(|| range.clone()),
             Self::Linear(cap) => cap.get(index).map(|m| m.range()),
             Self::Extended(cap) => cap.get(index).map(|m| m.range()),
         }
@@ -81,6 +86,7 @@ impl Capture<'_> {
 enum Part<'a> {
     Text(&'a str),
     Group(usize),
+    Numbered(usize),
 }
 
 // Parse once and validate every group *before* editing. CodeMirror uses the
@@ -119,7 +125,7 @@ fn parts<'a>(mut raw: &'a str, names: &[Option<&str>]) -> Result<Vec<Part<'a>>, 
                 continue;
             }
             raw = &raw[consumed..];
-            Part::Group(index)
+            Part::Numbered(index)
         } else {
             let Some(braced) = raw.strip_prefix('{') else {
                 result.push(Part::Text("$"));
@@ -161,6 +167,13 @@ fn expand(
         let value = match part {
             Part::Text(literal) => literal,
             Part::Group(i) => cap.range(*i).and_then(|r| text.get(r)).unwrap_or(""),
+            // The two pinned CodeMirror versions concatenate the numbered
+            // capture with the unused suffix. An unmatched alternative is
+            // JavaScript undefined. Braced GPUI references keep empty text.
+            Part::Numbered(i) => cap
+                .range(*i)
+                .and_then(|r| text.get(r))
+                .unwrap_or("undefined"),
         };
         append(out, value)?;
     }
@@ -173,7 +186,7 @@ pub(super) fn word_char(c: char) -> bool {
 
 // CodeMirror only rejects a boundary that actually splits a word. A dash
 // between two words and a zero-width regex match are both valid.
-fn whole_word(text: &str, range: &Range<usize>) -> bool {
+pub(super) fn whole_word(text: &str, range: &Range<usize>) -> bool {
     range.is_empty()
         || [range.start, range.end].into_iter().all(|at| {
             !text[..at].chars().next_back().is_some_and(word_char)
@@ -181,98 +194,61 @@ fn whole_word(text: &str, range: &Range<usize>) -> bool {
         })
 }
 
-// Literal navigation may start inside a prior occurrence (aa in aaa).
-// Replacement and Select All must still visit non-overlapping ranges.
-fn literal_matches<'a>(
-    re: &'a regex::Regex,
+// CodeMirror searches a bounded prefix for Previous, and starts the
+// next search at the caret. Keep the context before the start position
+// for lookbehind. A replacement itself always checks the full source.
+fn navigation<'a>(
     text: &'a str,
-    cursor: Range<usize>,
+    start: usize,
     op: Operation,
-    word: bool,
+    mut find: impl FnMut(&'a str, usize) -> Result<Option<Capture<'a>>, Error> + 'a,
 ) -> impl Iterator<Item = Result<Capture<'a>, Error>> + 'a {
-    let mut start = 0;
+    let mut prefix = op == Operation::Prev && start != 0;
+    let mut at = if prefix { 0 } else { start };
+    let mut wrapped = start == 0;
+    let mut last_end = None;
     std::iter::from_fn(move || {
         loop {
-            let cap = re.captures_at(text, start)?;
-            let range = cap.get(0)?.range();
-            let accepted = !word || whole_word(text, &range);
-            start = if !accepted || op == Operation::Prev {
-                text.ceil_char_boundary(range.start + 1)
-            } else if op == Operation::Replace
-                && range.start < cursor.start
-                && cursor.start < range.end
-            {
-                cursor.start
-            } else if matches!(op, Operation::Next | Operation::Replace)
-                && range.start < cursor.end
-                && cursor.end < range.end
-            {
-                cursor.end
+            let source = if prefix { &text[..start] } else { text };
+            let result = if at <= source.len() {
+                find(source, at)
             } else {
-                range.end
+                Ok(None)
             };
-            if accepted {
-                return Some(Ok(Capture::Linear(cap)));
+            let cap = match result {
+                Err(e) => return Some(Err(e)),
+                Ok(Some(cap)) => cap,
+                Ok(None) if !wrapped => {
+                    prefix = !prefix;
+                    at = if prefix { 0 } else { start };
+                    wrapped = true;
+                    last_end = None;
+                    continue;
+                }
+                Ok(None) => return None,
+            };
+            let range = cap.range(0)?;
+            // A zero-width assertion can appear only because the prefix
+            // ends at the caret. It must never authorize an insertion.
+            if prefix && op == Operation::Replace && range.start == start {
+                return None;
             }
+            if range.is_empty() {
+                at = if range.end == source.len() {
+                    source.len() + 1
+                } else {
+                    source.ceil_char_boundary(range.end + 1)
+                };
+                if last_end == Some(range.start) {
+                    continue;
+                }
+            } else {
+                at = range.end;
+            }
+            last_end = Some(range.end);
+            return Some(Ok(cap));
         }
     })
-}
-
-// The WebView ran RegExp with the u flag. JS shorthand word and digit classes
-// still use ASCII, whereas Rust makes both Unicode by default. Keep escaped
-// backslashes intact, including those inside bracket expressions.
-fn web_pattern(query: &str, extended: bool) -> String {
-    let mut pattern = String::with_capacity(query.len());
-    let mut chars = query.chars();
-    let mut in_class = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            let Some(escaped) = chars.next() else {
-                pattern.push(ch);
-                break;
-            };
-            match escaped {
-                'd' => pattern.push_str("[0-9]"),
-                'D' => pattern.push_str("[^0-9]"),
-                'w' => pattern.push_str("[a-zA-Z0-9_]"),
-                'W' => pattern.push_str("[^a-zA-Z0-9_]"),
-                's' => pattern.push_str(r"[\t-\r\x20\u{a0}\u{feff}\p{Zs}\u{2028}\u{2029}]"),
-                'S' => pattern.push_str(r"[^\t-\r\x20\u{a0}\u{feff}\p{Zs}\u{2028}\u{2029}]"),
-                'b' if in_class => pattern.push_str(r"\x08"),
-                // fancy-regex does not allow disabling Unicode inline.
-                // Spell the boundary with non-capturing assertions there.
-                'b' if extended => pattern.push_str(
-                    r"(?:(?<![a-zA-Z0-9_])(?=[a-zA-Z0-9_])|(?<=[a-zA-Z0-9_])(?![a-zA-Z0-9_]))",
-                ),
-                'B' if extended => pattern.push_str(
-                    r"(?:(?<![a-zA-Z0-9_])(?![a-zA-Z0-9_])|(?<=[a-zA-Z0-9_])(?=[a-zA-Z0-9_]))",
-                ),
-                'b' => pattern.push_str(r"(?-u:\b)"),
-                'B' => pattern.push_str(r"(?-u:\B)"),
-                _ => {
-                    pattern.push(ch);
-                    pattern.push(escaped);
-                }
-            }
-        } else {
-            if ch == '[' && !in_class && chars.as_str().starts_with("^]") {
-                // JavaScript's negated empty class includes logical newlines.
-                chars.nth(1);
-                pattern.push_str("(?s:.)");
-                continue;
-            } else if ch == '[' && !in_class && chars.as_str().starts_with(']') {
-                chars.next();
-                pattern.push_str(r"[^\s\S]");
-                continue;
-            } else if ch == '[' {
-                in_class = true;
-            } else if ch == ']' {
-                in_class = false;
-            }
-            pattern.push(ch);
-        }
-    }
-    pattern
 }
 
 pub(super) fn run(
@@ -283,57 +259,78 @@ pub(super) fn run(
     op: Operation,
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
+    run_mapped(
+        text,
+        query,
+        replacement,
+        &mut [(cursor, false)],
+        op,
+        options,
+    )
+}
+
+pub(super) fn run_mapped(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    selections: &mut [(Range<usize>, bool)],
+    op: Operation,
+    options: Options,
+) -> Result<Option<Outcome>, Error> {
+    let cursor = selections.first().map_or(0..0, |(r, _)| r.clone());
     if query.is_empty() {
         return Ok(None);
     }
     if query.len() > MAX_PATTERN {
         return Err(Error::Pattern("8192 bytes".into()));
     }
-    let pattern = if options.regex {
-        web_pattern(query, false)
-    } else {
-        regex::escape(&unquote(query))
-    };
     let linear;
     let extended;
     let names: Vec<_>;
     let matches: Box<dyn Iterator<Item = Result<Capture<'_>, Error>> + '_>;
-    match regex::RegexBuilder::new(&pattern)
-        .multi_line(true)
-        .case_insensitive(!options.case)
-        .size_limit(2 << 20)
-        .build()
-    {
-        Ok(re) => {
-            linear = re;
-            names = linear.capture_names().collect();
-            matches = if !options.regex
-                && (options.word
-                    || matches!(op, Operation::Next | Operation::Prev | Operation::Replace))
-            {
-                Box::new(literal_matches(
-                    &linear,
-                    text,
-                    cursor.clone(),
-                    op,
-                    options.word,
-                ))
-            } else {
-                Box::new(linear.captures_iter(text).map(|c| Ok(Capture::Linear(c))))
-            };
-        }
-        // Only take the backtracking path for lookarounds or backreferences.
-        Err(_)
-            if options.regex
-                && (["(?=", "(?!", "(?<=", "(?<!", "\\k<"]
+    if !options.regex {
+        names = Vec::new();
+        matches = Box::new(literal::matches(text, &unquote(query), options, op));
+    } else {
+        let separators = text.contains(['\r', '\u{2028}', '\u{2029}']);
+        let folded = !options.case && text.contains(['ſ', 'K']);
+        let seek = match op {
+            Operation::Prev | Operation::Replace => Some(cursor.start),
+            Operation::Next => Some(cursor.end),
+            _ => None,
+        };
+        let pattern = pattern::translate(query, false, separators, folded);
+        match regex::RegexBuilder::new(&pattern)
+            .multi_line(true)
+            .case_insensitive(!options.case)
+            .size_limit(2 << 20)
+            .build()
+        {
+            Ok(re) => {
+                linear = re;
+                names = linear.capture_names().collect();
+                matches = if let Some(start) = seek {
+                    Box::new(navigation(text, start, op, |source, at| {
+                        Ok(linear.captures_at(source, at).map(Capture::Linear))
+                    }))
+                } else {
+                    Box::new(linear.captures_iter(text).map(|c| Ok(Capture::Linear(c))))
+                };
+            }
+            // Only take the backtracking path for lookarounds or backreferences.
+            Err(_)
+                if (["(?=", "(?!", "(?<=", "(?<!", "\\k<"]
                     .iter()
                     .any(|s| pattern.contains(s))
                     || pattern
                         .as_bytes()
                         .windows(2)
                         .any(|w| w[0] == b'\\' && w[1].is_ascii_digit())) =>
-        {
-            extended = fancy_regex::RegexBuilder::new(&format!("(?m){}", web_pattern(query, true)))
+            {
+                extended = fancy_regex::RegexBuilder::new(&format!(
+                    "(?m){}",
+                    pattern::translate(query, true, separators, folded)
+                ))
                 .case_insensitive(!options.case)
                 .backtrack_limit(500_000)
                 .max_prog_size(100_000)
@@ -341,13 +338,23 @@ pub(super) fn run(
                 .delegate_dfa_size_limit(2 << 20)
                 .build()
                 .map_err(|e| Error::Pattern(e.to_string()))?;
-            names = extended.capture_names().collect();
-            matches = Box::new(extended.captures_iter(text).map(|cap| {
-                cap.map(Capture::Extended)
-                    .map_err(|e| Error::Pattern(e.to_string()))
-            }));
+                names = extended.capture_names().collect();
+                matches = if let Some(start) = seek {
+                    Box::new(navigation(text, start, op, |source, at| {
+                        extended
+                            .captures_from_pos(source, at)
+                            .map(|c| c.map(Capture::Extended))
+                            .map_err(|e| Error::Pattern(e.to_string()))
+                    }))
+                } else {
+                    Box::new(extended.captures_iter(text).map(|cap| {
+                        cap.map(Capture::Extended)
+                            .map_err(|e| Error::Pattern(e.to_string()))
+                    }))
+                };
+            }
+            Err(err) => return Err(Error::Pattern(err.to_string())),
         }
-        Err(err) => return Err(Error::Pattern(err.to_string())),
     }
 
     let replacement = if matches!(op, Operation::Replace | Operation::ReplaceAll) {
@@ -364,31 +371,30 @@ pub(super) fn run(
         vec![Part::Text(&replacement)]
     };
     let mut selected = Vec::new();
+    let mut positions = (op == Operation::ReplaceAll).then(|| positions::Map::new(selections));
     let mut output = String::new();
     let mut last = 0;
     let mut total = 0;
     let mut first = None;
     let mut candidate = None;
-    let mut replaced = false;
+
     for cap in matches {
         let cap = cap?;
         let Some(range) = cap.range(0) else { continue };
         if options.regex && options.word && !whole_word(text, &range) {
             continue;
         }
+        if matches!(op, Operation::Replace | Operation::ReplaceAll)
+            && matches!(cap, Capture::Literal(_, false))
+        {
+            continue;
+        }
         total += 1;
-        if total > 200_000 && options.regex {
+        if total > 200_000 && (options.regex || op == Operation::Preview) {
             return Err(Error::Matches);
         }
         match op {
-            Operation::Preview => {
-                if !range.is_empty() {
-                    selected.push(range);
-                    if selected.len() >= 16_384 {
-                        break;
-                    }
-                }
-            }
+            Operation::Preview => selected.push(range),
             Operation::Select => {
                 if total > MAX_SELECTIONS {
                     return Err(Error::Selections);
@@ -397,10 +403,17 @@ pub(super) fn run(
             }
             Operation::ReplaceAll => {
                 append(&mut output, &text[last..range.start])?;
+                let start = output.len();
                 expand(&mut output, text, &cap, &template)?;
+                if let Some(map) = &mut positions {
+                    map.track(range.clone(), start..output.len());
+                }
                 last = range.end;
             }
             Operation::Prev => {
+                if candidate.is_some() && range.end > cursor.start {
+                    break;
+                }
                 if range.end <= cursor.start && range != cursor {
                     candidate = Some(range.clone());
                 }
@@ -409,17 +422,17 @@ pub(super) fn run(
             Operation::Next | Operation::Replace => {
                 if op == Operation::Replace && range == cursor {
                     expand(&mut output, text, &cap, &template)?;
-                    replaced = true;
-                } else if range.start >= cursor.end && range != cursor {
-                    if replaced {
-                        let shift = |at| at - cursor.len() + output.len();
-                        candidate = Some(shift(range.start)..shift(range.end));
-                        break;
-                    }
-                    return Ok(Some(Outcome::Select(vec![range])));
-                } else {
-                    first.get_or_insert(range);
+                    return Ok(Some(Outcome::Replace(cursor, output)));
                 }
+                let start = if op == Operation::Replace {
+                    cursor.start
+                } else {
+                    cursor.end
+                };
+                if range.start >= start && range != cursor {
+                    return Ok(Some(Outcome::Select(vec![range])));
+                }
+                first.get_or_insert(range);
             }
         }
     }
@@ -430,14 +443,12 @@ pub(super) fn run(
         Operation::Preview | Operation::Select => Some(Outcome::Select(selected)),
         Operation::ReplaceAll => {
             append(&mut output, &text[last..])?;
+            if let Some(map) = positions {
+                map.finish(selections);
+            }
             Some(Outcome::ReplaceAll(output, total))
         }
-        Operation::Replace if replaced => {
-            // An overlapping literal at the old selection's start was just
-            // changed. Its original offsets are no longer valid.
-            let wrap = first.filter(|r| r.end <= cursor.start);
-            Some(Outcome::Replace(cursor, output, candidate.or(wrap)))
-        }
+
         _ => candidate.or(first).map(|r| Outcome::Select(vec![r])),
     })
 }
@@ -474,7 +485,7 @@ mod tests {
         }
         assert_eq!(
             run("07", "(?P<hour>07)", "$$${hour}h", 0..2, Replace, RX).unwrap(),
-            Some(Outcome::Replace(0..2, "$07h".into(), None))
+            Some(Outcome::Replace(0..2, "$07h".into()))
         );
         assert_eq!(
             run(
@@ -494,9 +505,12 @@ mod tests {
         );
         assert_eq!(
             run("axbxb", "b", "β", 2..3, Replace, RX).unwrap(),
-            Some(Outcome::Replace(2..3, "β".into(), Some(5..6)))
+            Some(Outcome::Replace(2..3, "β".into()))
         );
         assert!(run("abc", "(", "", 0..0, Next, RX).is_err());
+        for bad in [r"(a)\2", r"(?<x>abc)\k<y>"] {
+            assert!(run("abc", bad, "X", 0..0, ReplaceAll, RX).is_err());
+        }
         assert!(run(&"x".repeat(1025), "x", "", 0..0, Select, RX).is_err());
         assert!(
             run(
@@ -514,6 +528,20 @@ mod tests {
     #[test]
     fn lookaround_backreference_and_zero_width_unicode() {
         for (pattern, replacement, text, expected, count) in [
+            (r"\uD83D\uDE42", "x", "🙂🙃", "x🙃", 1),
+            (r"\u{1F642}", "x", "🙂🙃", "x🙃", 1),
+            (r"[[]", "x", "a[b", "axb", 1),
+            (r"[a&&b]", "x", "a&b", "xxx", 3),
+            (r"a\/b", "x", "a/b", "x", 1),
+            (r"\cI", "x", "a\tb", "axb", 1),
+            (r"^.$", "x", "a\u{2028}b\u{2029}c", "x\u{2028}x\u{2029}x", 3),
+            (r".", "x", "a\u{2028}b\u{2029}c", "x\u{2028}x\u{2029}x", 3),
+            (r"(?<name>foo) \k<name>", "$1", "foo foo", "foo", 1),
+            (r"(?<a>x)\1\k<a>", "$1$2", "xxx", "x$2", 1),
+            (r"(?<字>中)(文)\k<字>\2", "$1$2", "中文中文", "中文", 1),
+            (r"(a)?b\1", "$1$2", "b", "undefined$2", 1),
+            (r"(?<a>x)?b\k<a>", "${a}y", "b xbx", "y xy", 2),
+            ("(a)|(bc)", "$1/$2", "a bc", "a/undefined undefined/bc", 2),
             (r"(?<=ab+)x", "y", "ax abx abbbx", "ax aby abbby", 2),
             (r"\bcat(?=猫)", "x", "中cat猫", "中x猫", 1),
             (r"\Bat(?=猫)", "x", "中cat猫", "中cx猫", 1),
@@ -542,6 +570,51 @@ mod tests {
     }
 
     #[test]
+    fn regex_previous_and_wrap_use_the_cursor_as_the_search_boundary() {
+        for (text, pattern, at, op, expected) in [
+            ("aaaa", "aa", 1, Prev, 1..3),
+            ("aaaa", "aa", 3, Next, 0..2),
+            ("aaaa", "a+", 2, Prev, 0..2),
+            ("abc", "b$", 2, Next, 1..2),
+            ("foobarfoobar", "foo(?=bar)", 3, Prev, 6..9),
+        ] {
+            let Some(Outcome::Select(found)) = run(text, pattern, "", at..at, op, RX).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(found[0], expected);
+        }
+        assert_eq!(run("abc", "(?<=b)$", "!", 2..2, Replace, RX).unwrap(), None);
+    }
+
+    #[test]
+    fn regex_starts_at_the_selection_and_keeps_assertion_context() {
+        for pattern in ["aa", "(?<=a)aa", "a(?=a)a"] {
+            let Some(Outcome::Select(found)) = run("aaaa", pattern, "", 1..1, Next, RX).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(found[0], 1..3);
+            assert_eq!(
+                run("aaaa", pattern, "X", 1..3, Replace, RX).unwrap(),
+                Some(Outcome::Replace(1..3, "X".into()))
+            );
+        }
+        assert_eq!(
+            run(
+                "Sſ kK",
+                r"\b\w+\b",
+                "X",
+                0..0,
+                ReplaceAll,
+                Options { case: false, ..RX }
+            )
+            .unwrap(),
+            Some(Outcome::ReplaceAll("X X".into(), 2))
+        );
+    }
+
+    #[test]
     fn navigation_respects_overlapping_literals_and_punctuation_boundaries() {
         for op in [Next, Prev] {
             let Some(Outcome::Select(found)) =
@@ -553,7 +626,7 @@ mod tests {
         }
         assert_eq!(
             run("aaa", "aa", "x", 1..3, Replace, Options::default()).unwrap(),
-            Some(Outcome::Replace(1..3, "x".into(), None))
+            Some(Outcome::Replace(1..3, "x".into()))
         );
         assert_eq!(
             run("aaa", "aa", "x", 0..0, ReplaceAll, Options::default()).unwrap(),
@@ -571,6 +644,47 @@ mod tests {
             );
         }
         assert_eq!(run("abc", "[]", "", 0..0, Next, RX).unwrap(), None);
+    }
+
+    #[test]
+    fn literal_nfkd_maps_to_source_and_never_replaces_partial_characters() {
+        let text = "é e\u{301} e Ｅ ﬁ";
+        assert_eq!(
+            run(text, "e", "", 0..0, Select, Options::default()).unwrap(),
+            Some(Outcome::Select(vec![0..2, 3..4, 7..8, 9..12]))
+        );
+        for (query, result, count) in [
+            ("é", "X X e Ｅ ﬁ", 2),
+            ("e", "é X\u{301} X X ﬁ", 3),
+            ("fi", "é e\u{301} e Ｅ X", 1),
+        ] {
+            assert_eq!(
+                run(text, query, "X", 0..0, ReplaceAll, Options::default()).unwrap(),
+                Some(Outcome::ReplaceAll(result.into(), count))
+            );
+        }
+        for op in [Replace, ReplaceAll] {
+            assert_eq!(
+                run("ﬁ", "f", "X", 0..3, op, Options::default()).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            run(
+                "Ｅ",
+                "e",
+                "x",
+                0..0,
+                ReplaceAll,
+                Options {
+                    case: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(run("Ｅ", "E", "x", 0..0, ReplaceAll, RX).unwrap(), None);
     }
 
     #[test]

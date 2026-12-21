@@ -539,6 +539,12 @@ fn editor_regex_enter_navigation_replace_and_toggle(cx: &mut TestAppContext) {
     app.key(cx, "enter");
     cx.run_until_parked();
     assert_eq!(app.text(cx), "1h a2");
+    // CodeMirror selects the replacement. The next press locates the
+    // following match without immediately changing it.
+    assert_eq!(app.selections(cx), vec![0..2]);
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "1h a2");
     assert_eq!(app.selections(cx), vec![3..5]);
     app.shortcut(cx, "r");
     app.input(cx, "end");
@@ -721,3 +727,9 @@ fn editor_syntax_selection_movement_and_reindent(cx: &mut TestAppContext) {
 
 #[path = "search/keys/ui_tests.rs"]
 mod editing;
+
+#[path = "search/keys/syntax_tests.rs"]
+mod syntax_parity;
+
+#[path = "search/ui_tests.rs"]
+mod search_parity;
