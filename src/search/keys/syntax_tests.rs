@@ -111,6 +111,22 @@ fn folded(app: &Fixture, cx: &mut TestAppContext) -> Vec<usize> {
 }
 
 #[gpui_kit::test]
+fn folded_line_marker_expands_only_its_own_range_without_editing(cx: &mut TestAppContext) {
+    let source = "const a = {\n  x: 1\n};\nconst b = {\n  y: 2\n};";
+    let app = fixture(cx, "a.js", source);
+    app.key(cx, "ctrl-alt-[");
+    assert_eq!(folded(&app, cx), vec![0, 3]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click(("fold-marker", 3usize), cx);
+    })
+    .unwrap();
+    app.render(cx);
+    assert_eq!(folded(&app, cx), vec![0]);
+    assert_eq!(app.text(cx), source);
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs[0].revision, 0));
+}
+
+#[gpui_kit::test]
 fn fold_outermost_and_keep_manual_nested_folds(cx: &mut TestAppContext) {
     let app = fixture(cx, "a.js", "{\n{\na()\n}\n}\n{\nb()\n}");
     let fold = if cfg!(target_os = "macos") {
@@ -225,4 +241,14 @@ fn markdown_inline_resolves_byte_offsets_across_paragraphs(cx: &mut TestAppConte
     select(&app, cx, [7..7, 23..23]);
     app.shortcut(cx, "i");
     assert_eq!(app.selections(cx), vec![4..11, 20..27]);
+}
+
+#[gpui_kit::test]
+fn markdown_inline_navigation_beyond_64_kib_in_one_paragraph(cx: &mut TestAppContext) {
+    let prefix = format!("{}\n", "text ".repeat(20)).repeat(680);
+    let start = prefix.len();
+    let app = fixture(cx, "a.md", &format!("{prefix}**word**"));
+    caret(&app, cx, start + 4);
+    app.shortcut(cx, "i");
+    assert_eq!(app.selections(cx), vec![start..start + 8]);
 }

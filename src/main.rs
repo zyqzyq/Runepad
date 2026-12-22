@@ -56,6 +56,13 @@ fn ui_font(family: SharedString) -> Font {
     face
 }
 
+// A clean reference may not have been opened in this process yet. Persist
+// its original view with that reference, never the empty editor's offsets.
+struct DeferredView {
+    position: (u32, u32),
+    view: Option<session::ViewState>,
+}
+
 struct Tab {
     id: usize,
     scratch: Option<session::Scratch>,
@@ -63,6 +70,7 @@ struct Tab {
     commands: search::Commands,
     doc: Document,
     editor: Entity<EditorState>,
+    pending_restore: Option<DeferredView>,
     dirty: bool,
     baseline: Option<Rope>,
     revision: u64,
@@ -74,16 +82,22 @@ struct Tab {
 }
 
 impl Tab {
+    fn awaiting_restore(&self) -> bool {
+        self.pending_restore.is_some()
+    }
+
     // A missing clean reference has no body. A recovered draft may also lack
     // a fingerprint, but must stay editable, even when deliberately empty.
     fn placeholder(&self) -> bool {
-        !self.dirty && self.doc.path.is_some() && self.doc.fingerprint.is_none()
+        self.awaiting_restore()
+            || (!self.dirty && self.doc.path.is_some() && self.doc.fingerprint.is_none())
     }
 
     // A close can beat the debounced file watcher. Keep the open copy if
     // the last known file is gone, unreadable or has just been truncated.
     fn protect_missing(&mut self, cx: &App) {
         if !self.dirty
+            && !self.awaiting_restore()
             && self.doc.fingerprint.is_some()
             && let Some(path) = self.doc.path.as_deref()
             && !has_disk_copy(path, self.editor.read(cx).text().len() > 0)
@@ -105,17 +119,47 @@ impl Tab {
     }
     fn saved(&self, cx: &App) -> Saved<Rope> {
         let editor = self.editor.read(cx);
-        let pos = editor.cursor_position();
+        let position = self.pending_restore.as_ref().map_or_else(
+            || {
+                let pos = editor.cursor_position();
+                (pos.line, pos.character)
+            },
+            |saved| saved.position,
+        );
         Saved {
             doc: self.doc.clone(),
             draft: self.dirty.then(|| editor.text().clone()),
-            position: (pos.line, pos.character),
+            position,
         }
     }
 }
 
 fn has_disk_copy(path: &Path, nonempty: bool) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && (!nonempty || meta.len() != 0))
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (nonempty && meta.len() == 0) {
+        return false;
+    }
+    let tiny = nonempty && matches!(meta.len(), 2 | 3);
+    // Metadata on Windows can still succeed while another program has
+    // exclusive access, even when the file is no longer readable.
+    if !cfg!(windows) && !tiny {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if !tiny {
+        return true;
+    }
+    // A writer can leave just the signature behind between truncation and
+    // the watch event. Match the decoder's definition of an empty file.
+    let mut bytes = [0; 3];
+    let body = &mut bytes[..meta.len() as usize];
+    file.read_exact(body).is_ok()
+        && encoding_rs::Encoding::for_bom(body).is_none_or(|(_, len)| len != body.len())
 }
 
 fn language(path: Option<&Path>) -> &'static str {
@@ -185,15 +229,18 @@ struct Workspace {
     access: Access,
     generation: u64,
     checkpoint_due: Option<Instant>,
+    checkpoint_error: Option<String>,
     pending_save: Option<PathBuf>,
     native_dialog: bool,
     debounce: Option<Task<()>>,
     tree: sidebar::Tree,
     watch: watch::Monitor,
     _bounds: Subscription,
+    _visibility: Subscription,
     tab_scroll: ScrollHandle,
     tab_area_width: Pixels,
     tab_arrows: (bool, bool),
+    title_menu: Option<ui::TitleMenu>,
     notice: Option<String>,
     loading: bool,
     _appearance: Subscription,
@@ -226,7 +273,7 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             while let Ok(paths) = urls.recv().await {
                 while let Ok(true) = weak.update_in(cx, |this, w, cx| {
-                    if this.loading || this.composing(cx) {
+                    if this.loading || this.native_dialog || this.composing(cx) {
                         return true;
                     }
                     w.activate_window();
@@ -260,6 +307,15 @@ impl Workspace {
             }
         });
         let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
+        let visibility = cx.observe_window_visibility(w, |this, visibility, _, cx| {
+            if !visibility.is_visible() && this.checkpoint_due.is_some() {
+                // Bring forward the pending generation. Use the same writer
+                // and composition guard as a normal checkpoint, never flush
+                // synchronously from a platform visibility callback.
+                this.checkpoint_due = Some(Instant::now());
+                this.schedule(cx);
+            }
+        });
         // Reserve all existing labels first. Older sessions may mix tabs with
         // and without names, in any order after dragging or closing tabs.
         let next_scratch = layout
@@ -277,6 +333,7 @@ impl Workspace {
             .map_or(0, |n| u64::from(n) + 1);
         let mut this = Self {
             _bounds: bounds,
+            _visibility: visibility,
             watch: Default::default(),
             notice: None,
             access,
@@ -287,6 +344,7 @@ impl Workspace {
             next_scratch,
             generation: 0,
             checkpoint_due: None,
+            checkpoint_error: None,
             pending_save: None,
             native_dialog: false,
             debounce: None,
@@ -294,6 +352,7 @@ impl Workspace {
             tab_scroll: ScrollHandle::new(),
             tab_area_width: Pixels::ZERO,
             tab_arrows: (false, false),
+            title_menu: None,
             loading: true,
             _appearance: appearance,
         };
@@ -344,7 +403,7 @@ impl Workspace {
         });
         let lang = document_language(&doc, scratch.as_ref(), text.len());
         let editor = cx.new(|cx| {
-            EditorState::new(w, cx)
+            let mut state = EditorState::new(w, cx)
                 .language(lang)
                 .line_number(self.layout.line_numbers.unwrap_or(true))
                 .tab_size(self.tab_size())
@@ -354,7 +413,9 @@ impl Workspace {
                 .searchable(false)
                 .undo_group_interval(Duration::from_millis(500))
                 .replaceable(true)
-                .default_value(text)
+                .default_value(text);
+            search::Commands::install_fold_marker(&mut state, cx);
+            state
         });
         if pos != (0, 0) {
             editor.update(cx, |s, cx| {
@@ -407,8 +468,16 @@ impl Workspace {
         // Scroll and caret blink repaints belong to Editor. Do not rebuild
         // every tab and the file tree on those invalidations.
         let mut last = None;
-        let observe = cx.observe(&editor, move |this, editor, cx| {
+        let mut preediting = false;
+        let observe = cx.observe_in(&editor, w, move |this, editor, w, cx| {
             if let Some(tab) = this.tabs.get_mut(this.layout.active).filter(|t| t.id == id) {
+                let composing = editor.read(cx).is_composing();
+                if std::mem::replace(&mut preediting, composing) && !composing {
+                    // An empty preedit can remove a selection without emitting
+                    // Change. Kit reports that edit on unmark and does nothing
+                    // if the composition already committed or changed no text.
+                    editor.update(cx, |s, cx| s.unmark_text(w, cx));
+                }
                 let state = editor.read(cx);
                 tab.commands.observe(tab.revision, state);
                 let next = (state.cursor(), state.selected_range().len());
@@ -429,6 +498,7 @@ impl Workspace {
             id,
             doc,
             editor,
+            pending_restore: None,
             dirty,
             revision: 0,
             saving: false,
@@ -495,11 +565,29 @@ impl Workspace {
         }
     }
 
+    fn prewrap_active(&self, w: &Window, cx: &mut Cx) {
+        let tab = &self.tabs[self.layout.active];
+        // Use the final font before the first key to avoid re-indexing large
+        // files twice. Soft wrapping still needs the actual viewport layout.
+        if !self.layout.wrap && tab.editor.read(cx).text().len() >= LARGE {
+            let face = ui_font(self.editor_font.clone());
+            let size = px(self.layout.font_size as f32);
+            tab.editor.update(cx, |s, cx| {
+                s.prewrap(face, size, w.viewport_size().width, cx);
+            });
+        }
+    }
+
     fn activate(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
         if index >= self.tabs.len() {
             return;
         }
-        if self.layout.active != index && self.composing(cx) {
+        if self.composing(cx) {
+            // Reselecting the same tab would focus its editor and detach
+            // the IME from a composing find, replace or go-to-line field.
+            if self.layout.active == index {
+                return;
+            }
             self.warn(
                 self.tr("请先完成输入法组合。", "Finish composing text first.")
                     .into(),
@@ -515,20 +603,11 @@ impl Workspace {
         {
             search.deactivate(cx);
         }
+        self.title_menu = None;
         self.layout.active = index;
         let tab = &self.tabs[index];
         self.tab_scroll.scroll_to_item(index);
-        // Build the line index with the final font before the first key. Kit
-        // otherwise builds it on first paint, and an edit preceding that
-        // paint can also make the font change re-index the entire document.
-        // Wrapped text needs the actual viewport and gutter from layout.
-        if !self.layout.wrap && tab.editor.read(cx).text().len() >= LARGE {
-            let face = ui_font(self.editor_font.clone());
-            let size = px(self.layout.font_size as f32);
-            tab.editor.update(cx, |s, cx| {
-                s.prewrap(face, size, w.viewport_size().width, cx);
-            });
-        }
+        self.prewrap_active(w, cx);
         tab.editor.focus_handle(cx).focus(w, cx);
         let id = tab.id;
         self.refresh_preview(cx);
@@ -536,12 +615,12 @@ impl Workspace {
         // Removing a tab can activate several others during a batch close.
         // Let the close prompt start first and only check the final active tab.
         cx.defer_in(w, move |this, w, cx| {
-            if this
-                .tabs
-                .get(this.layout.active)
-                .is_some_and(|t| t.id == id)
-            {
-                this.check_conflict(w, cx);
+            if let Some(tab) = this.tabs.get(this.layout.active).filter(|t| t.id == id) {
+                if tab.awaiting_restore() && !this.watch.reading(id) {
+                    this.read_again(this.layout.active, false, None, w, cx);
+                } else {
+                    this.check_conflict(w, cx);
+                }
             }
         });
         self.schedule(cx);
@@ -568,6 +647,12 @@ impl Workspace {
             .tabs
             .iter()
             .map(|t| {
+                if let Some(deferred) = &t.pending_restore {
+                    return deferred.view.clone().unwrap_or_else(|| session::ViewState {
+                        selections: Vec::new(),
+                        scroll: (0., 0.),
+                    });
+                }
                 let e = t.editor.read(cx);
                 session::ViewState {
                     selections: e.selections(),
@@ -604,41 +689,64 @@ impl Workspace {
         );
         self.debounce = Some(cx.spawn(async move |weak, cx| {
             delay.await;
-            let snapshot = loop {
-                match weak.update(cx, |s, cx| {
-                    if s.generation != generation {
-                        return None;
-                    }
-                    if s.composing(cx) {
-                        return Some(None);
-                    }
-                    s.checkpoint_due = None;
-                    Some(Some(s.snapshot(cx)))
-                }) {
-                    Ok(Some(Some(snapshot))) => break snapshot,
-                    Ok(Some(None)) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(350))
-                            .await
-                    }
-                    _ => return,
+            // Keep retries bounded, even on a full or offline volume. A new
+            // edit cancels this timer and supplies a fresh generation.
+            for pause in [0, 3, 10, 30] {
+                if pause != 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(pause))
+                        .await;
                 }
-            };
-            if let Err(e) = cx
-                .background_spawn(async move { store.commit(generation, snapshot) })
-                .await
-            {
-                let _ = weak.update(cx, |this, cx| {
-                    this.warn(
-                        format!(
-                            "{} · {e}",
-                            this.tr("会话未写入", "Session could not be saved")
-                        ),
-                        cx,
-                    )
+                let snapshot = loop {
+                    match weak.update(cx, |s, cx| {
+                        if s.generation != generation {
+                            return None;
+                        }
+                        if s.composing(cx) {
+                            return Some(None);
+                        }
+                        s.checkpoint_due = None;
+                        Some(Some(s.snapshot(cx)))
+                    }) {
+                        Ok(Some(Some(snapshot))) => break snapshot,
+                        Ok(Some(None)) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(350))
+                                .await
+                        }
+                        _ => return,
+                    }
+                };
+                let writer = store.clone();
+                let result = cx
+                    .background_spawn(async move { writer.commit(generation, snapshot) })
+                    .await;
+                let retry = weak.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return false;
+                    }
+                    let failed = result.is_err();
+                    this.checkpoint_result(result, cx);
+                    failed
                 });
+                if !matches!(retry, Ok(true)) {
+                    break;
+                }
             }
         }));
+    }
+
+    fn checkpoint_result(&mut self, result: Result<(), String>, cx: &mut Cx) {
+        let error = result.err().map(|reason| format!(
+            "{}\n{reason}", self.tr(
+                "恢复文件未写入，退出前请另存草稿或排除故障后重试。",
+                "Recovery file not saved. Save drafts separately or fix the problem and retry before closing."
+            )
+        ));
+        if self.checkpoint_error != error {
+            self.checkpoint_error = error;
+            cx.notify();
+        }
     }
 
     fn composing(&self, cx: &App) -> bool {
@@ -670,15 +778,13 @@ impl Workspace {
         }
         self.debounce = None;
         self.generation += 1;
-        match store.commit(self.generation, self.snapshot(cx)) {
-            Ok(()) => true,
-            Err(e) => {
-                self.warn(format!(
-                    "{}\n{e}", self.tr("无法写入恢复文件，窗口已保留。请先另存未保存的内容。", "Recovery file could not be written. Window kept open. Save drafts separately first.")
-                ), cx);
-                false
-            }
+        let result = store.commit(self.generation, self.snapshot(cx));
+        let saved = result.is_ok();
+        self.checkpoint_result(result, cx);
+        if !saved {
+            self.schedule(cx);
         }
+        saved
     }
 
     fn warn(&mut self, s: String, cx: &mut Cx) {
@@ -744,9 +850,23 @@ fn launch() -> Result<(), String> {
         return Ok(());
     };
     let store = Arc::new(Store::open(&home)?);
-    let saved = store
-        .load()
-        .map_err(|e| format!("会话读取失败，已保留原文件。\n{}\n{e}", home.display()))?;
+    let Some(saved) = store
+        .load_for_launch(|previous, count| {
+            // Before GPUI starts, no window or native event loop is borrowed.
+            rfd::MessageDialog::new()
+                .set_title("Runepad")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .set_description(format!(
+                    "主会话缺失或损坏。先备份原件，再用上一份检查点恢复 {count} 个标签？最近的输入可能不在其中。选择“否”将退出并保留原件。\n\nThe session is missing or damaged. Back up the originals and restore {count} tabs from the previous checkpoint? Recent edits may be missing. Choose No to exit without changes.\n\n{}",
+                    previous.display()
+                ))
+                .show() == rfd::MessageDialogResult::Yes
+        })
+        .map_err(|e| format!("会话读取失败，已保留原文件。\nSession could not be loaded. Original files kept.\n{}\n{e}", home.display()))?
+    else {
+        return Ok(());
+    };
     let (tx, urls) = async_channel::unbounded();
     let app = gpui_kit::application().with_assets(assets::AllAssets);
     app.on_open_urls(move |urls| {
@@ -777,12 +897,20 @@ fn launch() -> Result<(), String> {
         let options = WindowOptions {
             #[cfg(target_os = "linux")]
             app_id: Some("com.zyqzyq.runepad".to_string()),
-            window_bounds: Some(window_bounds),
+            window_bounds: Some(if cfg!(windows) && display_id.is_some() {
+                WindowBounds::Windowed(window_bounds.get_bounds())
+            } else {
+                window_bounds
+            }),
             display_id,
             window_min_size: Some(gpui_kit::size(px(400.), px(300.))),
             ..TitleBar::window_options()
         };
         let window = gpui_kit::open_window(options, cx, move |w, cx| {
+            #[cfg(windows)]
+            if let Some(id) = display_id {
+                preferences::restore_client(window_bounds, id, w, cx);
+            }
             cx.new(|cx| Workspace::new(store, saved, paths, instance, urls, w, cx))
         });
         cx.spawn(async move |cx| {

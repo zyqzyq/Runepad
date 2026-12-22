@@ -380,6 +380,8 @@ impl Workspace {
             .unwrap_or(root.as_os_str())
             .to_string_lossy()
             .into_owned();
+        let full_path = menus::display_path(&root);
+        let empty = self.tree.entries.get(&root).is_some_and(Vec::is_empty);
         panel = panel.child(
             h_flex()
                 .h(px(39.))
@@ -392,6 +394,10 @@ impl Workspace {
                 .child(icon("folder-open").text_color(palette.accent))
                 .child(
                     div()
+                        .id("explorer-root")
+                        .test_support()
+                        .aria_label(full_path.clone())
+                        .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx))
                         .flex_1()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -414,6 +420,18 @@ impl Workspace {
         panel
             .role(Role::Tree)
             .aria_label(self.tr("资源管理器", "Explorer"))
+            .when(empty, |el| {
+                el.child(
+                    div()
+                        .id("empty-folder")
+                        .test_support()
+                        .mt_4()
+                        .px_2()
+                        .text_center()
+                        .text_color(palette.sub)
+                        .child(self.tr("文件夹为空", "Folder is empty")),
+                )
+            })
             .child(
                 uniform_list("file-tree", self.tree.rows.len(), move |range, _, cx| {
                     weak.update(cx, |this, cx| {

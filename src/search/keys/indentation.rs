@@ -5,7 +5,7 @@ use super::*;
 use component::highlighter::SyntaxHighlighter;
 use std::collections::BTreeMap;
 
-fn columns(chars: impl Iterator<Item = char>, width: usize) -> usize {
+pub(super) fn columns(chars: impl Iterator<Item = char>, width: usize) -> usize {
     chars.fold(0, |col, c| {
         if c == '\t' {
             col + width - col % width

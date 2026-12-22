@@ -54,7 +54,7 @@ pub(super) fn start(workspace: &Workspace, w: &mut Window, cx: &mut Cx) {
         chars,
         edits,
         report: json!({"readyEpochMs":now(),"tabs":tabs,"chars":chars,
-            "edits":edits,"editWindowActive":[],
+            "edits":edits,"editWindowActive":[],"switchesNeedingExtraFrames":0,
             "focused":editor.focus_handle(cx).is_focused(w),
             "editMs":[],"editFrameMs":[],"cursorMs":[],"cursorFrameMs":[],
             "scrollMs":[],"scrollFrameMs":[],"switchMs":[],"switchFrameMs":[]}),
@@ -96,6 +96,7 @@ impl Trial {
         }
         let active = w.is_window_active();
         let started = Instant::now();
+        let expected = (s.layout.active + 1) % self.tabs;
         let kind = if self.tabs > 1 {
             s.step(true, w, cx);
             "switch"
@@ -119,6 +120,9 @@ impl Trial {
             .push(json!(elapsed));
         self.index += 1;
         cx.on_next_frame(w, move |s, w, cx| {
+            if kind == "switch" {
+                return self.switch_ready(s, w, cx, (expected, started), false);
+            }
             let delta = started.elapsed().as_secs_f64() * 1000.;
             if kind == "edit" {
                 self.report["editWindowActive"]
@@ -133,6 +137,45 @@ impl Trial {
             self.step(s, w, cx);
         });
     }
+
+    // All files in the tabs32 fixture have the same nonzero length. Do not
+    // count painting a read-only placeholder as a completed switch.
+    fn switch_ready(
+        mut self,
+        s: &mut Workspace,
+        w: &mut Window,
+        cx: &mut Cx,
+        target: (usize, Instant),
+        retried: bool,
+    ) {
+        let (expected, started) = target;
+        let tab = &s.tabs[s.layout.active];
+        if s.layout.active != expected || started.elapsed() > Duration::from_secs(5) {
+            self.report["error"] = json!("Tab switch missed its target or timed out");
+            return self.finish();
+        }
+        if tab.awaiting_restore() {
+            if !retried {
+                let count = self.report["switchesNeedingExtraFrames"]
+                    .as_u64()
+                    .unwrap_or(0);
+                self.report["switchesNeedingExtraFrames"] = json!(count + 1);
+            }
+            cx.on_next_frame(w, move |s, w, cx| self.switch_ready(s, w, cx, target, true));
+            w.request_animation_frame();
+            return;
+        }
+        if tab.placeholder() || tab.editor.read(cx).text().len() != self.chars {
+            self.report["error"] = json!("Tab body unavailable or incomplete");
+            return self.finish();
+        }
+        self.report["switchFrameMs"]
+            .as_array_mut()
+            .expect("measurement array")
+            .push(json!(started.elapsed().as_secs_f64() * 1000.));
+        self.step(s, w, cx);
+    }
+
     fn finish(self) {
         if let Ok(data) = serde_json::to_vec(&self.report) {
             let _ = storage::atomic_write(&self.file, &data);

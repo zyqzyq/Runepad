@@ -20,7 +20,7 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 `ui-tests` 额外启用 GPUI 测试平台。它在内存中创建真实 Workspace 和 Kit 编辑器，使用临时配置写入会话。测试不接收操作系统输入，不启动工作区的外部监听线程。单实例和文件事件另有系统级测试。测试覆盖设置弹窗开关、正则替换并撤销、组合输入期间阻止退出和新建、10 MiB 正文输入中文后切换标签、回读后台草稿和撤销。实际的输入法候选与系统焦点切换仍需按下文复测。
 
 - 会话测试覆盖旧版 v1/v2、有效空稿、重复路径、备份失败、写入乱序、损坏快照及恢复容量。Windows 和其他平台分别走 LevelDB、SQLite 夹具，需在对应系统各跑一次。
-- 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。
+- 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。 用 `cargo test --release --locked --features ui-tests -- storage::safety_tests ui_tests::safety save_race previous_checkpoint restricted_close forwarding_waits` 复测写入中断、短写后模拟磁盘满、目标替换、批量保存、关窗和恢复。具备创建符号链接权限的 Windows 环境可单独执行 `cargo test --release --locked -- --ignored restore_refuses_a_redirected_leaf`。
 - 监听与转发测试使用真实临时目录。超时时记录文件系统类型、监控配额和测试输出。计词用增量结果与完整扫描交叉验证。
 
 本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview restricted_workspace` 复查草稿重排、保存时撤销、跨标签预览和 Windows 管理员编辑边界。最后一项仅在 Windows 编译，不会请求 UAC。
@@ -28,6 +28,8 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 用 `cargo test --release --locked --features ui-tests -- search::engine search_parity syntax_parity markdown` 复测查找、选区映射、折叠、语法导航、缩进和 Markdown。用 `cargo test --release --locked instance::tests::` 复测中文路径、空激活及 Windows 回执删除期间的访问错误。Explorer 扩展的独立 Clippy 和链接器检查见[打包说明](PACKAGING.md)。
 
 用 `cargo test --release --locked --features ui-tests -- files::ui_tests comment escape scratch_ tab_arrows unavailable_folder` 复查重启、占位只读、硬链接、重开脏稿、普通选区、草稿顺序、目录暂时消失和标签滚动。用 `cargo test --release --locked -- oversize open_limit hard_link session_lock` 核对超限指纹、原子替换目标和持有重复句柄时的会话锁。
+
+用 `cargo test --release --locked --features ui-tests -- deferred_ ui_tests::parity keyboard_finds whole_word dollar_is js_enter jsx_ retry_recovers` 复核按需恢复、指定编码与监听并发、菜单、目录、隐藏检查点、全字替换、JSX 和旧版偏好补导。
 
 ## 普通 Release 的真实窗口
 
@@ -44,12 +46,32 @@ $exe = Join-Path $native 'release/runepad.exe'
 Get-FileHash -LiteralPath $exe
 ./scripts/windows/workflow.ps1 -Exe $exe
 ./scripts/windows/workflow.ps1 -Exe $exe -CrashRecovery
+./scripts/windows/data-safety.ps1 -Exe $exe
 ./scripts/windows/close-uia.ps1 -Exe $exe -Rounds 20 -MiB 5
 ```
 
 [工作流脚本](../scripts/windows/workflow.ps1)生成旧版主会话、预览、偏好和文件，核对导入、第二实例转发、中文空格路径去重、后台文件替换和删除、重启恢复、备份及原件哈希。它通过进程、窗口标题和磁盘状态观察结果。`-CrashRecovery` 在确认检查点后才强制终止本轮测试进程，验证已提交的内容。两种模式仅管理脚本启动的子进程。通过时查看脚本输出目录内的 `results.json`。
 
+[数据安全脚本](../scripts/windows/data-safety.ps1)创建 100 份草稿和一份路径超过 260 个字符的只读合成文件。独占正文及主会话文件后尝试关窗，检查窗口保留、解锁后自动重试和 101 份草稿。随后仅在测试目录截断主会话，分别取消和确认恢复，校验两份原件的备份和只读文件哈希。脚本只操作自身启动的进程，按进程 ID 和测试路径核对原生对话框。无需修改系统剪贴板、输入法或请求管理员授权。
+
 [UIA 脚本](../scripts/windows/close-uia.ps1)每轮使用独立目录和带中文的草稿。辅助线程连续读取自动化元素边界，主线程正常关闭窗口。核对每轮退出码、`SessionOK` 和 `RootReads`。若 `ChildReads` 为零，该轮仅覆盖顶层元素。另用 Narrator 在有选区、搜索面板和多个标签时回归，检查焦点、选区朗读、跳转和关窗。排查步骤见 [AccessKit 维护说明](../vendor/accesskit_windows/RUNEPAD.md)。
+
+## Windows 拼音、多屏和管理员保存
+
+在普通权限的 PowerShell 7.2 以上终端运行。真实窗口脚本使用独立目录、合成文件和普通 Release。逐项运行，测试期间避免同时操作键盘、鼠标或切换窗口。每轮成功会输出构建哈希和通过项目。
+
+```powershell
+$exe = 'target/release/runepad.exe'
+cargo test --release --locked --features ui-tests -- search::ime_tests preferences::tests elevated::tests
+./scripts/windows/mixed-dpi.ps1 -Exe $exe -Verbose
+./scripts/windows/pinyin.ps1 -Exe $exe
+./scripts/windows/uac-acceptance.ps1 -Exe $exe -CheckOnly
+```
+
+- [混合 DPI](../scripts/windows/mixed-dpi.ps1) 需要两块不同缩放的活动屏。检查主屏、另一屏和移回主屏时的实际 DPI、客户区、普通重启、最大化重启后还原及磁盘字节。客户区换算误差上限 2 个物理像素，重启前后外框位置和尺寸各允许 3 个物理像素。脚本不更改显示设置。
+- [微软拼音](../scripts/windows/pinyin.ps1) 先选择简体中文全拼中文模式，关闭 Caps Lock。脚本不切换输入法。若未自动置前，在 45 秒内激活新建的“窗口验收.txt”测试窗口，避免点击正文改变光标。每次发键先检查窗口归属、焦点和修饰键。主屏按空格、不同缩放的副屏按数字 1，预期 `nihao` 首选“你好”。每次再输入 `zhong` 并按 Esc。若个人词序不同，先核实首选项。只有一块屏时只执行主屏分支。
+- 另看候选窗是否贴近当前光标、切屏后是否移到新屏、Esc 后是否消失。加 `-RequireCandidateWindow` 要求识别独立候选窗并核对其左上角位于测试窗内。系统未暴露可识别的独立窗口时，默认提示未核实，严格模式报错。窗口边界检查无法判定与插入点的精确距离。
+- [UAC 复测](WINDOWS-UAC.md) 默认及 `-CheckOnly` 仅校验前提和合成断言。真实取消、同账户授权、二次写入确认及普通窗口后续编辑需另行显式运行 `-Interactive`，由操作者在场完成。
 
 ## 插桩版与性能
 
@@ -68,7 +90,7 @@ python ./bench/summarize.py $runs --json "$work/measurements.json"
 ```
 
 - [smoke.ps1](../bench/smoke.ps1)检查组合串、阻止组合期间关窗和新建、中文与 emoji 提交、后台草稿、切换、撤销、重做、替换、双脏稿、检查点、回读和折叠。输入来自 GPUI 文本接口，候选窗口定位需另测。
-- [run.ps1](../bench/run.ps1)默认覆盖空白、1 / 5 / 10 MiB、32 个文件与恢复 32 个标签。可用 `-Cases 'blank,10'` 做短测。指定 `restore32` 会自动加入前置打开。每次指定尚不存在的 `-Out`。
+- [run.ps1](../bench/run.ps1)默认覆盖空白、1 / 5 / 10 MiB、32 个文件与恢复 32 个标签。可用 `-Cases 'blank,10'` 做短测。指定 `restore32` 会自动加入前置打开。每次指定尚不存在的 `-Out`。样本中的 32 个文件大小相同。每次切换都核对活动标签和正文长度，等待读取结束后才记录帧时间。`switchesNeedingExtraFrames` 表示首次帧回调时仍在等待的次数。
 - [verify-recovery.ps1](../bench/verify-recovery.ps1)要求前三轮均包含 10 MiB 场景。逐字节检查初始文件和追加 21 个字符的草稿，将第一轮会话复制到新目录后用**普通版**重启，核对标题、正常关闭、草稿和原始文件。相同检查点允许跳过重写，`sessionRewrittenOnClose` 仅供诊断。
 - [summarize.py](../bench/summarize.py)从每轮的 `sample.json` 和 `app.json` 读取限定字段。核对预期轮数、有效轮数、焦点、稳定进程树、滚动位移和各指标样本数。超时、崩溃或缺报告应另外登记。原始文件含本机路径、进程标识和草稿，仅分享复核过的汇总。
 

@@ -75,6 +75,126 @@ fn empty_search_retains_replacement_and_tab_expands_it(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn keyboard_finds_whole_js_identifiers_and_replaces_them_once(cx: &mut TestAppContext) {
+    let original = "const $foo = foo";
+    let app = Fixture::with_tab(
+        cx,
+        Document {
+            path: Some("example.js".into()),
+            ..Default::default()
+        },
+        Some(original.into()),
+    );
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(app.window.into(), |_, w, _| {
+            assert_eq!(w.find(id).focused(), Some(true), "{id}");
+        })
+        .unwrap();
+    };
+    app.shortcut(cx, "f");
+    app.input(cx, "foo");
+    app.key(cx, "tab");
+    app.input(cx, "bar");
+    assert_eq!(preview(&app, cx), vec![7..10, 13..16]);
+    app.key(cx, "tab");
+    focused(cx, "rx-case");
+    app.key(cx, "shift-tab");
+    focused(cx, "rx-replacement");
+    app.key(cx, "tab");
+    app.key(cx, "tab");
+    focused(cx, "rx-word");
+    // GPUI buttons activate on key-up. Fixture::key only sends a key-down.
+    cx.update_window(app.window.into(), |_, w, cx| w.press("space", cx))
+        .unwrap();
+    assert_eq!(preview(&app, cx), vec![13..16]);
+    app.key(cx, "tab");
+    focused(cx, "rx-regex");
+    cx.update_window(app.window.into(), |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    assert_eq!(preview(&app, cx), vec![13..16]);
+    for id in ["rx-select", "rx-prev", "rx-next", "rx-replace", "rx-all"] {
+        app.key(cx, "tab");
+        focused(cx, id);
+    }
+    cx.update_window(app.window.into(), |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "const $foo = bar");
+    app.key(cx, "escape");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), original);
+}
+
+#[gpui_kit::test]
+fn whole_word_checkbox_filters_jsx_preview_and_replace_all(cx: &mut TestAppContext) {
+    let app = Fixture::with_tab(
+        cx,
+        Document {
+            path: Some("example.jsx".into()),
+            ..Default::default()
+        },
+        Some("const $foo = foo".into()),
+    );
+    app.shortcut(cx, "r");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.input("bar", cx);
+        w.click("rx-word", cx);
+        w.click("rx-query", cx);
+        w.input("foo", cx);
+    })
+    .unwrap();
+    assert_eq!(preview(&app, cx), vec![13..16]);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("rx-all", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "const $foo = bar");
+}
+
+#[gpui_kit::test]
+fn changing_the_filename_invalidates_whole_word_jobs(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "$foo foo");
+    app.shortcut(cx, "f");
+    app.input(cx, "foo");
+    app.key(cx, "tab");
+    app.input(cx, "bar");
+    cx.update_window(app.window.into(), |_, w, cx| w.click("rx-word", cx))
+        .unwrap();
+    assert_eq!(preview(&app, cx), vec![1..4, 5..8]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("rx-all", cx);
+        app.view.update(cx, |s, cx| {
+            s.tabs[0].doc.path = Some("script.ts".into());
+            s.refresh_preview(cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "$foo foo");
+    assert_eq!(preview(&app, cx), vec![5..8]);
+}
+
+#[gpui_kit::test]
+fn dollar_is_part_of_javascript_identifiers_only(cx: &mut TestAppContext) {
+    let app = Fixture::with_tab(
+        cx,
+        Document {
+            path: Some("view.tsx".into()),
+            ..Default::default()
+        },
+        Some("$foo $foo2 foo $foo".into()),
+    );
+    app.key(cx, "right");
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx), vec![0..4]);
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx), vec![15..19, 0..4]);
+    app.shortcut(cx, "n");
+    app.input(cx, "$foo");
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx), vec![1..4]);
+}
+
+#[gpui_kit::test]
 fn undo_selection_retains_two_hundred_changes_in_one_revision(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, &"a".repeat(205));
     let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.clone());

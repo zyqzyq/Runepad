@@ -63,14 +63,23 @@ impl Workspace {
 
 // In a nested list, continuation columns are spaces except where a quote
 // marker has to be carried forward. Empty separator lines omit final padding.
-fn padding(parents: &[Layer], width: usize) -> String {
-    let mut value = String::new();
-    for quote in parents.iter().filter(|p| p.quote && p.start < width) {
-        value.push_str(&" ".repeat(quote.start.saturating_sub(value.len())));
-        value.push('>');
+fn padding(parents: &[Layer], width: usize, prefix: &[u8]) -> String {
+    if parents.is_empty() {
+        return String::new();
     }
-    if !parents.is_empty() {
-        value.push_str(&" ".repeat(width.saturating_sub(value.len())));
+    let mut quotes = parents.iter().filter(|p| p.quote).peekable();
+    let mut value = String::with_capacity(width);
+    // Marker positions in the parser are bytes. A tab before a child
+    // marker advances to the next CommonMark tab stop, even if the editor
+    // preference for code indentation is two or eight spaces.
+    for col in 0..width {
+        if quotes.next_if(|q| q.start == col).is_some() {
+            value.push('>');
+        } else if prefix.get(col) == Some(&b'\t') {
+            value.push_str(&"    "[value.len() % 4..]);
+        } else {
+            value.push(' ');
+        }
     }
     value
 }
@@ -112,7 +121,14 @@ fn plan(state: &EditorState, backspace: bool, changes: &mut edits::Changes) -> O
         changes.push(from..pos, String::new());
         return Some(from);
     }
-    let separator = || padding(parents, parents.last().map_or(0, |p| p.end));
+    // Only expand tabs *before* the innermost marker. For a continuation
+    // or separator, the marker itself contributes its original width.
+    let prefix = |layer: &Layer| &line.as_bytes()[..layer.start.min(line.len())];
+    let separator = || {
+        parents.last().map_or_else(String::new, |parent| {
+            padding(parents, parent.end, prefix(parent))
+        })
+    };
     let empty = line
         .get(current.content..)
         .is_some_and(|s| s.trim().is_empty());
@@ -167,15 +183,15 @@ fn plan(state: &EditorState, backspace: bool, changes: &mut edits::Changes) -> O
         if line.trim().is_empty() {
             return None;
         }
-        let prefix = line
+        let prefix_len = line
             .bytes()
             .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_digit() || b".)-+*>".contains(b))
             .count();
-        if prefix >= current.content {
-            insert.push_str(&padding(&levels, current.content));
+        if prefix_len >= current.content {
+            insert.push_str(&padding(&levels, current.content, prefix(current)));
         }
     } else {
-        insert.push_str(&padding(parents, current.start));
+        insert.push_str(&padding(parents, current.start, prefix(current)));
         insert.push_str(&current.next);
     }
     let from = start + line.get(..point.column)?.trim_end().len();
@@ -203,7 +219,7 @@ fn plain_label(state: &EditorState, selection: &Range<usize>) -> Option<bool> {
         return Some(false);
     }
     let range = selection.start - region.start_byte()..selection.end - region.start_byte();
-    let text = Rope::from(state.text().slice(region.byte_range()).to_string().as_str());
+    let text = Rope::from(state.text().slice(region.byte_range()));
     let mut inline = SyntaxHighlighter::new("markdown_inline");
     if !inline.update(None, &text, Some(Duration::from_millis(50))) {
         return None;

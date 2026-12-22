@@ -87,6 +87,24 @@ pub(super) fn blank(text: &Rope, row: usize) -> bool {
         .all(|c| c.is_whitespace() || c == '>')
 }
 
+// Find where a nested marker may start on this continuation line. Indents
+// can use different spellings for the same column on successive lines.
+fn continuation_start(text: &Rope, parent: &Layer, line: &str) -> Option<usize> {
+    let width = indentation::columns(text.slice_line(parent.row).chars().take(parent.content), 4);
+    let mut column = 0;
+    for (i, byte) in line.bytes().enumerate() {
+        if column >= width {
+            return Some(i);
+        }
+        match byte {
+            b' ' | b'>' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>> {
     let text = state.text();
     let pos = state.cursor();
@@ -111,10 +129,7 @@ pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>>
         // Tree-sitter. Terminate its line only in the temporary parse input.
         let mut snapshot = text.clone();
         snapshot.insert(pos, "\n");
-        let mut parser = SyntaxHighlighter::new("markdown");
-        parser
-            .update(None, &snapshot, Some(Duration::from_millis(50)))
-            .then_some(parser)?
+        syntax::parse("markdown", &snapshot, Duration::from_millis(50))?
     } else {
         syntax::parsed(state)?
     };
@@ -179,19 +194,17 @@ pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>>
     if let Some(parent) = layers.last()
         && !parent.quote
         && parent.row < point.row
-        && point.column > parent.content
     {
         let line = text
             .slice(line_start..text.line_end_offset(point.row))
             .to_string();
         // A lazy continuation can have prose where its parent normally
         // has indentation. Never consume that text as a nested prefix.
-        if line
-            .get(..parent.content)
-            .is_some_and(|s| s.chars().all(|c| matches!(c, ' ' | '\t' | '>')))
-            && let Some(tail) = line.get(parent.content..)
+        if let Some(start) = continuation_start(text, parent, &line)
+            && point.column > start
+            && let Some(tail) = line.get(start..)
             && !tail.starts_with("    ")
-            && let Some((child, number)) = Layer::read(point.row, parent.content, tail)
+            && let Some((child, number)) = Layer::read(point.row, start, tail)
             && !child.quote
             && parent
                 .next

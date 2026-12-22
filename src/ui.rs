@@ -1,5 +1,6 @@
 use super::*;
 use crate::menus::Panel;
+use component::input::RopeExt;
 use component::menu::{ContextMenuExt, DropdownMenu};
 use component::{
     Icon, Selectable, Sizable,
@@ -9,6 +10,8 @@ use component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
+mod title_menu;
+pub(super) use title_menu::TitleMenu;
 
 gpui_kit::actions!(
     runepad,
@@ -238,26 +241,7 @@ impl Workspace {
                 .toggled(enabled)
                 .when(enabled, |b| b.bg(p.selected).text_color(p.accent))
         };
-        let menu = |id: &'static str, label: &'static str, panel| {
-            let dropdown = Button::new(id)
-                .ghost()
-                .small()
-                .h(px(30.))
-                .rounded(px(6.))
-                .text_color(p.ink)
-                .when(tight, |b| b.compact().px_1())
-                .label(label)
-                .dropdown_menu(self.menu(panel, cx));
-            // The popover around the button handles mouse-down. Block the
-            // caption behind the whole dropdown so that handler still runs.
-            // A forwarded open can change the active tab while a menu is
-            // open. Its cached actions belong to the original tab.
-            div()
-                .id((id, active.id))
-                .flex_shrink_0()
-                .occlude()
-                .child(dropdown)
-        };
+        let menu = |id, label, panel| self.menu_trigger(id, label, panel, tight, p, cx);
         let divider = || separator(p).bg(p.sub.opacity(0.23));
         let (glyph, hint) = match self.layout.mode {
             Mode::System => (
@@ -733,7 +717,13 @@ impl Workspace {
     fn status(&self, width: Pixels, p: Palette, cx: &mut Cx) -> impl IntoElement {
         let t = &self.tabs[self.layout.active];
         let state = t.editor.read(cx);
-        let pos = state.cursor_position();
+        // CodeMirror reports UTF-16 units. Use rope indices for both
+        // endpoints so moving along a very long line never scans its prefix.
+        let text = state.text();
+        let cursor = state.cursor();
+        let pos = text.offset_to_point(cursor);
+        let column = text.offset_to_offset_utf16(cursor)
+            - text.offset_to_offset_utf16(text.line_start_offset(pos.row));
         let big = t.doc.large_on_disk || state.text().len() >= LARGE;
         let words = t
             .words
@@ -744,7 +734,9 @@ impl Workspace {
                 )
             })
             .unwrap_or("…".into());
-        let (glyph, label) = if t.placeholder() {
+        let (glyph, label) = if t.awaiting_restore() {
+            ("loader-circle", self.tr("正在加载", "Loading"))
+        } else if t.placeholder() {
             (
                 "circle-alert",
                 self.tr("未加载 · 只读", "Unavailable · Read only"),
@@ -770,9 +762,9 @@ impl Workspace {
         let position = format!(
             "{} {}, {} {}",
             self.tr("行", "Ln"),
-            pos.line + 1,
+            pos.row + 1,
             self.tr("列", "Col"),
-            pos.character + 1
+            column + 1
         );
         let format_menu = !t.placeholder() && self.store().is_some();
         let button = |id: &'static str, text: String, hint: &'static str| {
@@ -897,14 +889,13 @@ impl Render for Workspace {
             self.tab_scroll.scroll_to_item(self.layout.active);
         }
         self.tab_area_width = width;
+        let markdown = tab.editor.read(cx).language_name().as_ref() == "markdown";
         let editor = component::input::Editor::new(&tab.editor)
             .readonly(tab.placeholder())
             .bordered(false)
             .appearance(false)
             .font(ui_font(self.editor_font.clone()))
             .text_size(px(self.layout.font_size as f32))
-            // Sessions store pixel offsets. Keep Kit's original row height
-            // and preserve the available line width for soft-wrapped views.
             .px_2()
             .when(!self.layout.wrap, |editor| {
                 editor.px_3().gutter_style(
@@ -916,6 +907,14 @@ impl Render for Workspace {
                 )
             })
             .py_2()
+            .when(markdown, |editor| {
+                editor
+                    .line_height(relative(1.65))
+                    .pt(px(14.))
+                    .pb(px(18.))
+                    .pl(px(18.))
+                    .pr(px(22.))
+            })
             .h(relative(1.))
             .aria_label(self.tr("编辑区", "Editor"));
         let body = v_flex()
@@ -926,33 +925,43 @@ impl Render for Workspace {
             .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
                 el.child(self.search_bar(panel, width, cx))
             })
-            .when_some(self.notice.clone(), |el, msg| {
-                el.child(
-                    h_flex()
-                        .bg(p.selected)
-                        .px_3()
-                        .py_1()
-                        .gap_2()
-                        .child(icon("circle-alert"))
-                        .child(
-                            div()
-                                .id("notice-text")
-                                .min_w_0()
-                                .flex_1()
-                                .max_h(px(124.))
-                                .overflow_scroll()
-                                .child(msg),
-                        )
-                        .child(
-                            tool("dismiss", "x", self.tr("关闭提示", "Dismiss")).on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.notice = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
-            })
+            .when_some(
+                self.checkpoint_error
+                    .clone()
+                    .or_else(|| self.notice.clone()),
+                |el, msg| {
+                    el.child(
+                        h_flex()
+                            .bg(p.selected)
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .child(icon("circle-alert"))
+                            .child(
+                                div()
+                                    .id("notice-text")
+                                    .min_w_0()
+                                    .flex_1()
+                                    .max_h(px(124.))
+                                    .overflow_scroll()
+                                    .child(msg)
+                                    .when(self.checkpoint_error.is_some(), |el| {
+                                        el.children(self.notice.clone())
+                                    }),
+                            )
+                            .when(self.notice.is_some(), |el| {
+                                el.child(
+                                    tool("dismiss", "x", self.tr("关闭提示", "Dismiss")).on_click(
+                                        cx.listener(|s, _, _, cx| {
+                                            s.notice = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .key_context("RunepadBody")
@@ -960,6 +969,31 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex_1()
                     .child(editor)
+                    .when(tab.placeholder() && !tab.awaiting_restore(), |el| {
+                        let id = tab.id;
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Button::new("retry-file")
+                                        .icon(icon("refresh-cw"))
+                                        .label(self.tr("重新读取", "Retry"))
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            if s.tabs.get(s.layout.active).is_some_and(|t| {
+                                                t.id == id
+                                                    && t.placeholder()
+                                                    && !t.awaiting_restore()
+                                            }) {
+                                                s.reload(None, w, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
                     .when(
                         width >= px(360.)
                             && viewport.height >= px(460.)

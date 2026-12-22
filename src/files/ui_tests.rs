@@ -3,6 +3,580 @@ use crate::{Layout, Saved, Snapshot, session, storage};
 use gpui_kit::{AppContext, TestAppContext};
 use std::fs;
 
+fn inactive_file(doc: storage::Document) -> Snapshot<String> {
+    Snapshot {
+        version: 1,
+        layout: Layout {
+            active: 1,
+            views: vec![session::ViewState {
+                selections: vec![(1..5, true)],
+                scroll: (0., -120.),
+            }],
+            ..Default::default()
+        },
+        tabs: vec![
+            Saved {
+                doc,
+                draft: None,
+                position: (0, 1),
+            },
+            Saved {
+                doc: storage::Document::default(),
+                draft: Some("draft".into()),
+                position: (0, 0),
+            },
+        ],
+    }
+}
+
+#[gpui_kit::test]
+fn deferred_reference_survives_reorder_checkpoint_activation_and_undo(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deferred.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc.clone()));
+    app.input(cx, "my ");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    let editor = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let tab = &s.tabs[0];
+                let editor = tab.editor.clone();
+                assert!(tab.awaiting_restore() && tab.placeholder() && tab.baseline.is_none());
+                assert_eq!(editor.read(cx).text().len(), 0);
+                s.reorder_tab(tab.id, s.tabs[1].id, cx);
+                assert_eq!(s.layout.active, 0);
+                assert!(s.flush(cx));
+                let saved = s.store().unwrap().load().unwrap();
+                assert_eq!(saved.tabs[0].draft.as_deref(), Some("my draft"));
+                assert!(saved.tabs[1].draft.is_none());
+                assert_eq!(saved.tabs[1].doc.fingerprint, doc.fingerprint);
+                assert_eq!(saved.tabs[1].position, (0, 1));
+                assert_eq!(saved.layout.views[1].selections, [(1..5, true)]);
+                assert_eq!(saved.layout.views[1].scroll, (0., -120.));
+                s.activate(1, w, cx);
+                editor
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), "original");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        let tab = &s.tabs[1];
+        assert!(!tab.placeholder() && !tab.dirty && tab.baseline.is_some());
+        assert_eq!(tab.editor.entity_id(), editor.entity_id());
+        assert_eq!(editor.read(cx).selections(), [(1..5, true)]);
+    });
+    app.input(cx, "X");
+    app.key(cx, "ctrl-tab");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "draft");
+    app.key(cx, "ctrl-tab");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "original");
+}
+
+#[gpui_kit::test]
+fn activating_during_a_probe_loads_the_clean_body_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pending.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.read_again(0, false, None, w, cx);
+            assert!(s.watch.reading(s.tabs[0].id));
+            s.activate(0, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), "original");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].revision, 1);
+        assert!(!s.watch.reading(s.tabs[0].id));
+    });
+}
+
+#[gpui_kit::test]
+fn repeated_open_paths_keep_first_tab_order_and_last_activation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("A.txt");
+    let b = dir.path().join("B.txt");
+    fs::write(&a, "A").unwrap();
+    fs::write(&b, "B").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open(vec![a.clone(), b.clone(), b, a], w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 3);
+        assert_eq!(s.layout.active, 1);
+        assert_eq!(s.tabs[1].name(), "A.txt");
+        assert_eq!(s.tabs[2].name(), "B.txt");
+    });
+}
+
+#[gpui_kit::test]
+fn deferred_probe_updates_changed_bytes_without_stealing_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deferred.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    fs::write(&file, "external").unwrap();
+    let app = Fixture::with_snapshot(cx, inactive_file(doc.clone()));
+    cx.update(|cx| assert!(app.view.read(cx).tabs[0].awaiting_restore()));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    app.input(cx, "my ");
+    assert_eq!(app.text(cx), "my draft");
+    fs::remove_file(&file).unwrap();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            let tab = &s.tabs[0];
+            assert!(!tab.placeholder() && !tab.dirty);
+            assert_eq!(tab.editor.read(cx).text().to_string(), "external");
+            assert_ne!(tab.doc.fingerprint, doc.fingerprint);
+            assert_eq!(tab.editor.read(cx).selected_range(), 0..0);
+            assert!(s.flush(cx));
+            let saved = s.store().unwrap().load().unwrap();
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("external"));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn deferred_missing_file_never_becomes_an_empty_draft(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("offline.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    fs::remove_file(&file).unwrap();
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.tabs[0].awaiting_restore());
+            assert!(s.flush(cx));
+            assert!(s.store().unwrap().load().unwrap().tabs[0].draft.is_none());
+            s.activate(0, w, cx);
+            s.set_eol("CRLF", w, cx);
+            s.save(0, true, false, w, cx);
+            assert!(!s.native_dialog && !s.tabs[0].dirty);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "blocked");
+    assert_eq!(app.text(cx), "");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(!s.tabs[0].awaiting_restore() && s.tabs[0].placeholder());
+            assert!(s.tabs[0].doc.fingerprint.is_none());
+            assert!(s.snapshot(cx).tabs[0].draft.is_none());
+            fs::write(&file, "returned").unwrap();
+            s.reload(None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "returned");
+    assert_eq!(app.selections(cx), vec![0..0]);
+}
+
+#[gpui_kit::test]
+fn deferred_oversize_keeps_the_warning_until_retry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.txt");
+    fs::write(&path, "original").unwrap();
+    let doc = storage::read(&path).unwrap().0;
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(storage::OPEN_LIMIT + 1)
+        .unwrap();
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.activate(0, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.activate(1, w, cx);
+            s.activate(0, w, cx);
+            assert!(s.tabs[0].doc.over_open_limit && s.tabs[0].placeholder());
+            assert!(s.snapshot(cx).tabs[0].draft.is_none());
+            fs::write(&path, "small").unwrap();
+            s.reload(None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "small");
+    cx.update(|cx| assert!(!app.view.read(cx).tabs[0].doc.over_open_limit));
+}
+
+#[gpui_kit::test]
+fn deferred_read_waits_for_find_ime_and_honors_explicit_encoding(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encoding.txt");
+    fs::write(&path, "café").unwrap();
+    let doc = storage::read(&path).unwrap().0;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    let query = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.activate(0, w, cx);
+                s.reload(Some("Windows-1252"), w, cx);
+                // A watcher event arrives before the chosen decoder completes.
+                s.read_again(0, false, None, w, cx);
+                s.find(false, false, false, w, cx);
+                let query = s.tabs[0].search.as_ref().unwrap().query_input();
+                query.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                });
+                query
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].awaiting_restore() && s.composing(cx));
+        assert!(s.snapshot(cx).tabs[0].draft.is_none());
+        query.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "中", w, cx)
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "cafÃ©");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.tabs[0].dirty && !s.watch.reading(s.tabs[0].id));
+        assert_eq!(query.read(cx).value().as_ref(), "中");
+    });
+}
+
+#[gpui_kit::test]
+fn deferred_reopen_keeps_manual_encoding_and_ignores_closed_targets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ambiguous.txt");
+    fs::write(&file, "café").unwrap();
+    let doc = storage::read_as(&file, Some("Windows-1252")).unwrap().0;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc.clone()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open_recent(file.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "cafÃ©");
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 2));
+    let other = Fixture::with_snapshot(cx, inactive_file(doc));
+    cx.update_window(other.window.into(), |_, w, cx| {
+        other.view.update(cx, |s, cx| {
+            s.read_again(0, false, None, w, cx);
+            s.request_close(0, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(other.text(cx), "draft");
+    cx.update(|cx| assert_eq!(other.view.read(cx).tabs.len(), 1));
+}
+
+#[gpui_kit::test]
+fn save_race_explicit_reload_failure_only_protects_changed_bytes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reload.txt");
+    fs::write(&file, "visible").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&file).unwrap().0, None);
+    let reload = |cx: &mut TestAppContext, encoding| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| s.reload(encoding, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    // A bad decoder choice does not invalidate identical original bytes.
+    reload(cx, Some("UTF-16 LE"));
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.notice.is_some());
+        assert!(!s.tabs[0].dirty && s.tabs[0].baseline.is_some());
+    });
+    // An unreadable external replacement can beat a watch event.
+    fs::write(&file, [b'x', 0, 1]).unwrap();
+    reload(cx, None);
+    assert_eq!(app.text(cx), "visible");
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.flush(cx));
+            let saved = s.store().unwrap().load().unwrap();
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("visible"));
+            assert!(s.tabs[0].dirty && s.tabs[0].baseline.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_blocked_close_checkpoints_a_missing_file_after_ime(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("missing.txt");
+    fs::write(&file, "visible").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&file).unwrap().0, None);
+    app.shortcut(cx, "f");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    fs::remove_file(&file).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let query = s.tabs[0].search.as_ref().unwrap().query_input();
+            query.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+            });
+            s.request_close(0, w, cx);
+            assert!(s.tabs[0].dirty && !s.native_dialog);
+            query.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "中", w, cx)
+            });
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        let saved = s.store().unwrap().load().unwrap();
+        assert_eq!(saved.tabs[0].draft.as_deref(), Some("visible"));
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_close_keeps_the_only_copy_after_a_late_truncation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closing.txt");
+    fs::write(&path, "before").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, Some("mine".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.save(0, false, true, w, cx));
+    })
+    .unwrap();
+    // Stop between the background rename and the UI completion callback.
+    while fs::read(&path).unwrap() == b"before" {
+        assert!(cx.executor().tick());
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+    assert!(cx.update(|cx| app.view.read(cx).tabs[0].saving));
+    fs::write(&path, "").unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "mine");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.tabs[0].saving && s.tabs[0].dirty);
+        assert_eq!(
+            s.snapshot(cx).tabs[0].draft.as_ref().unwrap().to_string(),
+            "mine"
+        );
+        assert!(s.notice.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_all_stops_before_a_newer_queued_revision(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let later = dir.path().join("later.txt");
+    fs::write(&first, "one").unwrap();
+    fs::write(&later, "two").unwrap();
+    let app = Fixture::with_tab(
+        cx,
+        storage::read(&first).unwrap().0,
+        Some("first draft".into()),
+    );
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.append(
+                storage::read(&later).unwrap().0,
+                "second draft".into(),
+                true,
+                None,
+                w,
+                cx,
+            );
+            s.activate(1, w, cx);
+            s.save_all(w, cx);
+            assert!(s.tabs[0].saving);
+            s.tabs[1].editor.update(cx, |e, cx| e.insert("new ", w, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&first).unwrap(), b"first draft");
+    assert_eq!(fs::read(&later).unwrap(), b"two");
+    assert_eq!(app.text(cx), "new second draft");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.tabs[0].dirty && s.tabs[1].dirty);
+        assert!(s.notice.is_some());
+    });
+}
+
+#[cfg(windows)]
+#[gpui_kit::test]
+fn save_race_missing_windows_path_already_owned_by_another_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("missing.txt");
+    let original = storage::Document {
+        path: Some(file.clone()),
+        ..Default::default()
+    };
+    let app = Fixture::with_snapshot(cx, inactive_file(original));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.write_to(1, dir.path().join("MISSING.txt"), false, None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!file.exists());
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[1].dirty && s.tabs[1].doc.path.is_none());
+        assert!(s.notice.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_open_completion_waits_for_an_existing_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("late.txt");
+    fs::write(&file, "incoming").unwrap();
+    let app = Fixture::new(cx, "focused");
+    let (send, receive) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open(vec![file.clone()], w, cx);
+            s.show_dialog(
+                w,
+                cx,
+                async move { receive.recv().await.unwrap() },
+                |_, (), _, _| {},
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "focused");
+    fs::write(&file, "updated").unwrap();
+    send.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "updated");
+}
+
+#[gpui_kit::test]
+fn save_race_open_as_defers_during_ime_and_keeps_chosen_encoding(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ambiguous.txt");
+    fs::write(&file, "café").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_as(file, "Windows-1252".into(), w, cx);
+            s.tabs[0].editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.composing(cx));
+        assert_eq!(s.tabs.len(), 1);
+        let editor = s.tabs[0].editor.clone();
+        editor.update(cx, |e, cx| e.replace_text_in_range(None, "中", w, cx));
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "cafÃ©");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(
+            s.snapshot(cx).tabs[0].draft.as_ref().unwrap().to_string(),
+            "中draft"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn editing_during_save_warns_and_keeps_the_tab_and_newer_draft(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("save.txt");
+    fs::write(&file, "original").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&file).unwrap().0, Some("earlier".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "en-US".into();
+            s.save(0, false, true, w, cx);
+            assert!(s.tabs[0].saving);
+            s.tabs[0].editor.update(cx, |e, cx| e.insert("new ", w, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "earlier");
+    assert_eq!(app.text(cx), "new earlier");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.tabs[0].dirty && !s.tabs[0].saving);
+            assert!(
+                s.notice
+                    .as_ref()
+                    .is_some_and(|m| m.contains("earlier version"))
+            );
+            let mut oversized = s.tabs[0].doc.clone();
+            oversized.over_open_limit = true;
+            let baseline = s.tabs[0].baseline.clone().unwrap();
+            s.layout.locale = "zh-CN".into();
+            assert!(!s.complete_write(0, oversized, baseline, 0, w, cx));
+            let message = s.notice.as_ref().unwrap();
+            assert!(message.contains("最新修改仍未保存") && message.contains("10 MiB"));
+        });
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn dialog_blocks_nested_prompts_and_ignores_changed_drafts(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "before");

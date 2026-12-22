@@ -1,6 +1,7 @@
 //! Observe parent directories so editor saves using rename also trigger events.
 //! Disk I/O runs off the UI thread. A stale read never replaces newer input.
 use super::*;
+use component::input::RopeExt;
 use notify::{EventKind, RecursiveMode, Watcher};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{
@@ -13,13 +14,25 @@ pub(super) struct Monitor {
     registrations: Option<async_channel::Sender<HashSet<PathBuf>>>,
     subscribed: HashSet<PathBuf>,
     next_read: u64,
-    reads: HashMap<usize, u64>,
+    reads: HashMap<usize, ReadRequest>,
     recheck: HashSet<usize>,
     // The disk fingerprint identifies the conflict shown to the user.
     // Repeated notifications for identical bytes are the same conflict.
     conflicts: HashMap<usize, Conflict>,
     retry_conflict: bool,
     unavailable: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ReadRequest {
+    token: u64,
+    explicit: bool,
+}
+
+struct ReadFailure {
+    message: String,
+    over_open_limit: bool,
+    protect: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -29,6 +42,10 @@ struct Conflict {
 }
 
 impl Monitor {
+    pub(super) fn reading(&self, id: usize) -> bool {
+        self.reads.contains_key(&id)
+    }
+
     pub fn mark_unavailable(&mut self, id: usize) {
         self.unavailable.insert(id);
     }
@@ -175,9 +192,7 @@ impl Changes {
 
 #[cfg(windows)]
 fn path_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_lowercase()
+    session::recent_key(path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -185,6 +200,33 @@ enum Action {
     Ignore,
     Conflict,
     Reload,
+}
+
+// Windows returns the extended-length spelling from canonicalize(). A
+// legacy path whose directory did not yet exist can lack that prefix.
+// Keep the comparison case-sensitive, including on case-sensitive NTFS.
+fn same_reload_path(expected: &Path, canonical: &Path) -> bool {
+    if expected == canonical {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut left = expected.components();
+        let mut right = canonical.components();
+        let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (left.next(), right.next())
+        else {
+            return false;
+        };
+        let same_root = match (a.kind(), b.kind()) {
+            (Prefix::Disk(x), Prefix::VerbatimDisk(y)) => x == y,
+            (Prefix::UNC(x, s), Prefix::VerbatimUNC(y, t)) => x == y && s == t,
+            _ => false,
+        };
+        same_root && left.eq(right)
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 fn decide(same_bytes: bool, stale: bool, dirty: bool, explicit: bool, emptied: bool) -> Action {
@@ -299,6 +341,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return;
         };
+        if tab.awaiting_restore() {
+            return;
+        }
         if tab.dirty && tab.doc.path.is_some() && tab.doc.fingerprint.is_none() {
             // The first-run import notice also gives the backup location.
             if self.notice.is_some() && tab.revision == 0 {
@@ -399,6 +444,9 @@ impl Workspace {
         if tab.dirty {
             return self.confirm_reload(false, encoding, w, cx);
         }
+        if tab.placeholder() {
+            tab.editor.focus_handle(cx).focus(w, cx);
+        }
         self.read_again(self.layout.active, true, encoding, w, cx);
     }
 
@@ -475,6 +523,42 @@ impl Workspace {
         );
     }
 
+    // Changes made while Runepad was closed cannot trigger a watcher event.
+    // Once the foreground is ready, check one reference at a time. Identical
+    // bytes need neither decoding nor a new editor buffer until activation.
+    pub(super) fn probe_deferred(&self, w: &mut Window, cx: &mut Cx) {
+        let ids: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.awaiting_restore())
+            .map(|t| t.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let delay = cx.background_executor().timer(Duration::from_millis(350));
+        cx.spawn_in(w, async move |weak, cx| {
+            delay.await;
+            for id in ids {
+                match weak.update_in(cx, |this, w, cx| {
+                    let index = this
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == id && t.awaiting_restore())?;
+                    if this.layout.active == index || this.watch.reading(id) {
+                        return None;
+                    }
+                    this.read_task(index, false, None, w, cx)
+                }) {
+                    Ok(Some(task)) => task.await,
+                    Ok(None) => (),
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn read_again(
         &mut self,
         index: usize,
@@ -483,13 +567,29 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        if let Some(task) = self.read_task(index, explicit, encoding, w, cx) {
+            task.detach();
+        }
+    }
+
+    fn read_task(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        encoding: Option<&str>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Option<Task<()>> {
         let tab = &self.tabs[index];
-        let Some(path) = tab.doc.path.clone() else {
-            return;
-        };
-        if tab.saving {
+        let path = tab.doc.path.clone()?;
+        let pending = tab.awaiting_restore();
+        let placeholder = tab.placeholder();
+        let probe = pending && !explicit && index != self.layout.active;
+        if tab.saving || (!explicit && self.watch.reads.get(&tab.id).is_some_and(|r| r.explicit)) {
+            // A watch notification must not replace an in-flight user request
+            // (especially "Reopen with Encoding"). Recheck its result instead.
             self.watch.recheck.insert(tab.id);
-            return;
+            return None;
         }
         if !explicit && tab.dirty && tab.doc.fingerprint.is_none() {
             // v1 drafts have no byte-level comparison point. Neither a
@@ -497,7 +597,7 @@ impl Workspace {
             if index == self.layout.active {
                 self.check_conflict(w, cx);
             }
-            return;
+            return None;
         }
         let (id, rev) = (tab.id, tab.revision);
         // A conflict can change again after confirmation but before I/O
@@ -508,35 +608,103 @@ impl Workspace {
             None
         };
         self.watch.next_read += 1;
-        let token = self.watch.next_read;
-        self.watch.reads.insert(id, token);
+        let request = ReadRequest {
+            token: self.watch.next_read,
+            explicit,
+        };
+        self.watch.reads.insert(id, request);
         let old = tab.doc.clone();
         let label = encoding.map(str::to_owned);
         let store = self.store().cloned();
         let work = cx.background_spawn(async move {
-            if store.is_some_and(|s| s.is_internal(&path)) {
-                return Err("会话保留路径。Reserved session path.".into());
-            }
-            if !explicit {
-                return storage::read_changed(&old);
-            }
-            storage::read_as(&path, label.as_deref()).and_then(|(doc, body)| {
-                if doc.path.as_ref() != Some(&path) {
+            let reserved = store.is_some_and(|s| s.is_internal(&path));
+            let load = || {
+                if reserved {
+                    return Err("会话保留路径。Reserved session path.".into());
+                }
+                if !explicit && (probe || !placeholder) {
+                    return storage::read_changed(&old);
+                }
+                let (doc, body) = if !explicit {
+                    storage::restore_clean(&old)?
+                } else {
+                    storage::read_as(&path, label.as_deref())?
+                };
+                if !doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| same_reload_path(&path, p))
+                {
                     return Err("The file path now points to a different location.".into());
                 }
                 Ok(Some((doc, body)))
+            };
+            load().map_err(|message| ReadFailure {
+                message,
+                over_open_limit: placeholder && !probe && files::exceeds_open_limit(&path),
+                // A manual reload can beat the watcher. Preserve the only
+                // readable copy unless this was just a decoder mismatch on
+                // the exact original bytes.
+                protect: !explicit
+                    || (!placeholder
+                        && old.fingerprint.is_some()
+                        && (reserved || !matches!(storage::read_changed(&old), Ok(None)))),
             })
         });
-        cx.spawn_in(w, async move |weak, cx| {
+        Some(cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;
+            // Search can start composing after a read-only tab requested its
+            // body. Wait for commit instead of treating an empty editor as a
+            // conflicting local edit. A newer request or close cancels this one.
+            while placeholder
+                && weak
+                    .update(cx, |this, cx| {
+                        this.watch.reads.get(&id) == Some(&request)
+                            && this
+                                .tabs
+                                .get(this.layout.active)
+                                .is_some_and(|tab| tab.id == id)
+                            && this.composing(cx)
+                    })
+                    .unwrap_or(false)
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
             let _ = weak.update_in(cx, |this, w, cx| {
-                if this.watch.reads.get(&id) != Some(&token) {
+                if this.watch.reads.get(&id) != Some(&request) {
                     return;
                 }
                 this.watch.reads.remove(&id);
+                if explicit && this.watch.take_recheck(id) {
+                    cx.defer_in(w, move |this, w, cx| {
+                        if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
+                            this.read_again(i, false, None, w, cx);
+                        }
+                    });
+                }
+                let active = this
+                    .tabs
+                    .get(this.layout.active)
+                    .is_some_and(|t| t.id == id);
                 let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id && !t.saving) else {
                     return;
                 };
+                if pending
+                    && (!tab.awaiting_restore()
+                        || tab.revision != rev
+                        || tab.dirty
+                        || tab.editor.read(cx).is_composing())
+                {
+                    return;
+                }
+                // Activation may have joined an already running check. Its
+                // changed bytes are ready to install directly. Otherwise
+                // perform the requested full open, including encoding fallback.
+                if probe && active && !matches!(result, Ok(Some(_))) {
+                    return this.read_again(this.layout.active, false, None, w, cx);
+                }
                 let (doc, body) = match result {
                     Ok(Some(data)) => data,
                     Ok(None) => {
@@ -544,9 +712,36 @@ impl Workspace {
                         this.watch.conflicts.remove(&id);
                         return;
                     }
-                    Err(e) => {
+                    Err(ReadFailure {
+                        message: e,
+                        over_open_limit,
+                        protect,
+                    }) => {
                         let name = tab.name();
-                        if !explicit {
+                        if placeholder && !probe {
+                            tab.doc.over_open_limit = over_open_limit;
+                        }
+                        if pending {
+                            // A reference is not a local copy. Do not turn an
+                            // empty editor into a draft if the disk is offline.
+                            if probe {
+                                return;
+                            }
+                            tab.pending_restore = None;
+                            tab.doc.fingerprint = None;
+                            this.watch.mark_unavailable(id);
+                            this.schedule(cx);
+                            return this.warn(
+                                format!(
+                                    "{name} · {} · {e}",
+                                    this.tr(
+                                        "文件暂不可用，已保留标签",
+                                        "File unavailable, tab kept"
+                                    )
+                                ),
+                                cx,
+                            );
+                        } else if protect {
                             this.watch.conflicts.remove(&id);
                             this.watch.unavailable.insert(id);
                             // A vanished file's open buffer may now be the only
@@ -574,8 +769,9 @@ impl Workspace {
                     || tab.search.as_ref().is_some_and(|p| p.composing(cx))
                     || (confirmed.is_some() && confirmed != doc.fingerprint);
                 let emptied = body.is_empty() && editor.text().len() > 0;
+                let same_bytes = tab.doc.fingerprint == doc.fingerprint;
                 match decide(
-                    tab.doc.fingerprint == doc.fingerprint,
+                    !pending && same_bytes,
                     changed,
                     tab.dirty,
                     explicit,
@@ -596,8 +792,17 @@ impl Workspace {
                 }
                 this.watch.conflicts.remove(&id);
                 let lang = document_language(&doc, None, body.len());
+                let saved = tab
+                    .pending_restore
+                    .take()
+                    .filter(|_| same_bytes && tab.doc.encoding == doc.encoding);
                 tab.editor.update(cx, |s, cx| {
-                    let pos = s.cursor_position();
+                    let pos = if pending {
+                        let (line, col) = saved.as_ref().map_or((0, 0), |v| v.position);
+                        Position::new(line, col)
+                    } else {
+                        s.cursor_position()
+                    };
                     let offset = s.scroll_offset();
                     if s.language_name().as_ref() != lang {
                         s.set_highlighter(lang, cx);
@@ -605,31 +810,40 @@ impl Workspace {
                         s.set_indent_guides(lang != "text", w, cx);
                     }
                     s.set_value(body, w, cx);
-                    s.set_cursor_position(pos, w, cx);
+                    // set_cursor_position also steals focus from the current
+                    // editor or find field when a background read finishes.
+                    let at = s.text().position_to_offset(&pos);
+                    s.set_selected_range(at..at, cx);
                     s.set_scroll_offset(offset, cx);
                 });
+                if let Some(view) = saved.and_then(|v| v.view) {
+                    tab.restore_view(view, cx);
+                }
                 tab.baseline = Some(tab.editor.read(cx).text().clone());
                 tab.doc = doc;
                 tab.dirty = false;
                 tab.revision += 1;
                 let name = tab.name();
                 this.count_words(id, w, cx);
-                if this
-                    .tabs
-                    .get(this.layout.active)
-                    .is_some_and(|t| t.id == id)
-                {
+                if active {
+                    if pending {
+                        this.prewrap_active(w, cx);
+                        this.check_conflict(w, cx);
+                    }
                     this.refresh_preview(cx);
                 }
                 this.sync_title(w);
                 this.schedule(cx);
-                this.warn(
-                    format!("{name} · {}", this.tr("已重新加载", "Reloaded")),
-                    cx,
-                );
+                if pending {
+                    cx.notify();
+                } else {
+                    this.warn(
+                        format!("{name} · {}", this.tr("已重新加载", "Reloaded")),
+                        cx,
+                    );
+                }
             });
-        })
-        .detach();
+        }))
     }
 }
 
@@ -637,6 +851,36 @@ impl Workspace {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[cfg(windows)]
+    #[test]
+    fn watch_event_matches_canonical_unc_path() {
+        let mut changes = Changes::default();
+        changes
+            .paths
+            .insert(PathBuf::from(r"\\server\share\notes.txt"));
+        assert!(changes.matches(Path::new(r"\\?\UNC\server\share\notes.txt")));
+        assert!(!changes.matches(Path::new(r"\\?\UNC\server\other\notes.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reload_only_accepts_the_same_windows_path_with_or_without_the_extended_prefix() {
+        let local = Path::new(r"D:\notes\文.txt");
+        let share = Path::new(r"\\server\share\文.txt");
+        assert!(same_reload_path(local, Path::new(r"\\?\D:\notes\文.txt")));
+        assert!(same_reload_path(
+            share,
+            Path::new(r"\\?\UNC\server\share\文.txt")
+        ));
+        assert!(!same_reload_path(local, Path::new(r"\\?\C:\notes\文.txt")));
+        assert!(!same_reload_path(local, Path::new(r"\\?\D:\NOTES\文.txt")));
+        assert!(!same_reload_path(
+            share,
+            Path::new(r"\\?\UNC\server\other\文.txt")
+        ));
+        assert!(!same_reload_path(Path::new(r"D:\notes\x\..\文.txt"), local));
+    }
 
     #[test]
     fn read_order_protects_unsaved_changes_and_ime() {
@@ -690,7 +934,13 @@ mod tests {
         monitor.conflicts.insert(7, first.clone());
         assert!(!monitor.reload_is_current(7, None));
         assert!(monitor.reload_is_current(7, Some(&first)));
-        monitor.reads.insert(7, 2);
+        monitor.reads.insert(
+            7,
+            ReadRequest {
+                token: 2,
+                explicit: false,
+            },
+        );
         assert!(!monitor.reload_is_current(7, Some(&first)));
         monitor.reads.remove(&7);
         monitor.record_conflict(7, Some("second".to_owned()));
@@ -717,7 +967,13 @@ mod tests {
     #[test]
     fn saves_invalidate_old_reads_and_require_one_recheck() {
         let mut monitor = Monitor::default();
-        monitor.reads.insert(7, 1);
+        monitor.reads.insert(
+            7,
+            ReadRequest {
+                token: 1,
+                explicit: false,
+            },
+        );
         monitor.cancel_read(7);
         assert!(!monitor.reads.contains_key(&7));
         assert!(monitor.take_recheck(7));

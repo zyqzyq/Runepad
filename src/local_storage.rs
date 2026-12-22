@@ -27,6 +27,12 @@ pub(super) struct Preferences {
     recent: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct ImportStatus {
+    pub damaged: bool,
+    pub usable: bool,
+}
+
 impl Preferences {
     pub(super) fn from_export(bytes: &[u8]) -> Result<Self, String> {
         let obj: serde_json::Map<String, serde_json::Value> =
@@ -44,12 +50,12 @@ impl Preferences {
         })
     }
 
-    pub(super) fn apply(self, layout: &mut Layout) -> bool {
-        let mut damaged = false;
+    pub(super) fn apply(self, layout: &mut Layout) -> ImportStatus {
+        let mut status = ImportStatus::default();
         if let Some(value) = self.settings {
             let (s, invalid) =
                 preferences::<Settings>(serde_json::from_str(&value).unwrap_or_default());
-            damaged |= invalid;
+            status.damaged |= invalid;
             if let Some(css) = s.editor_font_family {
                 let mut fonts = css
                     .split(',')
@@ -58,42 +64,48 @@ impl Preferences {
                 if let Some(first) = fonts.next() {
                     layout.font_family = first.to_owned();
                     layout.font_fallbacks = fonts.take(16).map(str::to_owned).collect();
+                    status.usable = true;
                 } else {
-                    damaged = true;
+                    status.damaged = true;
                 }
             }
             if let Some(size) = s.editor_font_size {
                 if (8..=72).contains(&size) {
                     layout.font_size = size;
+                    status.usable = true;
                 } else {
-                    damaged = true;
+                    status.damaged = true;
                 }
             }
             if let Some(theme) = s.editor_syntax_theme {
+                status.usable |= super::super::SYNTAX_THEMES.contains(&theme.as_str());
                 layout.syntax_theme = theme;
             }
             if let Some(locale) = s.locale {
+                status.usable |= matches!(locale.as_str(), "zh-CN" | "en-US");
                 layout.locale = locale;
             }
         }
         if let Some(value) = self.recent {
             let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&value) else {
-                return true;
+                status.damaged = true;
+                return status;
             };
             layout.recent = items
                 .into_iter()
                 .filter_map(|item| match item.as_str() {
                     Some(path) if !path.trim().is_empty() && !path.contains('\0') => {
+                        status.usable = true;
                         Some(PathBuf::from(path))
                     }
                     _ => {
-                        damaged = true;
+                        status.damaged = true;
                         None
                     }
                 })
                 .collect();
         }
-        damaged
+        status
     }
 }
 

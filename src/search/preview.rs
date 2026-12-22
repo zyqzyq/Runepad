@@ -111,6 +111,9 @@ impl Workspace {
         let Some(p) = tab.search.as_mut().filter(|p| p.open && p.line.is_none()) else {
             return;
         };
+        if p.options.word {
+            p.sync_words(word_rules(&tab.doc, tab.scratch.as_ref()), cx);
+        }
         let query = p.query.read(cx).value();
         let state = tab.editor.read(cx);
         if query.is_empty() || query.len() > MAX_PATTERN || state.is_composing() || p.composing(cx)
@@ -154,19 +157,7 @@ impl Workspace {
                     } else {
                         0..rope.len()
                     };
-                    let text = rope.slice(span.clone()).to_string();
-                    let mut ranges =
-                        match engine::run(&text, &query, "", 0..0, Operation::Preview, options)? {
-                            Some(Outcome::Select(ranges)) => ranges,
-                            _ => Vec::new(),
-                        };
-                    if span.start != 0 {
-                        for r in &mut ranges {
-                            r.start += span.start;
-                            r.end += span.start;
-                        }
-                    }
-                    Ok::<_, Error>(ranges)
+                    match_ranges(&rope, span, &query, options)
                 })
                 .await;
             let _ = weak.update(cx, |s, cx| {
@@ -203,9 +194,72 @@ impl Workspace {
     }
 }
 
+fn match_ranges(
+    rope: &Rope,
+    span: Range<usize>,
+    query: &str,
+    options: Options,
+) -> Result<Vec<Range<usize>>, Error> {
+    let text = rope.slice(span.clone()).to_string();
+    let Some(Outcome::Select(mut ranges)) =
+        engine::run(&text, query, "", 0..0, Operation::Preview, options)?
+    else {
+        return Ok(Vec::new());
+    };
+    if span.start != 0 || span.end != rope.len() {
+        // A dense literal preview may start or end inside an identifier.
+        // Check both edges against the original snapshot, not the cut string.
+        let boundary = |at| {
+            !options.word
+                || options
+                    .words
+                    .boundary(rope.chars_at(at).prev(), rope.chars_at(at).next())
+        };
+        let left = boundary(span.start);
+        let right = boundary(span.end);
+        ranges.retain_mut(|r| {
+            r.start += span.start;
+            r.end += span.start;
+            (left || r.start != span.start) && (right || r.end != span.end)
+        });
+    }
+    Ok(ranges)
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 impl Panel {
     pub(crate) fn preview_ranges(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
         self.preview.marks.get_ranges(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, Rope, WordRules, match_ranges};
+
+    #[test]
+    fn clipped_word_preview_respects_both_neighbors() {
+        let text = Rope::from("$foo foo foo中");
+        let options = Options {
+            word: true,
+            words: WordRules::JavaScript,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_ranges(&text, 1..12, "foo", options).unwrap(),
+            vec![5..8]
+        );
+        assert_eq!(
+            match_ranges(&text, 0..12, "foo", options).unwrap(),
+            vec![5..8]
+        );
+        assert_eq!(
+            match_ranges(&text, 1..text.len(), "foo", options).unwrap(),
+            vec![5..8]
+        );
+        assert_eq!(
+            match_ranges(&text, 1..12, "foo", Options::default()).unwrap(),
+            vec![1..4, 5..8, 9..12]
+        );
     }
 }

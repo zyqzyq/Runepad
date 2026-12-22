@@ -21,6 +21,12 @@ pub const ENCODINGS: &[&str] = &[
 /// An explicit decode must never swallow a different encoding's BOM, or
 /// silently turn a BOM-less file into one with a signature on the next save.
 pub fn decode_as(bytes: &[u8], label: &str) -> Result<(String, String), String> {
+    // Older drafts can carry the compact spellings accepted by the writer.
+    let label = match label {
+        "UTF-16LE" => "UTF-16 LE",
+        "UTF-16BE" => "UTF-16 BE",
+        _ => label,
+    };
     if let Some((enc, _)) = Encoding::for_bom(bytes) {
         let bom = bom_encoding_label(enc);
         if label == bom || (label == "UTF-8" && enc == UTF_8) {

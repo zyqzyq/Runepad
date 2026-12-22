@@ -97,15 +97,23 @@ impl Instance {
                     // A depleted filesystem watch quota must not prevent startup.
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                 }
+                let mut attempts = 0;
                 loop {
                     match weak.update_in(cx, |this, w, cx| {
-                        if this.loading || this.composing(cx) {
+                        if this.loading || this.native_dialog || this.composing(cx) {
                             return true;
                         }
                         match self.take() {
                             Ok(Some(paths)) => {
+                                attempts = 0;
                                 w.activate_window();
                                 this.open(paths, w, cx);
+                                return true;
+                            }
+                            // Releasing a Windows sharing lock does not have
+                            // to generate a second filesystem notification.
+                            Err(e) if attempts < 4 && transient(&e) => {
+                                attempts += 1;
                                 return true;
                             }
                             Err(e) => this.warn(e.to_string(), cx),
@@ -130,40 +138,56 @@ impl Instance {
     fn take(&self) -> io::Result<Option<Vec<PathBuf>>> {
         let mut invalid = None;
         for entry in fs::read_dir(&self.inbox)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type()?.is_file()
-                || !entry.file_name().to_string_lossy().starts_with("open-")
-                || path.extension().is_none_or(|s| s != "request")
-            {
-                continue;
+            // Each sender owns one request. A locked or withdrawn request
+            // must not prevent a later sender from receiving its receipt.
+            match entry.and_then(take_request) {
+                Ok(Some(paths)) => return Ok(Some(paths)),
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => invalid = Some(e),
             }
-            let mut bytes = Vec::new();
-            File::open(&path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 <= LIMIT
-                && let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes)
-                && paths.iter().all(|p| p.is_absolute())
-            {
-                fs::remove_file(path)?;
-                return Ok(Some(paths));
-            }
-            invalid = Some(io::Error::other(format!(
-                "Invalid open request · {}",
-                path.display()
-            )));
         }
         invalid.map_or(Ok(None), Err)
     }
 }
 
-// A Windows lookup can briefly fail with ACCESS_DENIED while the other
-// process is deleting the request to acknowledge it. Recheck only the
-// existing request. Never repost it or count an error as a receipt.
-fn request_pending(check: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+fn take_request(entry: fs::DirEntry) -> io::Result<Option<Vec<PathBuf>>> {
+    let path = entry.path();
+    if !entry.file_type()?.is_file()
+        || !entry.file_name().to_string_lossy().starts_with("open-")
+        || path.extension().is_none_or(|s| s != "request")
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    File::open(&path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 <= LIMIT
+        && let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes)
+        && paths.iter().all(|p| p.is_absolute())
+    {
+        // Removing the request claims it. If the sender withdrew first,
+        // the failed removal prevents a late open.
+        fs::remove_file(path)?;
+        return Ok(Some(paths));
+    }
+    Err(io::Error::other(format!(
+        "Invalid open request · {}",
+        path.display()
+    )))
+}
+
+fn transient(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
+}
+
+// A Windows lookup or withdrawal can briefly fail while the other process
+// is acknowledging the request. Only retry operations on the same request.
+fn retry_transient<T>(check: impl Fn() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     for _ in 0..4 {
         match check() {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if transient(&e) => {
                 thread::sleep(Duration::from_millis(25));
             }
             result => return result,
@@ -187,31 +211,157 @@ fn forward(inbox: &Path, paths: &[PathBuf]) -> io::Result<()> {
     temp.write_all(&bytes)?;
     let request = temp.path().with_extension("request");
     drop(temp.persist_noclobber(&request)?);
+    wait_for_receipt(&request, Duration::from_secs(15), || request.try_exists())
+}
+
+fn wait_for_receipt(
+    request: &Path,
+    timeout: Duration,
+    pending: impl Fn() -> io::Result<bool>,
+) -> io::Result<()> {
     let start = Instant::now();
-    while request_pending(|| request.try_exists())? {
-        if start.elapsed() >= Duration::from_secs(15) {
-            match fs::remove_file(request) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                result => result?,
+    loop {
+        match retry_transient(&pending) {
+            Ok(false) => return Ok(()),
+            Ok(true) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            result => {
+                // A simultaneous receipt can beat a timeout. Never convert
+                // a failed lookup into a positive acknowledgement.
+                match retry_transient(|| fs::remove_file(request)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return result.map(|_| ()),
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "无法撤回打开请求，窗口仍可能处理它。\nCould not withdraw the open request. It may still be handled.\n{e}"
+                            ),
+                        ));
+                    }
+                    Ok(()) => {}
+                }
+                result?;
+                return Err(io::Error::other(
+                    "运行中的编辑器未接收打开请求。\nThe running editor did not accept the open request.",
+                ));
             }
-            return Err(io::Error::other(
-                "The running editor did not accept the open request",
-            ));
         }
-        thread::sleep(Duration::from_millis(25));
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn failed_receipt_withdraws_only_this_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = dir.path().join("open-synthetic.request");
+        let other = dir.path().join("open-other.request");
+        fs::write(&other, b"[]").unwrap();
+        for probe_error in [false, true] {
+            fs::write(&request, b"[]").unwrap();
+            let result = wait_for_receipt(&request, Duration::ZERO, || {
+                if probe_error {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    request.try_exists()
+                }
+            });
+            assert!(result.is_err());
+            assert!(!request.exists());
+            assert_eq!(fs::read(&other).unwrap(), b"[]");
+        }
+        // A simultaneous receipt at the timeout boundary wins.
+        assert!(wait_for_receipt(&request, Duration::ZERO, || Ok(true)).is_ok());
+        assert!(
+            wait_for_receipt(&request, Duration::ZERO, || Err(io::Error::other(
+                "lookup failed"
+            )))
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_request_does_not_block_another_sender() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let leader = Instance::acquire(home.path(), &[]).unwrap().unwrap();
+        for name in ["open-first.request", "open-second.request"] {
+            fs::write(leader.inbox.join(name), b"[]").unwrap();
+        }
+        let first = fs::read_dir(&leader.inbox)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let held = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&first)
+            .unwrap();
+        assert_eq!(leader.take().unwrap(), Some(vec![]));
+        assert!(first.exists());
+        let failure = wait_for_receipt(&first, Duration::ZERO, || Ok(true)).unwrap_err();
+        assert!(failure.to_string().contains("Could not withdraw"));
+        drop(held);
+        assert_eq!(leader.take().unwrap(), Some(vec![]));
+        assert!(leader.take().unwrap().is_none());
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn forwarding_waits_for_a_native_dialog_and_ime(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext, EntityInputHandler};
+        let app = crate::ui_tests::Fixture::new(cx, "draft");
+        let home = tempfile::tempdir().unwrap();
+        let mut leader = Instance::acquire(home.path(), &[]).unwrap().unwrap();
+        // Use the polling path, so the test only advances GPUI's virtual clock.
+        leader.watcher = None;
+        let request = leader.inbox.join("open-synthetic.request");
+        fs::write(&request, b"[]").unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |view, cx| {
+                view.native_dialog = true;
+                leader.listen(w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(request.exists());
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |view, cx| {
+                view.native_dialog = false;
+                view.tabs[0].editor.update(cx, |editor, cx| {
+                    editor.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(request.exists());
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let editor = app.view.read(cx).tabs[0].editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", w, cx)
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(!request.exists());
+        assert_eq!(app.text(cx), "中draft");
+    }
+
     #[cfg(windows)]
     #[test]
     fn transient_denial_while_acknowledging_does_not_repost_or_hide_failure() {
         let attempts = std::cell::Cell::new(0);
-        let pending = request_pending(|| {
+        let pending = retry_transient(|| {
             let n = attempts.get();
             attempts.set(n + 1);
             match n {
@@ -223,7 +373,7 @@ mod tests {
         assert!(!pending);
         assert_eq!(attempts.get(), 2);
         assert_eq!(
-            request_pending(|| Err(io::ErrorKind::PermissionDenied.into()))
+            retry_transient::<bool>(|| Err(io::ErrorKind::PermissionDenied.into()))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied,

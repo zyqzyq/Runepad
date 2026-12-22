@@ -11,6 +11,7 @@ pub(super) struct Options {
     pub regex: bool,
     pub case: bool,
     pub word: bool,
+    pub words: WordRules,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,14 +186,39 @@ pub(super) fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-// CodeMirror only rejects a boundary that actually splits a word. A dash
-// between two words and a zero-width regex match are both valid.
-pub(super) fn whole_word(text: &str, range: &Range<usize>) -> bool {
-    range.is_empty()
-        || [range.start, range.end].into_iter().all(|at| {
-            !text[..at].chars().next_back().is_some_and(word_char)
-                || !text[at..].chars().next().is_some_and(word_char)
-        })
+// CodeMirror's JavaScript language adds '$' to the editor word characters.
+// This affects whole-word filtering and selection, never the regex \w or \b.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum WordRules {
+    #[default]
+    Standard,
+    JavaScript,
+}
+
+impl WordRules {
+    pub(super) fn for_language(name: &str) -> Self {
+        match name {
+            "javascript" | "typescript" | "tsx" => Self::JavaScript,
+            _ => Self::Standard,
+        }
+    }
+
+    pub(super) fn contains(self, c: char) -> bool {
+        word_char(c) || (self == Self::JavaScript && c == '$')
+    }
+
+    pub(super) fn boundary(self, before: Option<char>, after: Option<char>) -> bool {
+        !before.is_some_and(|c| self.contains(c)) || !after.is_some_and(|c| self.contains(c))
+    }
+
+    // Only reject a boundary that actually splits a word. A dash between
+    // two words and a zero-width regex match are both valid.
+    pub(super) fn whole_word(self, text: &str, range: &Range<usize>) -> bool {
+        range.is_empty()
+            || [range.start, range.end]
+                .into_iter()
+                .all(|at| self.boundary(text[..at].chars().next_back(), text[at..].chars().next()))
+    }
 }
 
 // CodeMirror searches a bounded prefix for Previous, and starts the
@@ -294,13 +320,15 @@ pub(super) fn run_mapped(
         matches = Box::new(literal::matches(text, &unquote(query), options, op));
     } else {
         let separators = text.contains(['\r', '\u{2028}', '\u{2029}']);
-        let folded = !options.case && text.contains(['ſ', 'K']);
+        // A scoped (?i:...) can enable case folding even with Match Case on.
+        let folded = (!options.case || query.contains("(?")) && text.contains(['ſ', 'K']);
         let seek = match op {
             Operation::Prev | Operation::Replace => Some(cursor.start),
             Operation::Next => Some(cursor.end),
             _ => None,
         };
-        let pattern = pattern::translate(query, false, separators, folded);
+        let mut groups = pattern::GroupNames::default();
+        let pattern = pattern::translate(query, false, separators, folded, &mut groups);
         match regex::RegexBuilder::new(&pattern)
             .multi_line(true)
             .case_insensitive(!options.case)
@@ -309,7 +337,10 @@ pub(super) fn run_mapped(
         {
             Ok(re) => {
                 linear = re;
-                names = linear.capture_names().collect();
+                names = linear
+                    .capture_names()
+                    .map(|n| n.map(|name| groups.original(name)))
+                    .collect();
                 matches = if let Some(start) = seek {
                     Box::new(navigation(text, start, op, |source, at| {
                         Ok(linear.captures_at(source, at).map(Capture::Linear))
@@ -330,7 +361,7 @@ pub(super) fn run_mapped(
             {
                 extended = fancy_regex::RegexBuilder::new(&format!(
                     "(?m){}",
-                    pattern::translate(query, true, separators, folded)
+                    pattern::translate(query, true, separators, folded, &mut groups)
                 ))
                 .case_insensitive(!options.case)
                 .backtrack_limit(500_000)
@@ -339,7 +370,10 @@ pub(super) fn run_mapped(
                 .delegate_dfa_size_limit(2 << 20)
                 .build()
                 .map_err(|e| Error::Pattern(e.to_string()))?;
-                names = extended.capture_names().collect();
+                names = extended
+                    .capture_names()
+                    .map(|n| n.map(|name| groups.original(name)))
+                    .collect();
                 matches = if let Some(start) = seek {
                     Box::new(navigation(text, start, op, |source, at| {
                         extended
@@ -382,7 +416,7 @@ pub(super) fn run_mapped(
     for cap in matches {
         let cap = cap?;
         let Some(range) = cap.range(0) else { continue };
-        if options.regex && options.word && !whole_word(text, &range) {
+        if options.regex && options.word && !options.words.whole_word(text, &range) {
             continue;
         }
         total += 1;
@@ -456,6 +490,7 @@ mod tests {
         regex: true,
         case: true,
         word: false,
+        words: WordRules::Standard,
     };
 
     #[test]
@@ -476,6 +511,19 @@ mod tests {
 
     #[test]
     fn replacement_dialects_and_limits() {
+        for suffix in ["", r"\k<$id>"] {
+            let query = format!(r"(?<$id>foo)(?<js_capture_0>bar){suffix}");
+            let text = if suffix.is_empty() {
+                "foobar"
+            } else {
+                "foobarfoo"
+            };
+            assert_eq!(
+                run(text, &query, "${js_capture_0}/${$id}", 0..0, ReplaceAll, RX).unwrap(),
+                Some(Outcome::ReplaceAll("bar/foo".into(), 1))
+            );
+            assert!(run(text, &query, "${js_capture_1}", 0..0, ReplaceAll, RX).is_err());
+        }
         for replacement in ["${2}", "${missing}"] {
             assert!(run("07", "(07)", replacement, 0..2, ReplaceAll, RX).is_err());
         }
@@ -504,7 +552,7 @@ mod tests {
             Some(Outcome::Replace(2..3, "β".into()))
         );
         assert!(run("abc", "(", "", 0..0, Next, RX).is_err());
-        for bad in [r"(a)\2", r"(?<x>abc)\k<y>"] {
+        for bad in [r"(a)\2", r"(?<x>abc)\k<y>", r"[a--b]"] {
             assert!(run("abc", bad, "X", 0..0, ReplaceAll, RX).is_err());
         }
         assert!(run(&"x".repeat(1025), "x", "", 0..0, Select, RX).is_err());
@@ -530,9 +578,32 @@ mod tests {
             (r"[a&&b]", "x", "a&b", "xxx", 3),
             (r"a\/b", "x", "a/b", "x", 1),
             (r"\cI", "x", "a\tb", "axb", 1),
+            (r"\0", "x", "\0a\0", "xax", 2),
+            (r"[a-z--b]", "x", "0Az!.-", "xxx!xx", 5),
+            (r"[^--a]", "x", "0Az", "0Ax", 1),
+            (r"[--a]", "x", "0Az!.-", "xxz!xx", 4),
+            (r"[!--a]", "x", "0Az!.-", "0Azx.x", 2),
+            (r"[A-\x5a--b]", "x", "0Az!.-", "xxz!xx", 4),
+            (r"(?s:x).", "!", "x\u{2028}xZ", "x\u{2028}!", 1),
+            (
+                r"(?s:(?-s:x.)|y.)",
+                "!",
+                "x\u{2028}y\u{2029}",
+                "x\u{2028}!",
+                1,
+            ),
+            (
+                r"(?-m:^x$)|a",
+                "!",
+                "a\u{2028}x\u{2029}x",
+                "!\u{2028}x\u{2029}x",
+                1,
+            ),
+            (r"(?i:\b\w+\b)", "x", "ſK中", "x中", 1),
             (r"^.$", "x", "a\u{2028}b\u{2029}c", "x\u{2028}x\u{2029}x", 3),
             (r".", "x", "a\u{2028}b\u{2029}c", "x\u{2028}x\u{2029}x", 3),
             (r"(?<name>foo) \k<name>", "$1", "foo foo", "foo", 1),
+            (r"(?<$id>foo)\k<$id>", "$1", "foofoo", "foo", 1),
             (r"(?<a>x)\1\k<a>", "$1$2", "xxx", "x$2", 1),
             (r"(?<字>中)(文)\k<字>\2", "$1$2", "中文中文", "中文", 1),
             (r"(a)?b\1", "$1$2", "b", "undefined$2", 1),
@@ -633,6 +704,7 @@ mod tests {
                 regex,
                 word: true,
                 case: true,
+                words: WordRules::Standard,
             };
             assert_eq!(
                 run("a-b", "-", "!", 0..0, ReplaceAll, opts).unwrap(),
@@ -708,6 +780,46 @@ mod tests {
                 Some(Outcome::ReplaceAll(result.to_owned(), ranges.len()))
             );
         }
+    }
+
+    #[test]
+    fn whole_word_uses_editor_language_but_regex_boundaries_remain_ecmascript() {
+        let text = "const $foo = foo + foo$";
+        let standalone = Some(Outcome::Select(std::iter::once(13..16).collect()));
+        for regex in [false, true] {
+            let defaults = Options {
+                regex,
+                word: true,
+                ..Default::default()
+            };
+            let js = Options {
+                words: WordRules::JavaScript,
+                ..defaults
+            };
+            for op in [Preview, Select, Next, Prev] {
+                assert_eq!(run(text, "foo", "", 0..0, op, js).unwrap(), standalone);
+            }
+            assert_eq!(
+                run(text, "foo", "bar", 7..10, Replace, js).unwrap(),
+                standalone
+            );
+            assert_eq!(
+                run(text, "foo", "bar", 0..0, ReplaceAll, js).unwrap(),
+                Some(Outcome::ReplaceAll("const $foo = bar + foo$".into(), 1))
+            );
+            assert_eq!(
+                run(text, "foo", "bar", 0..0, ReplaceAll, defaults).unwrap(),
+                Some(Outcome::ReplaceAll("const $bar = bar + bar$".into(), 3))
+            );
+        }
+        let js = Options {
+            words: WordRules::JavaScript,
+            ..RX
+        };
+        assert_eq!(
+            run(text, r"\bfoo\b", "", 0..0, Preview, js).unwrap(),
+            Some(Outcome::Select(vec![7..10, 13..16, 19..22]))
+        );
     }
 
     #[test]

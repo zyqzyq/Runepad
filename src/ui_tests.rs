@@ -7,6 +7,9 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 
+mod parity;
+mod safety;
+
 pub(super) struct Fixture {
     pub(super) window: WindowHandle<Root>,
     pub(super) view: Entity<Workspace>,

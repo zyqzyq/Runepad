@@ -2,7 +2,7 @@
 //! and every returned range still refer to the original UTF-8, never a
 //! normalized copy. Require both ends to fall on source character boundaries
 //! so every previewed or selected match can also be replaced safely.
-use super::{Capture, Error, Operation, Options, whole_word};
+use super::{Capture, Error, Operation, Options};
 use std::collections::VecDeque;
 use unicode_normalization::UnicodeNormalization;
 
@@ -55,7 +55,7 @@ pub(super) fn matches<'a>(
                 continue;
             }
             let range = from..start + ch.len_utf8();
-            if options.word && !whole_word(text, &range) {
+            if options.word && !options.words.whole_word(text, &range) {
                 continue;
             }
             if !overlap {

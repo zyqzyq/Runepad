@@ -193,6 +193,142 @@ fn language_doc(cx: &mut TestAppContext, path: &str, text: &str) -> Fixture {
 }
 
 #[gpui_kit::test]
+fn js_enter_indents_control_flow_and_unfinished_expressions(cx: &mut TestAppContext) {
+    for (path, initial, spaces) in [
+        ("logic.js", "if (ok)", 4),
+        ("logic.ts", "let data =", 4),
+        ("logic.tsx", "    if (ready && valid(data))", 8),
+        ("logic.jsx", "const render = () =>", 4),
+        ("logic.js", "while (active) run()", 0),
+        ("logic.js", "value++", 0),
+        ("logic.js", "// if (ok)", 0),
+        ("logic.txt", "if (ok)", 0),
+    ] {
+        let app = language_doc(cx, path, initial);
+        app.key(cx, "end");
+        app.key(cx, "enter");
+        assert_eq!(app.text(cx), format!("{initial}\n{}", " ".repeat(spaces)));
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), initial);
+    }
+}
+
+#[gpui_kit::test]
+fn jsx_closes_elements_fragments_and_partial_closing_tags_atomically(cx: &mut TestAppContext) {
+    for (path, initial, typed, expected) in [
+        (
+            "view.jsx",
+            "const node = <Card",
+            ">",
+            "const node = <Card>|</Card>",
+        ),
+        (
+            "view.tsx",
+            "<Panel><UI.Item id={n}",
+            ">",
+            "<Panel><UI.Item id={n}>|</UI.Item>",
+        ),
+        ("view.js", "const node = <", ">", "const node = <>|</>"),
+        ("view.jsx", "<Card>中文<", "/", "<Card>中文</Card>|"),
+        ("view.tsx", "<><", "/", "<></>|"),
+        ("view.jsx", "<img /", ">", "<img />|"),
+        (
+            "view.jsx",
+            "const name = '<Card",
+            ">",
+            "const name = '<Card>|",
+        ),
+        ("view.jsx", "// <Card", ">", "// <Card>|"),
+        ("view.jsx", "x < value ", ">", "x < value >|"),
+        (
+            "view.ts",
+            "type T = Array<Item",
+            ">",
+            "type T = Array<Item>|",
+        ),
+    ] {
+        let app = language_doc(cx, path, initial);
+        app.key(cx, "end");
+        app.input(cx, typed);
+        assert_eq!(app.text(cx), expected.replace('|', ""), "{initial}");
+        let caret = expected.find('|').unwrap();
+        assert_eq!(app.selections(cx), vec![caret..caret]);
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), initial);
+        app.shortcut(cx, "shift-z");
+        assert_eq!(app.text(cx), expected.replace('|', ""));
+    }
+}
+
+#[gpui_kit::test]
+fn jsx_leaves_existing_closers_paste_and_search_input_alone(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "view.jsx", "<Card</Card>");
+    select(&app, cx, std::slice::from_ref(&(5..5)));
+    app.input(cx, ">");
+    assert_eq!(app.text(cx), "<Card></Card>");
+    app.shortcut(cx, "a");
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("<Link>".into())));
+    app.shortcut(cx, "v");
+    assert_eq!(app.text(cx), "<Link>");
+    app.key(cx, "backspace");
+    app.shortcut(cx, "f");
+    app.input(cx, ">");
+    assert_eq!(app.text(cx), "<Link");
+}
+
+#[gpui_kit::test]
+fn jsx_completion_is_separate_from_typing_and_comment_shortcuts(cx: &mut TestAppContext) {
+    let app = language_doc(cx, "view.tsx", "<Card");
+    app.key(cx, "end");
+    app.input(cx, "X");
+    app.input(cx, ">");
+    app.input(cx, "z");
+    assert_eq!(app.text(cx), "<CardX>z</CardX>");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "<CardX></CardX>");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "<CardX");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "<Card");
+
+    let app = language_doc(cx, "view.jsx", "<Card><");
+    app.key(cx, "end");
+    app.shortcut(cx, "/");
+    assert_eq!(app.text(cx), "// <Card><");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "<Card><");
+}
+
+#[gpui_kit::test]
+fn jsx_does_not_complete_an_ime_preedit(cx: &mut TestAppContext) {
+    use gpui_kit::{InputEvent, KeyDownEvent, Keystroke};
+    let app = language_doc(cx, "view.jsx", "<Card");
+    app.key(cx, "end");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let editor = app.view.read(cx).tabs[0].editor.clone();
+        editor.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "Name", Some(4..4), w, cx);
+        });
+        let event = KeyDownEvent {
+            keystroke: Keystroke {
+                key: ">".into(),
+                key_char: Some(">".into()),
+                ..Default::default()
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        w.dispatch_event(event.to_platform_input(), cx);
+        assert!(editor.read(cx).is_composing());
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "中", w, cx)
+        });
+    })
+    .unwrap();
+    assert_eq!(app.text(cx), "<Card中");
+}
+
+#[gpui_kit::test]
 fn python_reindent_preserves_blocks_and_multiline_string(cx: &mut TestAppContext) {
     let initial = "def f():\n  if x:\n   print('ok')\n  else:\n   return '''a\n b\n  c'''";
     let app = language_doc(cx, "test.py", initial);
@@ -293,6 +429,23 @@ fn markdown_lists_and_quotes(cx: &mut TestAppContext) {
         ("- a\n  5. |", "- a\n  5.\n  |"),
         ("1. a\n   + |", "1. a\n   +\n   |"),
         ("- parent\n    - |", "- parent\n- |"),
+        ("- parent\n\t- child|", "- parent\n\t- child\n    - |"),
+        ("1. parent\n\t1. child|", "1. parent\n\t1. child\n    2. |"),
+        ("> - a\n> \t- nested|", "> - a\n> \t- nested\n>   - |"),
+        ("- a\n\t- |", "- a\n- |"),
+        ("- a\n\t abc|", "- a\n\t abc\n  |"),
+        ("- a\n\t- x\n\t  abc|", "- a\n\t- x\n\t  abc\n      |"),
+        ("- a\n\t- x\n\t- |", "- a\n\t- x\n \n\t- |"),
+        ("1. a\n\t1. |", "1. a\n2. |"),
+        ("- a\n\t- nested\n\t\t- |", "- a\n\t- nested\n\t- |"),
+        ("> - a\n> \t- |", "> - a\n> - |"),
+        ("- [x] parent\n  - |", "- [x] parent\n- [ ] |"),
+        ("1. a\n   1.|", "1. a\n2. |"),
+        ("- a\n  -|", "- a\n  -\n  |"),
+        (
+            "1. a\n   > 1. child|\n   > 2. child\n2. b",
+            "1. a\n   > 1. child\n   > 2. |\n   > 3. child\n2. b",
+        ),
         (
             "- a\n  - abc\n    body\n    more|",
             "- a\n  - abc\n    body\n    more\n    |",

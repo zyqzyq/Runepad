@@ -81,15 +81,24 @@ impl Source {
     }
 
     pub(super) fn reserved(&self, path: &Path) -> bool {
+        Self::reserved_in(&self.data, path)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reserved_default(roaming: &Path, path: &Path) -> bool {
+        Self::reserved_in(&roaming.join(ID), path)
+    }
+
+    fn reserved_in(data: &Path, path: &Path) -> bool {
         [CURRENT, PREVIEW, EXPORT].iter().any(|name| {
-            let old = self.data.join(name);
+            let old = data.join(name);
             storage::same_file(path, &old)
                 || (path
                     .file_name()
                     .is_some_and(|file| file.eq_ignore_ascii_case(name))
                     && path
                         .parent()
-                        .is_some_and(|dir| storage::same_file(dir, &self.data)))
+                        .is_some_and(|dir| storage::same_file(dir, data)))
         })
     }
 
@@ -160,12 +169,13 @@ impl Source {
         let stage = super::stage_backup(home, "preferences-")?;
         let prefs = input.read(stage.path())?;
         let mut recovered = defaults.clone();
-        if prefs.apply(&mut recovered) {
+        let status = prefs.apply(&mut recovered);
+        // Keep the retry marker if nothing could be decoded. A bad field
+        // must not block the other settings or an independent recent list.
+        let repaired = recovered.sanitize() || status.damaged;
+        if repaired && !status.usable {
             return Err("Invalid legacy preferences.".into());
         }
-        // The old UI could store the same path with multiple spellings. A
-        // normalized MRU must not prevent recovery of otherwise valid settings.
-        let repaired = recovered.sanitize();
         let mut merged = layout.clone();
         if layout.font_family == defaults.font_family
             && layout.font_fallbacks == defaults.font_fallbacks
@@ -243,7 +253,7 @@ impl Source {
         let warning = match input.and_then(|v| v.map(|i| i.read(&backup)).transpose()) {
             Ok(prefs) => {
                 if let Some(prefs) = prefs {
-                    damaged |= prefs.apply(&mut snapshot.layout);
+                    damaged |= prefs.apply(&mut snapshot.layout).damaged;
                 }
                 None
             }

@@ -9,6 +9,7 @@ use std::{
 };
 #[path = "legacy.rs"]
 mod legacy;
+mod recovery;
 
 const CURRENT: &str = "session.json";
 const PREVIOUS: &str = "session.previous.json";
@@ -312,6 +313,7 @@ impl<T: ToString> Snapshot<T> {
 struct State {
     generation: u64,
     digest: Option<blake3::Hash>,
+    previous: Option<blake3::Hash>,
     notice: Option<String>,
 }
 
@@ -352,6 +354,23 @@ fn read_optional(file: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(data))
 }
 
+// Pin the previous generation without keeping another full JSON buffer.
+// Do not follow links or wait indefinitely on a growing recovery file.
+fn checkpoint_digest(file: &Path) -> Result<Option<blake3::Hash>, String> {
+    let size = match fs::symlink_metadata(file) {
+        Ok(m) if m.is_file() && m.len() <= MAX_SESSION_BYTES => m.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        _ => return Err("Invalid recovery file or size.".into()),
+    };
+    let mut hash = blake3::Hasher::new();
+    let mut input = File::open(file).map_err(|e| e.to_string())?.take(size + 1);
+    if io::copy(&mut input, &mut hash).map_err(|e| e.to_string())? != size {
+        return Err("Recovery file changed while reading.".into());
+    }
+    Ok(Some(hash.finalize()))
+}
+
 fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -389,7 +408,27 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
 
 #[cfg(windows)]
 pub fn is_internal_for_handoff(home: &Path, path: &Path) -> bool {
-    reserved(home, legacy::Source::discover(home).as_ref(), path)
+    if reserved(home, legacy::Source::discover(home).as_ref(), path) {
+        return true;
+    }
+    // A custom profile from the ordinary process must not replace the
+    // protection of the receiving account's own session and old drafts.
+    if cfg!(test) || cfg!(feature = "bench") {
+        return false;
+    }
+    directories::BaseDirs::new()
+        .is_none_or(|base| reserved_defaults(home, path, base.data_local_dir(), base.data_dir()))
+}
+
+#[cfg(windows)]
+fn reserved_defaults(home: &Path, path: &Path, local: &Path, roaming: &Path) -> bool {
+    if legacy::Source::reserved_default(roaming, path) {
+        return true;
+    }
+    match local.join("Runepad").canonicalize() {
+        Ok(default) => default != home && reserved(&default, None, path),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    }
 }
 
 fn stage_backup(home: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
@@ -436,6 +475,11 @@ impl Store {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn handoff_home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn is_internal(&self, path: &Path) -> bool {
         reserved(&self.home, self.legacy.as_ref(), path)
     }
@@ -459,6 +503,9 @@ impl Store {
                 ));
             }
             state.digest = Some(blake3::hash(&bytes));
+            // An unreadable backup cannot veto opening a good primary.
+            // Treat it as absent for authorization, so it cannot be replaced.
+            state.previous = checkpoint_digest(&self.home.join(PREVIOUS)).ok().flatten();
             let mut snapshot = Snapshot {
                 version: s.version,
                 layout,
@@ -568,16 +615,42 @@ impl Store {
     }
 
     fn persist(&self, state: &mut State, data: &[u8]) -> Result<(), String> {
-        if let Some(old) = self.verified_bytes(state.digest)? {
-            if old == data {
-                return Ok(());
-            }
-            storage::atomic_write(&self.home.join(PREVIOUS), &old)?;
+        let old = self.verified_bytes(state.digest)?;
+        if old.as_deref() == Some(data) {
+            return Ok(());
         }
-        // Another writer can change the main file during either the backup
-        // or the new checkpoint's sync. Recheck immediately before rename.
+        // Stage and sync the new primary *before* rotating anything. A
+        // read-only primary, a short write or a failed sync must leave both
+        // generations intact. The two renames are not one transaction.
         storage::atomic_write_checked(&self.file, data, || {
-            self.verified_bytes(state.digest).map(drop)
+            let verify_primary = || {
+                if checkpoint_digest(&self.file)? != state.digest {
+                    return Err(
+                        "Recovery file changed externally. Save drafts separately.".to_string()
+                    );
+                }
+                Ok(())
+            };
+            let previous = self.home.join(PREVIOUS);
+            if let Some(bytes) = old.as_deref() {
+                let verify_backup = || {
+                    if checkpoint_digest(&previous)? != state.previous {
+                        return Err(
+                            "Previous checkpoint changed externally. Keep both copies.".to_string()
+                        );
+                    }
+                    verify_primary()
+                };
+                if state.previous == state.digest {
+                    return verify_backup();
+                }
+                storage::atomic_write_checked(&previous, bytes, verify_backup)?;
+                // A failed primary rename can be retried with this backup.
+                state.previous = state.digest;
+            } else if checkpoint_digest(&previous)?.is_some() {
+                return Err("A previous checkpoint appeared. Keep both copies.".into());
+            }
+            verify_primary()
         })?;
         state.digest = Some(blake3::hash(data));
         Ok(())
@@ -656,6 +729,25 @@ mod tests {
         assert!(!store.is_internal(&dir.path().join("session.json")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn isolated_handoff_still_protects_installed_and_legacy_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let profile = base.join("isolated");
+        let installed = base.join("Runepad");
+        let legacy = base.join("com.zyqzyq.runepad");
+        fs::create_dir_all(installed.join("handoff")).unwrap();
+        fs::create_dir(&legacy).unwrap();
+        let blocked = |path: &Path| reserved_defaults(&profile, path, &base, &base);
+        assert!(blocked(&installed.join(CURRENT)));
+        assert!(blocked(&installed.join(PREVIOUS)));
+        assert!(blocked(&installed.join("handoff/copy.json")));
+        assert!(blocked(&legacy.join("session.preview.json")));
+        assert!(!blocked(&base.join("ordinary.txt")));
+        assert!(!blocked(&installed.join("notes.txt")));
+    }
+
     #[test]
     fn interrupted_and_repeated_writes_preserve_last_good_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
@@ -677,6 +769,138 @@ mod tests {
         assert!(store.load().is_err());
         assert!(store.commit(5, snap("blocked")).is_err());
         assert_eq!(fs::read(&previous).unwrap(), first);
+    }
+
+    #[test]
+    fn previous_checkpoint_recovery_is_opt_in_and_preserves_both_inputs() {
+        for original in [None, Some(br#"{"version":1,"tabs":["#.as_slice())] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let previous = dir.path().join(PREVIOUS);
+            let good = encode(&snap("恢复🙂")).unwrap();
+            fs::write(&previous, &good).unwrap();
+            if let Some(bytes) = original {
+                fs::write(&store.file, bytes).unwrap();
+            }
+            assert!(store.load_for_launch(|_, _| false).unwrap().is_none());
+            assert!(!dir.path().join(BACKUPS).exists());
+            assert_eq!(fs::read(&store.file).ok().as_deref(), original);
+            let restored = store
+                .load_for_launch(|path, count| {
+                    assert!(storage::same_file(&previous, path));
+                    assert_eq!(count, 2);
+                    true
+                })
+                .unwrap()
+                .unwrap();
+            assert!(store.take_notice().is_some());
+            assert_eq!(restored.tabs[0].draft.as_deref(), Some("恢复🙂"));
+            assert_eq!(restored.tabs[1].draft.as_deref(), Some(""));
+            assert_eq!(fs::read(&store.file).unwrap(), good);
+            let backup = fs::read_dir(dir.path().join(BACKUPS))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(backup.join(CURRENT)).ok().as_deref(), original);
+            assert_eq!(fs::read(backup.join(PREVIOUS)).unwrap(), good);
+            store.commit(1, snap("继续编辑")).unwrap();
+            assert_eq!(fs::read(previous).unwrap(), good);
+            assert_eq!(fs::read(backup.join(CURRENT)).ok().as_deref(), original);
+        }
+    }
+
+    #[test]
+    fn previous_checkpoint_recovery_stops_on_unsupported_invalid_or_changed_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let previous = dir.path().join(PREVIOUS);
+        let good = encode(&snap("keep")).unwrap();
+        for (main, old) in [
+            (br#"{"version":66,"tabs":[]}"#.as_slice(), good.as_slice()),
+            (br#"{"version":2,"tabs":["bad"]}"#, &good),
+            (b"{", br#"{"version":2,"tabs":[]}"#),
+            (b"{", br#"{"version":1,"tabs":[{}]}"#),
+        ] {
+            fs::write(&store.file, main).unwrap();
+            fs::write(&previous, old).unwrap();
+            assert!(
+                store
+                    .load_for_launch(|_, _| panic!("unexpected repair"))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&store.file).unwrap(), main);
+            assert_eq!(fs::read(&previous).unwrap(), old);
+        }
+        for target in [&store.file, &previous] {
+            fs::write(&store.file, b"{").unwrap();
+            fs::write(&previous, &good).unwrap();
+            assert!(
+                store
+                    .load_for_launch(|_, _| {
+                        fs::write(target, b"changed").unwrap();
+                        true
+                    })
+                    .is_err()
+            );
+            assert_eq!(fs::read(target).unwrap(), b"changed");
+            assert!(!dir.path().join(BACKUPS).exists());
+        }
+        fs::write(&store.file, b"{").unwrap();
+        fs::write(&previous, &good).unwrap();
+        fs::write(dir.path().join(BACKUPS), b"blocked").unwrap();
+        assert!(store.load_for_launch(|_, _| true).is_err());
+        assert_eq!(fs::read(&store.file).unwrap(), b"{");
+        assert_eq!(fs::read(&previous).unwrap(), good);
+    }
+
+    #[test]
+    fn failed_primary_staging_preserves_both_last_good_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.commit(1, snap("A")).unwrap();
+        store.commit(2, snap("B")).unwrap();
+        let previous = dir.path().join(PREVIOUS);
+        let before = fs::read(&previous).unwrap();
+        let current = fs::read(&store.file).unwrap();
+        let original = fs::metadata(&store.file).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&store.file, locked).unwrap();
+        let write = store.commit(3, snap("C"));
+        fs::set_permissions(&store.file, original).unwrap();
+        assert!(write.is_err());
+        assert_eq!(fs::read(&store.file).unwrap(), current);
+        assert!(
+            fs::read(&previous).unwrap() == before,
+            "previous draft changed on failure"
+        );
+        store.commit(3, snap("C")).unwrap();
+        assert_eq!(fs::read(previous).unwrap(), current);
+    }
+
+    #[test]
+    fn external_previous_checkpoint_is_never_overwritten_by_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.commit(1, snap("A")).unwrap();
+        store.commit(2, snap("B")).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let previous = dir.path().join(PREVIOUS);
+        store.load().unwrap();
+        let current = fs::read(&store.file).unwrap();
+        let original = fs::read(&previous).unwrap();
+        let external = encode(&snap("X")).unwrap();
+        assert_eq!(external.len(), original.len());
+        fs::write(&previous, &external).unwrap();
+        assert!(store.commit(1, snap("C")).is_err());
+        assert_eq!(fs::read(&previous).unwrap(), external);
+        assert_eq!(fs::read(&store.file).unwrap(), current);
+        fs::write(&previous, original).unwrap();
+        store.commit(1, snap("C")).unwrap();
+        assert_eq!(fs::read(previous).unwrap(), current);
     }
 
     #[test]

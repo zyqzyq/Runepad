@@ -1,6 +1,7 @@
 //! Blocking document I/O. Call on a worker, then commit the returned metadata
 //! only to the document/revision that supplied the snapshot.
 
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -39,7 +40,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 pub fn legacy_fingerprint(path: &Path, sha: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut legacy = Sha256::new();
-    let hash = hash_file(&canonical(path).ok()?, |chunk| legacy.update(chunk)).ok()?;
+    let (hash, _) = hash_file(&canonical(path).ok()?, |chunk| legacy.update(chunk)).ok()?;
     format!("{:x}", legacy.finalize())
         .eq_ignore_ascii_case(sha)
         .then_some(hash)
@@ -85,22 +86,48 @@ pub fn canonical(path: &Path) -> Result<PathBuf, String> {
     paths::validate_user_path(path_str(path)?)
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
+fn regular_file(path: &Path) -> Result<Handle, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("Expected a regular file.".into());
     }
-    if metadata.len() > OPEN_LIMIT {
+    Handle::from_path(path).map_err(|e| e.to_string())
+}
+
+// Size and mtime alone cannot distinguish a replacement that copied the
+// original's timestamps. Keep the file open until the name is checked again.
+type FileStamp = (u64, std::time::SystemTime);
+
+fn stamp(file: &Handle) -> Result<FileStamp, String> {
+    let meta = file.as_file().metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(CONFLICT.into());
+    }
+    Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+}
+
+fn unchanged(path: &Path, file: &Handle, before: FileStamp) -> Result<(), String> {
+    if regular_file(path)? != *file || stamp(file)? != before {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = regular_file(path)?;
+    let before = stamp(&file)?;
+    if before.0 > OPEN_LIMIT {
         return Err(SIZE_ERROR.into());
     }
-    // The file can grow between metadata and read.
-    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
-    File::open(path)
-        .and_then(|f| f.take(OPEN_LIMIT + 1).read_to_end(&mut bytes))
+    let mut bytes = Vec::with_capacity(before.0 as usize + 1);
+    file.as_file()
+        .take(before.0 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > OPEN_LIMIT {
-        return Err(SIZE_ERROR.into());
+    if bytes.len() as u64 != before.0 {
+        return Err(CONFLICT.into());
     }
+    unchanged(path, &file, before)?;
     Ok(bytes)
 }
 
@@ -110,19 +137,10 @@ fn fingerprint(bytes: &[u8]) -> String {
 
 // Comparing a previously saved version does not open it in the editor. Bound
 // the read to the initial length, even if another process keeps appending.
-fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<String, String> {
-    fn stamp(meta: fs::Metadata) -> Result<(u64, std::time::SystemTime), String> {
-        if !meta.is_file() {
-            return Err(CONFLICT.into());
-        }
-        Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
-    }
-    let initial = stamp(fs::symlink_metadata(path).map_err(|e| e.to_string())?)?;
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    if stamp(file.metadata().map_err(|e| e.to_string())?)? != initial {
-        return Err(CONFLICT.into());
-    }
-    let mut input = file.take(initial.0);
+fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<(String, Handle), String> {
+    let file = regular_file(path)?;
+    let initial = stamp(&file)?;
+    let mut input = file.as_file().take(initial.0);
     let mut buffer = [0; 64 * 1024];
     let mut hash = blake3::Hasher::new();
     while input.limit() > 0 {
@@ -133,13 +151,11 @@ fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<String, Stri
         hash.update(&buffer[..n]);
         observe(&buffer[..n]);
     }
-    if stamp(fs::symlink_metadata(path).map_err(|e| e.to_string())?)? != initial {
-        return Err(CONFLICT.into());
-    }
-    Ok(hash.finalize().to_hex().to_string())
+    unchanged(path, &file, initial)?;
+    Ok((hash.finalize().to_hex().to_string(), file))
 }
 
-fn disk_fingerprint(path: &Path) -> Result<String, String> {
+fn disk_fingerprint(path: &Path) -> Result<(String, Handle), String> {
     hash_file(path, |_| {})
 }
 
@@ -168,8 +184,11 @@ pub fn read_as(path: &Path, label: Option<&str>) -> Result<(Document, String), S
 /// just as we would on first open. A permissive single-byte decoder can
 /// otherwise silently reinterpret an entirely valid UTF-8 replacement.
 pub fn restore_clean(old: &Document) -> Result<(Document, String), String> {
-    let path = canonical(old.path.as_deref().ok_or("Missing path.")?)?;
-    let bytes = read_bytes(&path)?;
+    let saved = old.path.as_deref().ok_or("Missing path.")?;
+    let path = canonical(saved)?;
+    // An explicit open resolves links before storing the document path.
+    // Restore must check the saved leaf itself in case it became a symlink.
+    let bytes = read_bytes(saved)?;
     if old
         .fingerprint
         .as_ref()
@@ -203,7 +222,7 @@ pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String
     if let Some(hash) = &old.fingerprint
         && fs::metadata(path).map_err(|e| e.to_string())?.len() > OPEN_LIMIT
     {
-        return if *hash == disk_fingerprint(path)? {
+        return if *hash == disk_fingerprint(path)?.0 {
             Ok(None)
         } else {
             Err(SIZE_ERROR.into())
@@ -247,7 +266,9 @@ fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, S
 
 enum Expected {
     Missing,
-    Existing(String),
+    // A normal save already knows the byte digest. The worker pins the
+    // identity before staging. Save As pins it before asking for approval.
+    Existing(String, Option<Handle>),
     Recovery,
 }
 
@@ -278,7 +299,7 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
     // Replacing a verified hard link must use the original fingerprint, never
     // a new permit derived from bytes written by another process.
     let expected = if original || alias {
-        Expected::Existing(doc.fingerprint.clone().ok_or(CONFLICT)?)
+        Expected::Existing(doc.fingerprint.clone().ok_or(CONFLICT)?, None)
     } else {
         Expected::Missing
     };
@@ -293,13 +314,15 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
 impl Target {
     pub fn inspect(mut self) -> Result<Self, String> {
         if self.confirm {
-            let current = disk_fingerprint(&self.path)?;
-            if let Expected::Existing(hash) = &self.expected
+            let (current, file) = disk_fingerprint(&self.path)?;
+            if let Expected::Existing(hash, _) = &self.expected
                 && *hash != current
             {
                 return Err(CONFLICT.into());
             }
-            self.expected = Expected::Existing(current);
+            self.expected = Expected::Existing(current, Some(file));
+        } else if let Expected::Existing(_, identity) = &mut self.expected {
+            *identity = Some(regular_file(&self.path)?);
         }
         Ok(self)
     }
@@ -309,7 +332,7 @@ impl Target {
         Document {
             path: Some(self.path.clone()),
             fingerprint: match &self.expected {
-                Expected::Existing(hash) => Some(hash.clone()),
+                Expected::Existing(hash, _) => Some(hash.clone()),
                 _ => None,
             },
             ..doc.clone()
@@ -325,7 +348,13 @@ impl Target {
             return Err(CONFLICT.into());
         }
         let expected = match &doc.fingerprint {
-            Some(hash) if disk_fingerprint(path)? == *hash => Expected::Existing(hash.clone()),
+            Some(hash) => {
+                let (actual, file) = disk_fingerprint(path)?;
+                if actual != *hash {
+                    return Err(CONFLICT.into());
+                }
+                Expected::Existing(actual, Some(file))
+            }
             None if !path.try_exists().map_err(|e| e.to_string())? => Expected::Missing,
             _ => return Err(CONFLICT.into()),
         };
@@ -373,7 +402,7 @@ pub fn write(doc: &Document, target: Target, text: &str) -> Result<Document, Sav
 
 pub fn write_checked(
     doc: &Document,
-    target: Target,
+    mut target: Target,
     text: &str,
     reserved: impl FnOnce(&Path) -> bool,
 ) -> Result<Document, SaveError> {
@@ -383,12 +412,15 @@ pub fn write_checked(
     let bytes = encoded_document(doc, text)?;
     // An unrelated target may have become a link to a session file or to
     // the original since selection. Refuse even if the bytes happen to match.
+    let different = matches!(
+        &target.expected,
+        Expected::Existing(hash, _) if doc.fingerprint.as_ref() != Some(hash)
+    );
     let verify = || {
         if reserved(&target.path) {
             return Err(CONFLICT.into());
         }
-        if let Expected::Existing(hash) = &target.expected
-            && doc.fingerprint.as_ref() != Some(hash)
+        if different
             && doc
                 .path
                 .as_deref()
@@ -398,9 +430,25 @@ pub fn write_checked(
         }
         Ok(())
     };
-    if let Err(error) = replace(&target.path, &bytes, &target.expected, verify) {
+    if let Err(error) = replace(&target.path, &bytes, &mut target.expected, verify) {
         #[cfg(windows)]
         if error.kind() == ErrorKind::PermissionDenied {
+            // MoveFileEx can report access denied when another program still
+            // holds the destination. Elevation cannot clear a sharing violation.
+            if let Expected::Existing(_, identity) = &mut target.expected {
+                use std::os::windows::fs::OpenOptionsExt;
+                drop(identity.take());
+                if File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&target.path)
+                    .is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
+                {
+                    return Err(SaveError::Failed(
+                        "目标文件被占用，请稍后重试。File is in use. Try again later.".into(),
+                    ));
+                }
+            }
             return Err(SaveError::PermissionDenied(target.approved_document(doc)));
         }
         return Err(SaveError::Failed(error.to_string()));
@@ -429,13 +477,37 @@ pub fn atomic_write_checked(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    replace(path, bytes, &Expected::Recovery, verify).map_err(|e| e.to_string())
+    replace(path, bytes, &mut Expected::Recovery, verify).map_err(|e| e.to_string())
 }
 
 fn replace(
     path: &Path,
     bytes: &[u8],
-    expected: &Expected,
+    expected: &mut Expected,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> io::Result<()> {
+    replace_with(path, expected, |file| file.write_all(bytes), verify)
+}
+
+#[cfg(windows)]
+fn staging_file(parent: &Path) -> io::Result<NamedTempFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Allow readers and the final rename, but no writes through a second handle.
+    const FILE_SHARE_READ_DELETE: u32 = 0x01 | 0x04;
+    tempfile::Builder::new().make_in(parent, |path| {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ_DELETE)
+            .open(path)
+    })
+}
+
+fn replace_with(
+    path: &Path,
+    expected: &mut Expected,
+    stage: impl FnOnce(&mut File) -> io::Result<()>,
     verify: impl FnOnce() -> Result<(), String>,
 ) -> io::Result<()> {
     let previous = match fs::symlink_metadata(path) {
@@ -446,7 +518,7 @@ fn replace(
                 "Destination is read-only or not a regular file.",
             ));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound && matches!(expected, Expected::Existing(_)) => {
+        Err(e) if e.kind() == ErrorKind::NotFound && matches!(expected, Expected::Existing(..)) => {
             return Err(io::Error::other(CONFLICT));
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -455,28 +527,40 @@ fn replace(
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination."))?;
+    let recovery = if previous.is_some() && matches!(expected, Expected::Recovery) {
+        let file = regular_file(path).map_err(io::Error::other)?;
+        let before = stamp(&file).map_err(io::Error::other)?;
+        Some((file, before))
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut temp = staging_file(parent)?;
+    #[cfg(not(windows))]
     let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
+    stage(temp.as_file_mut())?;
     #[cfg(unix)]
     if let Some(meta) = &previous {
         temp.as_file().set_permissions(meta.permissions())?;
     }
     temp.as_file().sync_all()?;
-    // Check as late as possible. This narrows the race with external writers,
-    // but a fingerprint check and a filesystem rename are not one transaction.
-    if let Expected::Existing(hash) = expected
-        && disk_fingerprint(path).map_err(io::Error::other)? != *hash
-    {
+    let staged = Handle::from_file(temp.as_file().try_clone()?)?;
+    let before = stamp(&staged).map_err(io::Error::other)?;
+    let verified = verify()
+        .map_err(io::Error::other)
+        .and_then(|_| verify_target(path, expected, recovery));
+    // Hashing the destination can take time. Check the staged name last,
+    // including on error so cleanup cannot delete a substituted file.
+    if !regular_file(temp.path()).is_ok_and(|file| file == staged) {
+        // Cleanup by name would remove someone else's replacement.
+        temp.disable_cleanup(true);
         return Err(io::Error::other(CONFLICT));
     }
-    if !matches!(expected, Expected::Recovery)
-        && paths::validate_path_for_write(path_str(path).map_err(io::Error::other)?)
-            .map_err(io::Error::other)?
-            != path
-    {
+    verified?;
+    if stamp(&staged).map_err(io::Error::other)? != before {
         return Err(io::Error::other(CONFLICT));
     }
-    verify().map_err(io::Error::other)?;
+    drop(staged);
     if previous.is_some() {
         temp.persist(path)
     } else {
@@ -485,6 +569,41 @@ fn replace(
     .map(|_| ())
     .map_err(|e| e.error)
 }
+
+fn verify_target(
+    path: &Path,
+    expected: &mut Expected,
+    recovery: Option<(Handle, FileStamp)>,
+) -> io::Result<()> {
+    if !matches!(expected, Expected::Recovery)
+        && paths::validate_path_for_write(path_str(path).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?
+            != path
+    {
+        return Err(io::Error::other(CONFLICT));
+    }
+    // Reserved-path checks can perform more I/O. Check the approved file
+    // afterwards to narrow the race between the last check and the rename.
+    if let Expected::Existing(hash, identity) = expected {
+        let (actual, file) = disk_fingerprint(path).map_err(io::Error::other)?;
+        // Windows cannot replace a destination while our read handles remain open.
+        if actual != *hash
+            || identity.take().is_some_and(|old| old != file)
+            || file.as_file().metadata()?.permissions().readonly()
+        {
+            return Err(io::Error::other(CONFLICT));
+        }
+    } else if let Some((file, before)) = recovery {
+        unchanged(path, &file, before).map_err(io::Error::other)?;
+        if file.as_file().metadata()?.permissions().readonly() {
+            return Err(io::Error::other(CONFLICT));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod safety_tests;
 
 #[cfg(test)]
 mod tests {

@@ -407,6 +407,38 @@ fn retry_preserves_newer_drafts_changed_settings_and_recent_files() {
 }
 
 #[test]
+fn retry_recovers_valid_fields_independently_and_keeps_a_backup() {
+    let (src, dest, store) = fixture();
+    let export = src.path().join(EXPORT);
+    let marker = dest.path().join(PENDING);
+    fs::write(&export, "{").unwrap();
+    let mut current = store.load().unwrap();
+    current.layout.font_family = "New font".into();
+    store.commit(1, current).unwrap();
+    fs::write(&export, r#"{"runepad:settings":"broken"}"#).unwrap();
+    assert_eq!(store.load().unwrap().layout.font_family, "New font");
+    assert!(marker.exists());
+
+    let mixed = json!({
+        "runepad:settings": {"editorFontSize":99,"editorSyntaxTheme":"nord","editorFontFamily":"Old font"},
+        "runepad:recent-files":[null,"notes.txt","notes.txt"]
+    }).to_string();
+    fs::write(&export, &mixed).unwrap();
+    let layout = store.load().unwrap().layout;
+    assert_eq!(layout.font_family, "New font");
+    assert_eq!(layout.font_size, Layout::default().font_size);
+    assert_eq!(layout.syntax_theme, "nord");
+    assert_eq!(layout.recent, [PathBuf::from("notes.txt")]);
+    assert!(store.take_notice().unwrap().contains("repaired"));
+    assert!(!marker.exists());
+    assert_eq!(fs::read_to_string(&export).unwrap(), mixed);
+    assert!(fs::read_dir(dest.path().join(BACKUPS)).unwrap().any(|dir| {
+        fs::read_to_string(dir.unwrap().path().join(EXPORT)).is_ok_and(|data| data == mixed)
+    }));
+    assert_eq!(store.load().unwrap().layout.syntax_theme, "nord");
+}
+
+#[test]
 fn clearing_recent_while_preferences_are_pending_survives_a_restart() {
     let (src, dest, store) = fixture();
     let export = src.path().join(EXPORT);

@@ -1,6 +1,8 @@
 //! One panel per tab. Every command and preview reads the same source ranges.
 //! Preview marks never replace the editor selection or change the undo history.
 mod engine;
+#[cfg(all(test, feature = "ui-tests"))]
+mod ime_tests;
 mod keys;
 mod preview;
 use super::*;
@@ -11,7 +13,7 @@ use component::{
     input::{self, Input, InputState, RopeExt},
     v_flex,
 };
-use engine::{Error, MAX_PATTERN, Operation, Options, Outcome};
+use engine::{Error, MAX_PATTERN, Operation, Options, Outcome, WordRules};
 use gpui_kit::prelude::FluentBuilder;
 pub(crate) use keys::Commands;
 
@@ -20,6 +22,7 @@ gpui_kit::actions!(runepad, [RegexFind, SelectMatches, GoToLine]);
 pub(super) fn bind(cx: &mut App) {
     let mac = cfg!(target_os = "macos");
     cx.bind_keys([
+        KeyBinding::new("escape", input::Escape, Some("RunepadSearch")),
         KeyBinding::new(
             if mac { "cmd-alt-f" } else { "ctrl-alt-f" },
             RegexFind,
@@ -43,6 +46,12 @@ pub(super) fn bind(cx: &mut App) {
     keys::bind(cx);
 }
 
+fn word_rules(doc: &Document, scratch: Option<&session::Scratch>) -> WordRules {
+    // Large documents can run without a highlighter. A Save As may also
+    // change the extension without advancing the editor revision.
+    WordRules::for_language(syntax_language(doc.path.as_deref(), scratch))
+}
+
 pub(super) struct Panel {
     focus: FocusHandle,
     query: Entity<InputState>,
@@ -54,10 +63,15 @@ pub(super) struct Panel {
     request: u64,
     running: Option<SharedString>,
     preview: preview::Preview,
-    _changed: Subscription,
+    _events: [Subscription; 3],
 }
 
 impl Panel {
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn query_input(&self) -> Entity<InputState> {
+        self.query.clone()
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.open
             && (self.query.read(cx).is_composing()
@@ -85,6 +99,14 @@ impl Panel {
         self.request += 1;
         self.running = None;
     }
+
+    fn sync_words(&mut self, words: WordRules, cx: &mut Cx) {
+        if self.options.word && self.options.words != words {
+            self.options.words = words;
+            self.cancel();
+            self.preview.reset(cx);
+        }
+    }
 }
 
 impl Workspace {
@@ -93,6 +115,7 @@ impl Workspace {
         let id = tab.id;
         tab.search.get_or_insert_with(|| {
             let query = cx.new(|cx| InputState::new(w, cx));
+            let replacement = cx.new(|cx| InputState::new(w, cx));
             let changed = cx.subscribe(&query, move |s, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
                     && s.tabs.get(s.layout.active).is_some_and(|t| t.id == id)
@@ -100,18 +123,48 @@ impl Workspace {
                     s.highlight(cx);
                 }
             });
+            // Marking and clearing a preedit can both happen without Change.
+            // Suspend old matches while the IME owns a field and resume even
+            // when cancelling leaves the committed query unchanged.
+            let mut observe_preedit = |field: &Entity<InputState>| {
+                let mut preediting = false;
+                cx.observe(field, move |s, field, cx| {
+                    let composing = field.read(cx).is_composing();
+                    if std::mem::replace(&mut preediting, composing) == composing {
+                        return;
+                    }
+                    if let Some(panel) = s
+                        .tabs
+                        .get_mut(s.layout.active)
+                        .filter(|t| t.id == id)
+                        .and_then(|t| t.search.as_mut())
+                        .filter(|p| p.open)
+                    {
+                        if composing {
+                            panel.cancel();
+                        }
+                        s.refresh_preview(cx);
+                        cx.notify();
+                    }
+                })
+            };
+            let events = [
+                changed,
+                observe_preedit(&query),
+                observe_preedit(&replacement),
+            ];
             Panel {
                 preview: preview::Preview::new(&tab.editor, cx),
                 focus: cx.focus_handle(),
                 query,
-                replacement: cx.new(|cx| InputState::new(w, cx)),
+                replacement,
                 options: Options::default(),
                 line: None,
                 open: false,
                 replace_open: false,
                 request: 0,
                 running: None,
-                _changed: changed,
+                _events: events,
             }
         })
     }
@@ -263,6 +316,7 @@ impl Workspace {
             return;
         }
         let tab = &mut self.tabs[self.layout.active];
+        let words = word_rules(&tab.doc, tab.scratch.as_ref());
         let Some(panel) = tab
             .search
             .as_mut()
@@ -276,6 +330,7 @@ impl Workspace {
             }
             return self.find(false, false, false, w, cx);
         };
+        panel.sync_words(words, cx);
         if panel.running.is_some() || panel.line.is_some() {
             return;
         }
@@ -309,6 +364,7 @@ impl Workspace {
                 let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
                 };
+                let words = word_rules(&tab.doc, tab.scratch.as_ref());
                 let Some(panel) = tab.search.as_mut().filter(|p| p.request == token) else {
                     return;
                 };
@@ -317,6 +373,7 @@ impl Workspace {
                 if panel.query.read(cx).value() != query
                     || panel.replacement.read(cx).value() != replacement
                     || panel.options != options
+                    || (options.word && options.words != words)
                     || tab.revision != rev
                     || tab.editor.read(cx).selections() != selections
                 {
@@ -447,21 +504,22 @@ impl Workspace {
         }
     }
 
-    fn cycle_search(&mut self, w: &mut Window, cx: &mut Cx) {
+    fn cycle_search(&mut self, backwards: bool, w: &mut Window, cx: &mut Cx) {
         if self.composing(cx) {
             return;
         }
-        if let Some(p) = &mut self.tabs[self.layout.active].search {
-            let field = if p.query.focus_handle(cx).is_focused(w) {
-                if !p.replace_open {
-                    p.replace_open = true;
-                    cx.notify();
-                }
-                &p.replacement
-            } else {
-                &p.query
-            };
-            field.focus_handle(cx).focus(w, cx);
+        if let Some(p) = &mut self.tabs[self.layout.active].search
+            && !p.replace_open
+            && p.query.focus_handle(cx).is_focused(w)
+        {
+            // The replacement input is not in the current frame's tab order yet.
+            p.replace_open = true;
+            p.replacement.focus_handle(cx).focus(w, cx);
+            cx.notify();
+        } else if backwards {
+            w.focus_prev(cx);
+        } else {
+            w.focus_next(cx);
         }
     }
 
@@ -469,6 +527,7 @@ impl Workspace {
         let palette = ui::Palette::new(cx);
         let compact = width < px(540.);
         let close = ui::tool("rx-close", "x", self.tr("关闭  Esc", "Close  Esc"))
+            .tab_index(3)
             .on_click(cx.listener(|s, _, w, cx| s.hide_search(w, cx)));
         let field = |id: &'static str, field: &Entity<InputState>, label: &'static str, icon| {
             div().flex_1().min_w_0().child(
@@ -484,6 +543,10 @@ impl Workspace {
         let bar = v_flex()
             .track_focus(&panel.focus)
             .id("find-panel")
+            .key_context("RunepadSearch")
+            // Keep the fields together across the two rows. Toggles and
+            // actions follow them in both the wide and compact layouts.
+            .tab_group()
             .flex_shrink_0()
             .px_2()
             .py_1p5()
@@ -521,6 +584,7 @@ impl Workspace {
                     .child(field("goto-line", line, label, "hash"))
                     .child(
                         Button::new("go")
+                            .tab_index(1)
                             .small()
                             .primary()
                             .label(self.tr("跳转", "Go"))
@@ -532,6 +596,7 @@ impl Workspace {
 
         let action = |id, icon, hint, op| {
             ui::tool(id, icon, hint)
+                .tab_index(2)
                 .on_click(cx.listener(move |s, _, w, cx| s.search_action(op, w, cx)))
         };
         let toggle = |id: &'static str,
@@ -541,6 +606,7 @@ impl Workspace {
             let mut options = panel.options;
             let selected = *option(&mut options);
             Button::new(id)
+                .tab_index(1)
                 .small()
                 .compact()
                 .ghost()
@@ -639,11 +705,11 @@ impl Workspace {
         let replace = self.tr("替换", "Replace");
         bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
             cx.stop_propagation();
-            s.cycle_search(w, cx);
+            s.cycle_search(false, w, cx);
         }))
         .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| {
             cx.stop_propagation();
-            s.cycle_search(w, cx);
+            s.cycle_search(true, w, cx);
         }))
         .child(
             h_flex()
