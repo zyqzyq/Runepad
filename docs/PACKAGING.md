@@ -29,11 +29,11 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 两条命令任选其一。前者构建 Release，后者复用指定二进制。脚本校验 PE 架构及 CLSID，单独构建 DLL，调用 [MakeAppx](https://learn.microsoft.com/windows/msix/package/create-app-package-with-makeappx-tool) 打包、解包并逐文件校验 SHA-256。临时布局保留在 Cargo 目标目录的 `msix-stage` 下。默认包使用开发 Publisher，未经签名，不能直接安装。传入 `-Architecture arm64` 需要对应 Rust target、ARM64 编译工具及应用程序，当前 CI 仅验证 x64。
 
-[应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。MSIX 的版本由 Cargo 三段版本追加 `.0`，升级包需高于已安装版本。保持原有 `runFullTrust` 和 `allowElevation` 声明，提交前重新审查实际需要和商店批准情况。
+[应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。MSIX 的版本由 Cargo 三段版本追加 `.0`，升级包需高于已安装版本。仅声明桌面入口所需的 `runFullTrust`，移除 `allowElevation`。Microsoft Store、GitHub 安装包和便携版使用相同的保存流程。安装器本身的权限策略不变。
 
 - 开发机可用 winapp CLI 执行 `./scripts/windows/create-msix-dev-cert.ps1` 创建测试证书，已有证书不会被覆盖。使用 `-CertificatePath target/msix/certs/devcert.pfx` 打本地测试包，签名使用 Windows SDK SignTool。证书信任由测试机单独管理。禁止提交证书。
 - `./scripts/windows/pack-msix.ps1 -Store` 只生成待审核的未签名文件。使用 `-Publisher`、环境变量或根目录私有 `.env` 的 `RUNEPAD_MSIX_PUBLISHER`，按此顺序取值。兼容旧版 `.env` 的 `MSIX_PUBLISHER` 和 `PUBLISHER`。商店模式拒绝缺失值和默认开发值。须与 Partner Center 的原应用 Publisher 精确匹配，开发包默认不会读取这些值。
-- 通过 `-PreviousManifest` 传入已安装包的 `AppxManifest.xml` 可在打包前校验同架构升级。包名、Publisher、架构、资源 ID 和应用 ID 必须一致，版本必须严格递增。当前版本仍是 `0.6.4.0`，不能覆盖升级同版本。运行 `./scripts/windows/test-manifest.ps1` 可用合成清单检查接受低版本、拒绝同版本及身份不匹配的情形。与 v0.6.4 相比，迁移前的 `85d2f66` 已增加 `allowElevation`，仍须核对[商店要求](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)。
+- 通过 `-PreviousManifest` 传入已安装包的 `AppxManifest.xml` 可在打包前校验同架构升级。包名、Publisher、架构、资源 ID 和应用 ID 必须一致，版本必须严格递增。当前版本仍是 `0.6.4.0`，不能覆盖升级同版本。运行 `./scripts/windows/test-manifest.ps1` 可检查开发与 Store 清单的权限、文件关联和参数，并模拟从带额外权限的低版本升级，拒绝同版本及身份不匹配的情形。提交前仍须核对[商店要求](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)。
 - 当前尚未核实商店账户、生产身份或升级资格。应在隔离机先安装旧签名包、创建含中文路径的草稿和最近文件，再用同身份的更高版本包升级。验证包虚拟化后的数据位置、旧数据备份、未保存稿恢复、资源管理器多选、默认程序、右键、二次激活、卸载和回退，最后运行 WACK。
 
 ### 传统安装包

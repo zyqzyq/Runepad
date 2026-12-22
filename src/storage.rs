@@ -86,46 +86,43 @@ pub fn canonical(path: &Path) -> Result<PathBuf, String> {
     paths::validate_user_path(path_str(path)?)
 }
 
-fn regular_file(path: &Path) -> Result<Handle, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+fn regular_file(path: &Path) -> io::Result<Handle> {
+    let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() {
-        return Err("Expected a regular file.".into());
+        return Err(io::Error::other("Expected a regular file."));
     }
-    Handle::from_path(path).map_err(|e| e.to_string())
+    Handle::from_path(path)
 }
 
 // Size and mtime alone cannot distinguish a replacement that copied the
 // original's timestamps. Keep the file open until the name is checked again.
 type FileStamp = (u64, std::time::SystemTime);
 
-fn stamp(file: &Handle) -> Result<FileStamp, String> {
-    let meta = file.as_file().metadata().map_err(|e| e.to_string())?;
+fn stamp(file: &Handle) -> io::Result<FileStamp> {
+    let meta = file.as_file().metadata()?;
     if !meta.is_file() {
-        return Err(CONFLICT.into());
+        return Err(io::Error::other(CONFLICT));
     }
-    Ok((meta.len(), meta.modified().map_err(|e| e.to_string())?))
+    Ok((meta.len(), meta.modified()?))
 }
 
-fn unchanged(path: &Path, file: &Handle, before: FileStamp) -> Result<(), String> {
+fn unchanged(path: &Path, file: &Handle, before: FileStamp) -> io::Result<()> {
     if regular_file(path)? != *file || stamp(file)? != before {
-        return Err(CONFLICT.into());
+        return Err(io::Error::other(CONFLICT));
     }
     Ok(())
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let file = regular_file(path)?;
     let before = stamp(&file)?;
     if before.0 > OPEN_LIMIT {
-        return Err(SIZE_ERROR.into());
+        return Err(io::Error::other(SIZE_ERROR));
     }
     let mut bytes = Vec::with_capacity(before.0 as usize + 1);
-    file.as_file()
-        .take(before.0 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    file.as_file().take(before.0 + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != before.0 {
-        return Err(CONFLICT.into());
+        return Err(io::Error::other(CONFLICT));
     }
     unchanged(path, &file, before)?;
     Ok(bytes)
@@ -137,16 +134,16 @@ fn fingerprint(bytes: &[u8]) -> String {
 
 // Comparing a previously saved version does not open it in the editor. Bound
 // the read to the initial length, even if another process keeps appending.
-fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<(String, Handle), String> {
+fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> io::Result<(String, Handle)> {
     let file = regular_file(path)?;
     let initial = stamp(&file)?;
     let mut input = file.as_file().take(initial.0);
     let mut buffer = [0; 64 * 1024];
     let mut hash = blake3::Hasher::new();
     while input.limit() > 0 {
-        let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        let n = input.read(&mut buffer)?;
         if n == 0 {
-            return Err(CONFLICT.into());
+            return Err(io::Error::other(CONFLICT));
         }
         hash.update(&buffer[..n]);
         observe(&buffer[..n]);
@@ -155,7 +152,7 @@ fn hash_file(path: &Path, mut observe: impl FnMut(&[u8])) -> Result<(String, Han
     Ok((hash.finalize().to_hex().to_string(), file))
 }
 
-fn disk_fingerprint(path: &Path) -> Result<(String, Handle), String> {
+fn disk_fingerprint(path: &Path) -> io::Result<(String, Handle)> {
     hash_file(path, |_| {})
 }
 
@@ -175,7 +172,7 @@ pub fn read(path: &Path) -> Result<(Document, String), String> {
 
 pub fn read_as(path: &Path, label: Option<&str>) -> Result<(Document, String), String> {
     let path = canonical(path)?;
-    let bytes = read_bytes(&path)?;
+    let bytes = read_bytes(&path).map_err(|e| e.to_string())?;
     decode(&path, &bytes, label)
 }
 
@@ -188,7 +185,7 @@ pub fn restore_clean(old: &Document) -> Result<(Document, String), String> {
     let path = canonical(saved)?;
     // An explicit open resolves links before storing the document path.
     // Restore must check the saved leaf itself in case it became a symlink.
-    let bytes = read_bytes(saved)?;
+    let bytes = read_bytes(saved).map_err(|e| e.to_string())?;
     if old
         .fingerprint
         .as_ref()
@@ -222,13 +219,13 @@ pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String
     if let Some(hash) = &old.fingerprint
         && fs::metadata(path).map_err(|e| e.to_string())?.len() > OPEN_LIMIT
     {
-        return if *hash == disk_fingerprint(path)?.0 {
+        return if *hash == disk_fingerprint(path).map_err(|e| e.to_string())?.0 {
             Ok(None)
         } else {
             Err(SIZE_ERROR.into())
         };
     }
-    let bytes = read_bytes(path)?;
+    let bytes = read_bytes(path).map_err(|e| e.to_string())?;
     if old
         .fingerprint
         .as_ref()
@@ -280,30 +277,35 @@ pub struct Target {
 
 /// Reserve a new name immediately. Capture the bytes of a different, existing
 /// file on a worker *before* asking for the final overwrite confirmation.
-pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
+pub fn select(doc: &Document, target: &Path) -> Result<Target, SaveError> {
     let path = paths::validate_path_for_write(path_str(target)?)?;
     if doc.path.as_deref() == Some(target) && target != path {
-        return Err(CONFLICT.into()); // e.g. the original path became a symlink
+        return Err(SaveError::Failed(CONFLICT.into())); // e.g. the original path became a symlink
     }
     let original = doc.path.as_ref() == Some(&path);
     let alias = !original && doc.path.as_deref().is_some_and(|p| same_file(p, &path));
     if !original
         && doc.fingerprint.is_none()
         && let Some(source) = doc.path.as_deref()
-        && paths::validate_path_for_write(path_str(source)?).as_deref() == Ok(&path)
+        && paths::validate_path_for_write(path_str(source)?).is_ok_and(|p| p == path)
     {
         // Save As to a hard link or a previously missing legacy path must
         // not sidestep the original's byte-level write permit.
-        return Err(CONFLICT.into());
+        return Err(SaveError::Failed(CONFLICT.into()));
     }
     // Replacing a verified hard link must use the original fingerprint, never
     // a new permit derived from bytes written by another process.
     let expected = if original || alias {
-        Expected::Existing(doc.fingerprint.clone().ok_or(CONFLICT)?, None)
+        Expected::Existing(
+            doc.fingerprint
+                .clone()
+                .ok_or_else(|| SaveError::Failed(CONFLICT.into()))?,
+            None,
+        )
     } else {
         Expected::Missing
     };
-    let confirm = !original && path.try_exists().map_err(|e| e.to_string())?;
+    let confirm = !original && path.try_exists()?;
     Ok(Target {
         path,
         confirm,
@@ -312,13 +314,19 @@ pub fn select(doc: &Document, target: &Path) -> Result<Target, String> {
 }
 
 impl Target {
-    pub fn inspect(mut self) -> Result<Self, String> {
+    pub fn inspect(mut self) -> Result<Self, SaveError> {
         if self.confirm {
+            // Do not ask to replace a file we already know is read-only.
+            // Recheck its permissions during staging and before replacement.
+            let meta = fs::symlink_metadata(&self.path)?;
+            if meta.is_file() {
+                check_writable(&meta)?;
+            }
             let (current, file) = disk_fingerprint(&self.path)?;
             if let Expected::Existing(hash, _) = &self.expected
                 && *hash != current
             {
-                return Err(CONFLICT.into());
+                return Err(SaveError::Failed(CONFLICT.into()));
             }
             self.expected = Expected::Existing(current, Some(file));
         } else if let Expected::Existing(_, identity) = &mut self.expected {
@@ -326,51 +334,29 @@ impl Target {
         }
         Ok(self)
     }
-
-    #[cfg(windows)]
-    fn approved_document(&self, doc: &Document) -> Document {
-        Document {
-            path: Some(self.path.clone()),
-            fingerprint: match &self.expected {
-                Expected::Existing(hash, _) => Some(hash.clone()),
-                _ => None,
-            },
-            ..doc.clone()
-        }
-    }
-
-    /// Reconstruct only the target approved before elevation. Absence is a
-    /// create-only requirement, never permission to inspect and overwrite.
-    #[cfg(windows)]
-    pub fn from_handoff(doc: &Document) -> Result<Self, String> {
-        let path = doc.path.as_deref().ok_or("Missing target")?;
-        if !path.is_absolute() || paths::validate_path_for_write(path_str(path)?)? != path {
-            return Err(CONFLICT.into());
-        }
-        let expected = match &doc.fingerprint {
-            Some(hash) => {
-                let (actual, file) = disk_fingerprint(path)?;
-                if actual != *hash {
-                    return Err(CONFLICT.into());
-                }
-                Expected::Existing(actual, Some(file))
-            }
-            None if !path.try_exists().map_err(|e| e.to_string())? => Expected::Missing,
-            _ => return Err(CONFLICT.into()),
-        };
-        Ok(Self {
-            path: path.to_owned(),
-            confirm: false,
-            expected,
-        })
-    }
 }
 
+// Keep OS errors typed through selection, inspection and the final rename.
+// A retry always starts with a fresh selection and a new overwrite decision.
 #[derive(Debug)]
 pub enum SaveError {
+    PermissionDenied,
+    InUse,
     Failed(String),
-    #[cfg(windows)]
-    PermissionDenied(Document),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        #[cfg(windows)]
+        if matches!(error.raw_os_error(), Some(32 | 33)) {
+            return Self::InUse;
+        }
+        match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::PermissionDenied,
+            ErrorKind::ResourceBusy => Self::InUse,
+            _ => Self::Failed(error.to_string()),
+        }
+    }
 }
 
 impl From<String> for SaveError {
@@ -434,7 +420,7 @@ pub fn write_checked(
         #[cfg(windows)]
         if error.kind() == ErrorKind::PermissionDenied {
             // MoveFileEx can report access denied when another program still
-            // holds the destination. Elevation cannot clear a sharing violation.
+            // holds the destination. Drop our own handle before probing.
             if let Expected::Existing(_, identity) = &mut target.expected {
                 use std::os::windows::fs::OpenOptionsExt;
                 drop(identity.take());
@@ -444,14 +430,11 @@ pub fn write_checked(
                     .open(&target.path)
                     .is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
                 {
-                    return Err(SaveError::Failed(
-                        "目标文件被占用，请稍后重试。File is in use. Try again later.".into(),
-                    ));
+                    return Err(SaveError::InUse);
                 }
             }
-            return Err(SaveError::PermissionDenied(target.approved_document(doc)));
         }
-        return Err(SaveError::Failed(error.to_string()));
+        return Err(error.into());
     }
     Ok(Document {
         large_on_disk: bytes.len() >= crate::LARGE,
@@ -512,12 +495,11 @@ fn replace_with(
 ) -> io::Result<()> {
     let previous = match fs::symlink_metadata(path) {
         Ok(_) if matches!(expected, Expected::Missing) => return Err(io::Error::other(CONFLICT)),
-        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => Some(meta),
-        Ok(_) => {
-            return Err(io::Error::other(
-                "Destination is read-only or not a regular file.",
-            ));
+        Ok(meta) if meta.is_file() => {
+            check_writable(&meta)?;
+            Some(meta)
         }
+        Ok(_) => return Err(io::Error::other("Expected a regular file.")),
         Err(e) if e.kind() == ErrorKind::NotFound && matches!(expected, Expected::Existing(..)) => {
             return Err(io::Error::other(CONFLICT));
         }
@@ -528,8 +510,8 @@ fn replace_with(
         .parent()
         .ok_or_else(|| io::Error::other("Invalid destination."))?;
     let recovery = if previous.is_some() && matches!(expected, Expected::Recovery) {
-        let file = regular_file(path).map_err(io::Error::other)?;
-        let before = stamp(&file).map_err(io::Error::other)?;
+        let file = regular_file(path)?;
+        let before = stamp(&file)?;
         Some((file, before))
     } else {
         None
@@ -545,7 +527,7 @@ fn replace_with(
     }
     temp.as_file().sync_all()?;
     let staged = Handle::from_file(temp.as_file().try_clone()?)?;
-    let before = stamp(&staged).map_err(io::Error::other)?;
+    let before = stamp(&staged)?;
     let verified = verify()
         .map_err(io::Error::other)
         .and_then(|_| verify_target(path, expected, recovery));
@@ -557,7 +539,7 @@ fn replace_with(
         return Err(io::Error::other(CONFLICT));
     }
     verified?;
-    if stamp(&staged).map_err(io::Error::other)? != before {
+    if stamp(&staged)? != before {
         return Err(io::Error::other(CONFLICT));
     }
     drop(staged);
@@ -570,34 +552,38 @@ fn replace_with(
     .map_err(|e| e.error)
 }
 
+fn check_writable(meta: &fs::Metadata) -> io::Result<()> {
+    if meta.permissions().readonly() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "Destination is read-only.",
+        ));
+    }
+    Ok(())
+}
+
 fn verify_target(
     path: &Path,
     expected: &mut Expected,
     recovery: Option<(Handle, FileStamp)>,
 ) -> io::Result<()> {
     if !matches!(expected, Expected::Recovery)
-        && paths::validate_path_for_write(path_str(path).map_err(io::Error::other)?)
-            .map_err(io::Error::other)?
-            != path
+        && paths::validate_path_for_write(path_str(path).map_err(io::Error::other)?)? != path
     {
         return Err(io::Error::other(CONFLICT));
     }
     // Reserved-path checks can perform more I/O. Check the approved file
     // afterwards to narrow the race between the last check and the rename.
     if let Expected::Existing(hash, identity) = expected {
-        let (actual, file) = disk_fingerprint(path).map_err(io::Error::other)?;
+        let (actual, file) = disk_fingerprint(path)?;
         // Windows cannot replace a destination while our read handles remain open.
-        if actual != *hash
-            || identity.take().is_some_and(|old| old != file)
-            || file.as_file().metadata()?.permissions().readonly()
-        {
+        if actual != *hash || identity.take().is_some_and(|old| old != file) {
             return Err(io::Error::other(CONFLICT));
         }
+        check_writable(&file.as_file().metadata()?)?;
     } else if let Some((file, before)) = recovery {
-        unchanged(path, &file, before).map_err(io::Error::other)?;
-        if file.as_file().metadata()?.permissions().readonly() {
-            return Err(io::Error::other(CONFLICT));
-        }
+        unchanged(path, &file, before)?;
+        check_writable(&file.as_file().metadata()?)?;
     }
     Ok(())
 }
@@ -635,12 +621,8 @@ mod tests {
         );
     }
 
-    fn save(doc: &Document, path: &Path, text: &str) -> Result<Document, String> {
-        write(doc, select(doc, path)?.inspect()?, text).map_err(|error| match error {
-            SaveError::Failed(message) => message,
-            #[cfg(windows)]
-            SaveError::PermissionDenied(_) => "Access denied".into(),
-        })
+    fn save(doc: &Document, path: &Path, text: &str) -> Result<Document, SaveError> {
+        write(doc, select(doc, path)?.inspect()?, text)
     }
 
     #[test]
@@ -798,8 +780,6 @@ mod tests {
         assert!(doc.over_open_limit);
         assert_eq!(fs::metadata(&path).unwrap().len(), OPEN_LIMIT + 2);
         assert!(read_changed(&doc).unwrap().is_none());
-        #[cfg(windows)]
-        assert!(Target::from_handoff(&doc).is_ok());
         doc.encoding = "Windows-1252".into();
         let text = "€".repeat(OPEN_LIMIT as usize / 3 + 1);
         assert!(text.len() > OPEN_LIMIT as usize);

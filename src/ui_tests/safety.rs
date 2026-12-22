@@ -106,7 +106,7 @@ fn exclusive_lock_during_exit_keeps_loaded_text_in_the_checkpoint(cx: &mut TestA
     let saved = cx.update(|cx| {
         app.view.update(cx, |s, cx| {
             assert!(s.flush(cx));
-            s.store().unwrap().load().unwrap()
+            s.store.load().unwrap()
         })
     });
     drop(lock);
@@ -125,7 +125,7 @@ fn closing_before_the_watch_event_keeps_text_if_only_the_bom_remains(cx: &mut Te
         let saved = cx.update(|cx| {
             app.view.update(cx, |s, cx| {
                 assert!(s.flush(cx));
-                s.store().unwrap().load().unwrap()
+                s.store.load().unwrap()
             })
         });
         assert_eq!(saved.tabs[0].draft.as_deref(), Some("original"));
@@ -179,7 +179,7 @@ fn hundred_drafts_survive_reorder_background_undo_and_restart(cx: &mut TestAppCo
             s.reorder_tab(s.tabs[99].id, s.tabs[0].id, cx);
             assert_eq!(s.layout.active, 0);
             assert!(s.flush(cx));
-            s.store().unwrap().load().unwrap()
+            s.store.load().unwrap()
         })
     });
     let reopened = Fixture::open(cx, checkpoint);

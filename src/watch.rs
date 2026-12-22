@@ -398,7 +398,6 @@ impl Workspace {
         if tab.saving
             || self.watch.reads.contains_key(&tab.id)
             || self.watch.conflicts.get(&tab.id).is_none_or(|c| c.kept)
-            || self.store().is_none()
         {
             return;
         }
@@ -426,12 +425,7 @@ impl Workspace {
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return;
         };
-        if self.native_dialog
-            || self.store().is_none()
-            || tab.doc.path.is_none()
-            || tab.saving
-            || self.composing(cx)
-        {
+        if self.native_dialog || tab.doc.path.is_none() || tab.saving || self.composing(cx) {
             return self.warn(
                 self.tr(
                     "当前无法重新加载此文件。",
@@ -615,9 +609,9 @@ impl Workspace {
         self.watch.reads.insert(id, request);
         let old = tab.doc.clone();
         let label = encoding.map(str::to_owned);
-        let store = self.store().cloned();
+        let store = self.store.clone();
         let work = cx.background_spawn(async move {
-            let reserved = store.is_some_and(|s| s.is_internal(&path));
+            let reserved = store.is_internal(&path);
             let load = || {
                 if reserved {
                     return Err("会话保留路径。Reserved session path.".into());

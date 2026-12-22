@@ -1,4 +1,7 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
 
 fn checked_input(path: &str) -> Result<&Path, String> {
     let path = Path::new(path);
@@ -25,22 +28,18 @@ pub fn validate_user_path(path: &str) -> Result<PathBuf, String> {
 }
 
 /// Validate path for writing (file may not exist yet).
-pub fn validate_path_for_write(path: &str) -> Result<PathBuf, String> {
-    let input = checked_input(path)?;
-    let resolved = if input.try_exists().map_err(|e| e.to_string())? {
-        input
-            .canonicalize()
-            .map_err(|e| format!("Invalid path: {e}"))?
+pub fn validate_path_for_write(path: &str) -> io::Result<PathBuf> {
+    let input = checked_input(path).map_err(io::Error::other)?;
+    let resolved = if input.try_exists()? {
+        input.canonicalize()?
     } else {
         let parent = input.parent().filter(|p| !p.as_os_str().is_empty());
         let file_name = input
             .file_name()
-            .ok_or_else(|| "Invalid file name.".to_string())?;
+            .ok_or_else(|| io::Error::other("Invalid file name."))?;
         let parent_canonical = match parent {
-            Some(p) => p
-                .canonicalize()
-                .map_err(|e| format!("Parent directory is invalid: {e}"))?,
-            None => std::env::current_dir().map_err(|e| format!("Cannot resolve path: {e}"))?,
+            Some(p) => p.canonicalize()?,
+            None => std::env::current_dir()?,
         };
         parent_canonical.join(file_name)
     };
@@ -50,7 +49,7 @@ pub fn validate_path_for_write(path: &str) -> Result<PathBuf, String> {
         .ok()
         .is_some_and(|exe| super::same_file(&exe, &resolved))
     {
-        return Err("Access to this path is not allowed.".to_string());
+        return Err(io::Error::other("Access to this path is not allowed."));
     }
 
     Ok(resolved)

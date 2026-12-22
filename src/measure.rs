@@ -78,8 +78,7 @@ impl Trial {
         let edits = self.edits;
         let moves = i.saturating_sub(edits).min(20);
         if self.tabs == 1 && i == edits {
-            self.report["checkpointDuringEdits"] =
-                json!(s.store().map(|store| store.checkpoint_committed()));
+            self.report["checkpointDuringEdits"] = json!(s.store.checkpoint_committed());
         }
         if self.tabs == 1
             && (editor.read(cx).text().len() != self.chars + 1 + i.min(edits)
@@ -241,7 +240,7 @@ fn exercise(
         6 => {
             result["twoDirty"] = json!(s.tabs.iter().all(|t| t.dirty));
             result["flush"] = json!(s.flush(cx));
-            let loaded = s.store().and_then(|store| store.load().ok());
+            let loaded = s.store.load().ok();
             result["snapshot"] = json!(loaded.is_some_and(|v| v.tabs.len() == 2
                 && v.tabs[0].draft.as_deref() == Some("草稿📝")
                 && v.tabs[1].draft.as_deref() == Some("second")));

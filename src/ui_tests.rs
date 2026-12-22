@@ -430,7 +430,7 @@ fn unavailable_folder_retains_expansion_until_refresh(cx: &mut TestAppContext) {
         app.view.update(cx, |s, cx| {
             assert!(s.notice.is_some());
             assert!(s.flush(cx));
-            let saved = s.store().unwrap().load().unwrap();
+            let saved = s.store.load().unwrap();
             assert_eq!(saved.layout.expanded, [child.clone(), nested.clone()]);
         });
     });
@@ -627,7 +627,7 @@ fn scratch_metadata_follows_the_tab_through_reordering_and_checkpoint(cx: &mut T
             assert_eq!(s.tabs[1].name(), s.tr("未命名-8", "Untitled-8"));
             s.reorder_tab(s.tabs[0].id, s.tabs[1].id, cx);
             assert!(s.flush(cx));
-            let saved = s.store().unwrap().load().unwrap();
+            let saved = s.store.load().unwrap();
             assert_eq!(saved.layout.scratch.len(), 2);
             assert_eq!(saved.layout.scratch[&0].name, s.tabs[0].name());
             assert_eq!(saved.layout.scratch[&1].name, "未命名-7");
@@ -656,7 +656,7 @@ fn native_scratch_names_survive_reorder_restart_and_new_tabs(cx: &mut TestAppCon
         app.view.update(cx, |s, cx| {
             s.reorder_tab(s.tabs[2].id, s.tabs[0].id, cx);
             assert!(s.flush(cx));
-            s.store().unwrap().load().unwrap()
+            s.store.load().unwrap()
         })
     });
     let reopened = Fixture::open(cx, saved);
@@ -826,7 +826,7 @@ fn ten_mib_edit_survives_switch_checkpoint_and_undo(cx: &mut TestAppContext) {
             assert!(s.flush(cx));
         })
     });
-    let saved = cx.update(|cx| app.view.read(cx).store().unwrap().load().unwrap());
+    let saved = cx.update(|cx| app.view.read(cx).store.load().unwrap());
     let draft = saved.tabs[0].draft.as_deref().unwrap();
     assert!(draft.strip_prefix('中') == Some(original.as_str()));
     app.key(cx, "ctrl-shift-tab");
@@ -893,7 +893,7 @@ fn unverified_legacy_draft_survives_startup_watcher_and_checkpoint(cx: &mut Test
                 |message| message.contains("无法验证") || message.contains("Cannot verify")
             ));
             assert!(s.flush(cx));
-            let saved = s.store().unwrap().load().unwrap();
+            let saved = s.store.load().unwrap();
             assert_eq!(saved.tabs[0].draft.as_deref(), Some("旧版草稿"));
         })
     });

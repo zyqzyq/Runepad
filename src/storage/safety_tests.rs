@@ -165,7 +165,7 @@ fn windows_staged_data_cannot_be_changed_by_a_second_writer() {
 }
 
 #[test]
-fn read_only_destination_is_never_replaced_or_sent_for_elevation() {
+fn read_only_destination_is_a_recoverable_permission_error() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("file");
     fs::write(&path, b"before").unwrap();
@@ -178,7 +178,7 @@ fn read_only_destination_is_never_replaced_or_sent_for_elevation() {
     let result = write(&doc, target, "mine");
     let recovery = atomic_write(&path, b"mine");
     fs::set_permissions(&path, original).unwrap();
-    assert!(matches!(result, Err(SaveError::Failed(_))));
+    assert!(matches!(result, Err(SaveError::PermissionDenied)));
     assert!(recovery.is_err());
     assert_eq!(fs::read(&path).unwrap(), b"before");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
@@ -199,16 +199,53 @@ fn windows_sharing_violation_preserves_bytes_and_allows_retry() {
         .share_mode(1)
         .open(&path)
         .unwrap();
-    assert!(matches!(
-        write(&doc, target, "mine"),
-        Err(SaveError::Failed(_))
-    ));
+    assert!(matches!(write(&doc, target, "mine"), Err(SaveError::InUse)));
     assert_eq!(fs::read(&path).unwrap(), b"before");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     drop(held);
     let retry = select(&doc, &path).unwrap().inspect().unwrap();
     write(&doc, retry, "mine").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"mine");
+}
+
+#[test]
+fn late_read_only_change_stops_atomic_replace_and_preserves_the_original() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    fs::write(&path, b"before").unwrap();
+    let (doc, _) = read(&path).unwrap();
+    let target = select(&doc, &path).unwrap().inspect().unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let result = write_checked(&doc, target, "mine", |p| {
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(p, readonly).unwrap();
+        false
+    });
+    fs::set_permissions(&path, original).unwrap();
+    assert!(matches!(result, Err(SaveError::PermissionDenied)));
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn save_errors_distinguish_permissions_from_other_io_failures() {
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+        assert!(matches!(
+            SaveError::from(io::Error::from(kind)),
+            SaveError::PermissionDenied
+        ));
+    }
+    for kind in [
+        ErrorKind::StorageFull,
+        ErrorKind::NotFound,
+        ErrorKind::AlreadyExists,
+    ] {
+        assert!(matches!(
+            SaveError::from(io::Error::from(kind)),
+            SaveError::Failed(_)
+        ));
+    }
 }
 
 #[test]

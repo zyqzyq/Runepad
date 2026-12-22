@@ -606,8 +606,7 @@ impl Workspace {
     }
 
     fn show_start(&self, tab: &Tab, cx: &App) -> bool {
-        self.store().is_some()
-            && !self.loading
+        !self.loading
             && self.tabs.len() == 1
             && self.layout.root.is_none()
             && self.notice.is_none()
@@ -766,7 +765,7 @@ impl Workspace {
             self.tr("列", "Col"),
             column + 1
         );
-        let format_menu = !t.placeholder() && self.store().is_some();
+        let format_menu = !t.placeholder();
         let button = |id: &'static str, text: String, hint: &'static str| {
             Button::new(id)
                 .ghost()
@@ -921,7 +920,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .when(self.store().is_some(), |el| el.child(self.tabs(p, cx)))
+            .child(self.tabs(p, cx))
             .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
                 el.child(self.search_bar(panel, width, cx))
             })
@@ -1015,45 +1014,6 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
             .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
             .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)));
-        // Bind only editor actions and explicit single-target save/close.
-        // Regular file actions, recent menus, tab commands and drops stay below.
-        #[cfg(windows)]
-        if self.store().is_none() {
-            return root
-                .on_action(cx.listener(|s, _: &Save, w, cx| s.save_restricted(w, cx)))
-                .on_action(cx.listener(|s, _: &Close, w, cx| s.close_restricted(w, cx)))
-                .on_action(cx.listener(|s, _: &Quit, w, cx| s.close_restricted(w, cx)))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .p_2()
-                        .child(
-                            tool("save", "save", self.tr("保存  Ctrl+S", "Save  Ctrl+S"))
-                                .on_click(cx.listener(|s, _, w, cx| s.save_restricted(w, cx))),
-                        )
-                        .child(
-                            Button::new("edit")
-                                .ghost()
-                                .small()
-                                .label(self.tr("编辑", "Edit"))
-                                .dropdown_menu(self.menu(Panel::Edit, cx)),
-                        )
-                        .child(
-                            tool(
-                                "settings",
-                                "settings-2",
-                                self.tr("临时设置", "Temporary Settings"),
-                            )
-                            .on_click(cx.listener(|s, _, w, cx| s.settings_dialog(w, cx))),
-                        )
-                        .child(self.tr(
-                            "管理员 · 仅限原目标",
-                            "Administrator · Original destination only",
-                        )),
-                )
-                .child(body)
-                .child(self.status(viewport.width, p, cx));
-        }
         root.on_action(
             cx.listener(|s, a: &menus::OpenRecent, w, cx| s.open_recent(a.0.clone(), w, cx)),
         )

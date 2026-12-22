@@ -24,6 +24,7 @@ cargo run --release --locked -- README.md CHANGELOG.md
 - 用 Ctrl+O 打开文件，Ctrl+Shift+O 打开目录，Ctrl+B 切换文件树。拖动标签排序，右键批量关闭。
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。
 - Ctrl+S 保存，Ctrl+Shift+S 另存，Ctrl+Alt+S 全部保存。关闭一个有改动的标签会询问如何处理。退出窗口会写入恢复会话，原文件保持上次手动保存的状态。
+- 文件只读、没有写入权限或文件被占用时，可[另存为、重试或继续编辑](docs/UI.md#无法保存文件)。Microsoft Store 版、GitHub 安装版和便携版都使用当前进程的权限保存。
 - 支持 UTF-8、UTF-16、GBK、GB18030、Big5、Shift_JIS、EUC-KR 和 Windows-1252。可按指定编码重开，或转换下次保存的编码与换行符。遇到外部修改时可保留本地稿另存。
 - 磁盘文件或 UTF-8 正文达到 1 MiB 时切换纯文本。打开和重新加载的上限为 10 MiB。编辑后超过上限仍可保存、连续保存和另存为。**超限文件关闭后可能无法再次用 Runepad 打开**，如需重开，请在关闭前另存合规副本。未保存草稿按独立的会话限额恢复。
 

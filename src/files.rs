@@ -178,6 +178,22 @@ enum Batch {
     Save(VecDeque<(usize, u64)>),
 }
 
+// Keep the failed destination separate from the tab's saved document.
+// Retrying must never turn a failed Save As into a write to the source.
+struct SaveAttempt {
+    id: usize,
+    revision: u64,
+    path: PathBuf,
+    close: bool,
+    batch: Option<Batch>,
+}
+
+enum SaveChoice {
+    SaveAs,
+    Retry,
+    KeepEditing,
+}
+
 impl Batch {
     // Save All authorizes only the revisions visible at invocation. Closing
     // asks separately before discarding or writing the current dirty revision.
@@ -197,9 +213,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(store) = self.store().cloned() else {
-            return;
-        };
+        let store = self.store.clone();
         let active = if self.layout.active < tabs.len() {
             self.layout.active
         } else {
@@ -339,7 +353,7 @@ impl Workspace {
                     if t.doc
                         .path
                         .as_ref()
-                        .is_some_and(|p| self.store().is_none_or(|store| store.is_internal(p)))
+                        .is_some_and(|p| self.store.is_internal(p))
                     {
                         self.warn(
                             self.tr(
@@ -429,9 +443,6 @@ impl Workspace {
     }
 
     pub(super) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
-        if self.store().is_none() {
-            return;
-        }
         if paths.is_empty() || self.loading {
             return;
         }
@@ -567,8 +578,7 @@ impl Workspace {
         self.save_next(index, save_as, close, None, w, cx);
     }
 
-    /// Both the ordinary and the restricted editor must invalidate comparisons
-    /// against an earlier baseline when edits race a successful write.
+    /// Invalidate comparisons against the old baseline if edits race a write.
     pub(super) fn complete_write(
         &mut self,
         index: usize,
@@ -632,7 +642,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if self.store().is_none() || self.native_dialog {
+        if self.native_dialog {
             return;
         }
         let Some(tab) = self.tabs.get(index) else {
@@ -665,41 +675,71 @@ impl Workspace {
             self.read_again(index, false, None, w, cx);
             return;
         }
-        let doc = tab.doc.clone();
-        if let Some(path) = doc
+        if let Some(path) = tab
+            .doc
             .path
             .clone()
-            .filter(|_| !save_as && doc.fingerprint.is_some())
+            .filter(|_| !save_as && tab.doc.fingerprint.is_some())
         {
             self.write_to(index, path, close, batch, w, cx);
         } else {
-            let name = if doc.path.is_some() {
-                tab.name()
-            } else {
-                format!("{}.txt", tab.name())
-            };
-            let mut dialog = self.text_dialog();
-            if let Some(parent) = doc.path.as_deref().and_then(Path::parent) {
-                dialog = dialog.set_directory(parent);
-            }
-            let dialog = dialog
-                .set_parent(w)
-                .set_title(self.tr("另存为", "Save As"))
-                .set_file_name(name);
-            let (id, rev) = (tab.id, tab.revision);
-            self.show_dialog(
-                w,
-                cx,
-                async move { dialog.save_file().await },
-                move |this, choice, w, cx| {
-                    if let Some(file) = choice
-                        && let Some(index) = this.dialog_tab(id, rev)
-                    {
-                        this.write_to(index, file.path().to_owned(), close, batch, w, cx);
-                    }
-                },
-            );
+            self.pick_save_path(index, None, close, batch, w, cx);
         }
+    }
+
+    fn pick_save_path(
+        &mut self,
+        index: usize,
+        failed: Option<&Path>,
+        close: bool,
+        batch: Option<Batch>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let tab = &self.tabs[index];
+        let (id, rev) = (tab.id, tab.revision);
+        // Keep the requested filename, but don't force the picker back to
+        // an inaccessible directory.
+        let name = match failed.and_then(Path::file_name) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None if tab.doc.path.is_some() => tab.name(),
+            None => format!("{}.txt", tab.name()),
+        };
+        let directory = tab
+            .doc
+            .path
+            .as_deref()
+            .filter(|_| failed.is_none())
+            .and_then(Path::parent);
+        let mut dialog = self
+            .text_dialog()
+            .set_parent(w)
+            .set_title(self.tr("另存为", "Save As"))
+            .set_file_name(&name);
+        if let Some(parent) = directory {
+            dialog = dialog.set_directory(parent);
+        }
+        // GPUI's in-memory platform can drive the picker without opening a
+        // system dialog. The same callback handles both selection and cancel.
+        let simulated = cfg!(test)
+            .then(|| cx.prompt_for_new_path(directory.unwrap_or(Path::new("")), Some(&name)));
+        self.show_dialog(
+            w,
+            cx,
+            async move {
+                match simulated {
+                    Some(result) => result.await.ok()?.ok()?,
+                    None => dialog.save_file().await.map(|file| file.path().to_owned()),
+                }
+            },
+            move |this, choice, w, cx| {
+                if let Some(path) = choice
+                    && let Some(index) = this.dialog_tab(id, rev)
+                {
+                    this.write_to(index, path, close, batch, w, cx);
+                }
+            },
+        );
     }
 
     fn dialog_tab(&self, id: usize, revision: u64) -> Option<usize> {
@@ -717,14 +757,20 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(store) = self.store() else { return };
         let tab = &self.tabs[index];
         let doc = tab.doc.clone();
-        let target = match storage::select(&doc, &path) {
-            Ok(t) => t,
-            Err(e) => return self.warn(e, cx),
+        let mut attempt = SaveAttempt {
+            id: tab.id,
+            revision: tab.revision,
+            path,
+            close,
+            batch,
         };
-        if store.is_internal(&target.path) {
+        let target = match storage::select(&doc, &attempt.path) {
+            Ok(t) => t,
+            Err(e) => return self.save_failed(attempt, e, w, cx),
+        };
+        if self.store.is_internal(&target.path) {
             return self.warn(
                 self.tr(
                     "此路径由会话管理器使用，请另选保存位置。",
@@ -754,7 +800,8 @@ impl Workspace {
                 cx,
             );
         }
-        let store = store.clone();
+        let store = self.store.clone();
+        attempt.path = target.path.clone();
         let approval = target.confirm.then(|| {
             AsyncMessageDialog::new()
                 .set_parent(w)
@@ -783,7 +830,7 @@ impl Workspace {
             let inspected = inspect.await;
             let failed_before_prompt = confirming && inspected.is_err();
             let result = match inspected {
-                Err(e) => Err(storage::SaveError::Failed(e)),
+                Err(e) => Err(e),
                 Ok(target) => {
                     // Ask after taking the fingerprint, then revalidate it
                     // after syncing the temporary file.
@@ -807,35 +854,20 @@ impl Workspace {
                 if failed_before_prompt {
                     this.native_dialog = false;
                 }
-                this.pending_save = None;
-                let Some(index) = this.tabs.iter().position(|t| t.id == id) else {
+                let Some(index) = this.tabs.iter().position(|t| t.id == id && t.saving) else {
                     return;
                 };
+                this.pending_save = None;
                 this.tabs[index].saving = false;
+                cx.notify();
                 let recheck = this.watch.take_recheck(id);
                 if recheck && result.is_err() {
                     this.read_again(index, false, None, w, cx);
                 }
                 match result {
-                    #[cfg(windows)]
-                    Err(storage::SaveError::PermissionDenied(target)) => {
-                        if this.tabs[index].revision == rev && !this.composing(cx) {
-                            this.offer_elevated(index, target, w, cx);
-                        } else {
-                            this.warn(
-                                this.tr(
-                                    "权限不足，草稿已更改。请确认输入后重试保存。",
-                                    "Access denied. Finish editing and retry the save.",
-                                )
-                                .into(),
-                                cx,
-                            );
-                        }
-                    }
-                    Err(storage::SaveError::Failed(e)) => {
-                        this.warn(format!("{} · {e}", this.tr("保存失败", "Save failed")), cx)
-                    }
+                    Err(error) => this.save_failed(attempt, error, w, cx),
                     Ok(doc) => {
+                        let batch = attempt.batch;
                         let path = doc.path.clone();
                         let mut settled = this.complete_write(index, doc, baseline, rev, w, cx);
                         this.watch.forget(id);
@@ -885,7 +917,122 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn approve_reservation(
+    fn save_failed(
+        &mut self,
+        attempt: SaveAttempt,
+        error: storage::SaveError,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let reason = match error {
+            storage::SaveError::PermissionDenied => self.tr(
+                "文件为只读或你没有写入权限。",
+                "The file is read-only or you don’t have permission to write here.",
+            ),
+            storage::SaveError::InUse => self.tr(
+                "文件正被其他程序占用。",
+                "Another program is using this file.",
+            ),
+            storage::SaveError::Failed(e) => {
+                return self.warn(format!("{} · {e}", self.tr("保存失败", "Save failed")), cx);
+            }
+        };
+        let SaveAttempt {
+            id,
+            revision,
+            path,
+            close,
+            batch,
+        } = attempt;
+        let title = self.tr("无法保存文件", "Couldn’t save file");
+        let hint = self.tr(
+            "内容仍在编辑器中。可另存到其他位置，或等文件可写后重试。",
+            "Your changes are still in the editor. Save elsewhere or retry when the file is writable.",
+        );
+        if self.native_dialog || self.composing(cx) || self.dialog_tab(id, revision).is_none() {
+            return self.warn(format!("{title} · {reason} {hint}"), cx);
+        }
+        let detail = format!("{}\n\n{reason} {hint}", menus::display_path(&path));
+        let answer = self.save_prompt(title, detail, w, cx);
+        self.show_dialog(w, cx, answer, move |this, answer, w, cx| {
+            let Some(index) = this.dialog_tab(id, revision) else {
+                return;
+            };
+            match answer {
+                Some(SaveChoice::SaveAs) => {
+                    this.pick_save_path(index, Some(&path), close, batch, w, cx)
+                }
+                // Re-select, inspect and ask again before replacing any
+                // other file. The previous attempt grants no write access.
+                Some(SaveChoice::Retry) => this.write_to(index, path, close, batch, w, cx),
+                Some(SaveChoice::KeepEditing) => this.activate(index, w, cx),
+                None => this.warn(format!("{title} · {reason} {hint}"), cx),
+            }
+        });
+    }
+
+    fn save_prompt(
+        &self,
+        title: &str,
+        detail: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> impl Future<Output = Option<SaveChoice>> + use<> {
+        let save_as = self.tr("另存为", "Save As");
+        let retry = self.tr("重试", "Retry");
+        let keep = self.tr("继续编辑", "Keep Editing");
+        // GPUI's Linux fallback is pointer-only. Use the same keyboard-
+        // accessible system dialog as the other confirmations there.
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let _ = cx;
+            let dialog = AsyncMessageDialog::new()
+                .set_parent(w)
+                .set_title(title)
+                .set_description(detail)
+                .set_buttons(MessageButtons::YesNoCancelCustom(
+                    save_as.into(),
+                    retry.into(),
+                    keep.into(),
+                ));
+            async move {
+                match dialog.show().await {
+                    MessageDialogResult::Custom(label) if label == save_as => {
+                        Some(SaveChoice::SaveAs)
+                    }
+                    MessageDialogResult::Custom(label) if label == retry => Some(SaveChoice::Retry),
+                    MessageDialogResult::Custom(label) if label == keep => {
+                        Some(SaveChoice::KeepEditing)
+                    }
+                    _ => None,
+                }
+            }
+        }
+        #[cfg(any(not(target_os = "linux"), test))]
+        {
+            let answer = w.prompt(
+                PromptLevel::Warning,
+                title,
+                Some(&detail),
+                &[
+                    PromptButton::ok(save_as),
+                    PromptButton::new(retry),
+                    PromptButton::cancel(keep),
+                ],
+                cx,
+            );
+            async move {
+                match answer.await {
+                    Ok(0) => Some(SaveChoice::SaveAs),
+                    Ok(1) => Some(SaveChoice::Retry),
+                    Ok(2) => Some(SaveChoice::KeepEditing),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn approve_reservation(
         &mut self,
         id: usize,
         revision: u64,
@@ -911,27 +1058,23 @@ impl Workspace {
         false
     }
 
-    pub(super) fn reservation_current(&self, id: usize, revision: u64, cx: &App) -> bool {
+    fn reservation_current(&self, id: usize, revision: u64, cx: &App) -> bool {
         self.tabs
             .iter()
             .any(|t| t.id == id && t.saving && t.revision == revision)
             && !self.composing(cx)
     }
 
-    pub(super) fn release_reservation(
-        &mut self,
-        id: usize,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) -> Option<usize> {
-        let index = self.tabs.iter().position(|t| t.id == id && t.saving)?;
+    fn release_reservation(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id && t.saving) else {
+            return;
+        };
         self.pending_save = None;
         self.tabs[index].saving = false;
         if self.watch.take_recheck(id) {
             self.read_again(index, false, None, w, cx);
         }
         cx.notify();
-        Some(index)
     }
 
     pub(super) fn request_close(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {

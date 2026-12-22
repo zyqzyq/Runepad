@@ -56,7 +56,7 @@ cargo run --release --locked -- "$RUNEPAD_HOME/样例 A.txt"
 | 保存、打开、外部变更 | [files.rs](../src/files.rs)、[storage.rs](../src/storage.rs)、[watch.rs](../src/watch.rs) | 存盘前检查路径、文件身份、原字节和编码。只有实际保存的版本可以清除修改标记。 |
 | 会话与迁移 | [session.rs](../src/session.rs)、[legacy.rs](../src/legacy.rs)、[local_storage.rs](../src/local_storage.rs) | 区分无草稿和主动清空。快照按代次提交。变更格式时加入旧样本和错误恢复测试。 |
 | 桌面与偏好 | [instance.rs](../src/instance.rs)、[preferences.rs](../src/preferences.rs)、[sidebar.rs](../src/sidebar.rs) | 使用同一用户配置目录完成转发。保持中英界面、系统主题、窗口几何和目录状态一致。 |
-| Windows 专项 | [elevated.rs](../src/elevated.rs)、[Explorer 扩展](../packaging/windows/shell-ext)、[AccessKit 补丁](../vendor/accesskit_windows/RUNEPAD.md) | 审查权限边界、参数传递和窗口销毁。无障碍桥与界面功能一同回归。 |
+| Windows 专项 | [保存受阻回归](SAVE-PERMISSIONS.md)、[Explorer 扩展](../packaging/windows/shell-ext)、[AccessKit 补丁](../vendor/accesskit_windows/RUNEPAD.md) | 审查权限边界、参数传递和窗口销毁。无障碍桥与界面功能一同回归。 |
 
 详细设计见[架构](ARCHITECTURE.md)。依赖变更同步更新 [Cargo.toml](../Cargo.toml) 与 [Cargo.lock](../Cargo.lock)。核对解析结果时可用 `cargo tree --locked -e features -p gpui-kit`。当前启用的 `gpui-pre` 指向官方 GPUI。仅凭锁文件中的可选包名称无法判断实际后端。
 

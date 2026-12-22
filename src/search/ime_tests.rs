@@ -82,7 +82,7 @@ fn empty_composition_callbacks_release_the_save_and_exit_guards(cx: &mut TestApp
             app.view.update(cx, |s, cx| {
                 assert!(!s.composing(cx));
                 assert!(s.flush(cx));
-                let saved = s.store().unwrap().load().unwrap();
+                let saved = s.store.load().unwrap();
                 assert_eq!(saved.tabs[0].draft.as_deref(), Some("前稿"));
             });
         });
@@ -121,7 +121,7 @@ fn cancelling_preedit_over_a_selection_does_not_leave_untracked_edits(cx: &mut T
                 assert!(s.tabs[0].dirty);
                 assert_eq!(s.tabs[0].revision, 1);
                 assert!(s.flush(cx));
-                let saved = s.store().unwrap().load().unwrap();
+                let saved = s.store.load().unwrap();
                 assert_eq!(saved.tabs[0].draft.as_deref(), Some(""));
             })
         });

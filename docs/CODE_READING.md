@@ -36,12 +36,13 @@
 
 ## 3. 保存后，怎样知道磁盘上是哪一版
 
-沿 [files.rs](../src/files.rs) 的 `save_next` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write`、`replace`。
+沿 [files.rs](../src/files.rs) 的 `save_next` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write_checked`、`replace`。
 
 1. 原路径要有预期指纹。另存为既有文件时，先读取目标指纹再要求确认。`pending_save` 帮助避免保存过程中重复打开或写入同一目标。
 2. [paths.rs](../src/storage/paths.rs) 处理路径和换行，[encoding.rs](../src/storage/encoding.rs) 处理编码及 BOM。打开时限制 10 MiB，存盘前验证编码往返与磁盘指纹。超限写入后提示重开限制。
 3. 在目标所在目录写临时文件并同步，替换前复核指纹和路径。新文件使用 `persist_noclobber` 防止抢占。已有文件的最终检查和重命名之间仍有竞争窗口。
-4. 回到 `save_next` 更新保存基线。写入期间又有输入时，已写的快照与当前内容属于不同修订，标签继续显示修改状态。`run_batch` 用稳定 ID 串行处理全部保存和批量关闭。
+4. 成功后由 `complete_write` 更新保存基线。写入期间又有输入时，已写的快照与当前内容属于不同修订，标签继续显示修改状态。`run_batch` 用稳定 ID 串行处理全部保存和批量关闭。
+5. `save_failed` 处理权限和文件占用错误。`SaveAttempt` 保存目标路径和原操作的标签、修订、关闭及批量任务信息。另存与重试都重新进入 `write_to`，没有成功写入就不推进批量任务。
 
 外部改动走 [watch.rs](../src/watch.rs) 的 `sync_watch → changed → read_again → decide`。监听覆盖打开文件的父目录与文件树可见目录。事件合并后重新核对字节。读取期间发生输入、本地已有修改或非空文件被截空时，重点看 `check_conflict` 的保留与重载分支。[sidebar.rs](../src/sidebar.rs) 按需展开目录，异步加载后重建可见行。
 
@@ -58,7 +59,7 @@
 | 问题 | 推荐起点 |
 |---|---|
 | 字体、主题、语言、窗口位置 | [preferences.rs](../src/preferences.rs)、[menus.rs](../src/menus.rs)、`Layout::sanitize` |
-| Windows 权限移交与资源管理器 | [elevated.rs](../src/elevated.rs)、[Explorer 扩展](../packaging/windows/shell-ext)、[打包指南](PACKAGING.md) |
+| Windows 保存受阻与资源管理器 | [权限回归](../src/files/ui_tests/permissions.rs)、[Explorer 扩展](../packaging/windows/shell-ext)、[打包指南](PACKAGING.md) |
 | Windows 关窗崩溃 | [AccessKit 补丁说明](../vendor/accesskit_windows/RUNEPAD.md)、[UIA 关窗脚本](../scripts/windows/close-uia.ps1) |
 | 草稿、旧版导入、空文件和异常退出 | [recovery_tests.rs](../src/recovery_tests.rs)、各模块的 `#[cfg(test)]`、[隔离窗口脚本](../scripts/windows/workflow.ps1) |
 | 启动、输入、滚动与多标签 | [measure.rs](../src/measure.rs) 仅供 `bench` 构建使用。参阅[性能记录](validation/final.md)，交付使用普通 Release |

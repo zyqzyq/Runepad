@@ -260,7 +260,7 @@ impl Workspace {
     }
 
     pub(super) fn explorer_width(&self, width: Pixels) -> Pixels {
-        if self.layout.collapsed || self.store().is_none() {
+        if self.layout.collapsed {
             return px(0.);
         }
         px(self.layout.sidebar_width.clamp(180, 420) as f32).min((width - px(300.)).max(px(140.)))

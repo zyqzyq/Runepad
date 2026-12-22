@@ -394,9 +394,7 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
     }
     if let Ok(relative) = parent.strip_prefix(home)
         && let Some(first) = relative.iter().next()
-        && (first.eq_ignore_ascii_case(BACKUPS)
-            || first.eq_ignore_ascii_case("forward")
-            || first.eq_ignore_ascii_case("handoff"))
+        && (first.eq_ignore_ascii_case(BACKUPS) || first.eq_ignore_ascii_case("forward"))
     {
         return true;
     }
@@ -404,31 +402,6 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
         .iter()
         .any(|n| storage::same_file(path, &home.join(n)))
         || legacy.is_some_and(|source| source.reserved(path))
-}
-
-#[cfg(windows)]
-pub fn is_internal_for_handoff(home: &Path, path: &Path) -> bool {
-    if reserved(home, legacy::Source::discover(home).as_ref(), path) {
-        return true;
-    }
-    // A custom profile from the ordinary process must not replace the
-    // protection of the receiving account's own session and old drafts.
-    if cfg!(test) || cfg!(feature = "bench") {
-        return false;
-    }
-    directories::BaseDirs::new()
-        .is_none_or(|base| reserved_defaults(home, path, base.data_local_dir(), base.data_dir()))
-}
-
-#[cfg(windows)]
-fn reserved_defaults(home: &Path, path: &Path, local: &Path, roaming: &Path) -> bool {
-    if legacy::Source::reserved_default(roaming, path) {
-        return true;
-    }
-    match local.join("Runepad").canonicalize() {
-        Ok(default) => default != home && reserved(&default, None, path),
-        Err(e) => e.kind() != ErrorKind::NotFound,
-    }
 }
 
 fn stage_backup(home: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
@@ -473,11 +446,6 @@ impl Store {
             lock,
             committed: Mutex::default(),
         })
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn handoff_home(&self) -> &Path {
-        &self.home
     }
 
     pub fn is_internal(&self, path: &Path) -> bool {
@@ -727,25 +695,6 @@ mod tests {
         assert!(store.is_internal(&alias));
         assert!(!store.is_internal(&home.join("notes.txt")));
         assert!(!store.is_internal(&dir.path().join("session.json")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn isolated_handoff_still_protects_installed_and_legacy_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let profile = base.join("isolated");
-        let installed = base.join("Runepad");
-        let legacy = base.join("com.zyqzyq.runepad");
-        fs::create_dir_all(installed.join("handoff")).unwrap();
-        fs::create_dir(&legacy).unwrap();
-        let blocked = |path: &Path| reserved_defaults(&profile, path, &base, &base);
-        assert!(blocked(&installed.join(CURRENT)));
-        assert!(blocked(&installed.join(PREVIOUS)));
-        assert!(blocked(&installed.join("handoff/copy.json")));
-        assert!(blocked(&legacy.join("session.preview.json")));
-        assert!(!blocked(&base.join("ordinary.txt")));
-        assert!(!blocked(&installed.join("notes.txt")));
     }
 
     #[test]

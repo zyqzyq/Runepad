@@ -3,6 +3,8 @@ use crate::{Layout, Saved, Snapshot, session, storage};
 use gpui_kit::{AppContext, TestAppContext};
 use std::fs;
 
+mod permissions;
+
 fn inactive_file(doc: storage::Document) -> Snapshot<String> {
     Snapshot {
         version: 1,
@@ -50,7 +52,7 @@ fn deferred_reference_survives_reorder_checkpoint_activation_and_undo(cx: &mut T
                 s.reorder_tab(tab.id, s.tabs[1].id, cx);
                 assert_eq!(s.layout.active, 0);
                 assert!(s.flush(cx));
-                let saved = s.store().unwrap().load().unwrap();
+                let saved = s.store.load().unwrap();
                 assert_eq!(saved.tabs[0].draft.as_deref(), Some("my draft"));
                 assert!(saved.tabs[1].draft.is_none());
                 assert_eq!(saved.tabs[1].doc.fingerprint, doc.fingerprint);
@@ -153,7 +155,7 @@ fn deferred_probe_updates_changed_bytes_without_stealing_focus(cx: &mut TestAppC
             assert_ne!(tab.doc.fingerprint, doc.fingerprint);
             assert_eq!(tab.editor.read(cx).selected_range(), 0..0);
             assert!(s.flush(cx));
-            let saved = s.store().unwrap().load().unwrap();
+            let saved = s.store.load().unwrap();
             assert_eq!(saved.tabs[0].draft.as_deref(), Some("external"));
         });
     });
@@ -174,7 +176,7 @@ fn deferred_missing_file_never_becomes_an_empty_draft(cx: &mut TestAppContext) {
         app.view.update(cx, |s, cx| {
             assert!(s.tabs[0].awaiting_restore());
             assert!(s.flush(cx));
-            assert!(s.store().unwrap().load().unwrap().tabs[0].draft.is_none());
+            assert!(s.store.load().unwrap().tabs[0].draft.is_none());
             s.activate(0, w, cx);
             s.set_eol("CRLF", w, cx);
             s.save(0, true, false, w, cx);
@@ -333,7 +335,7 @@ fn save_race_explicit_reload_failure_only_protects_changed_bytes(cx: &mut TestAp
     cx.update(|cx| {
         app.view.update(cx, |s, cx| {
             assert!(s.flush(cx));
-            let saved = s.store().unwrap().load().unwrap();
+            let saved = s.store.load().unwrap();
             assert_eq!(saved.tabs[0].draft.as_deref(), Some("visible"));
             assert!(s.tabs[0].dirty && s.tabs[0].baseline.is_none());
         });
@@ -371,7 +373,7 @@ fn save_race_blocked_close_checkpoints_a_missing_file_after_ime(cx: &mut TestApp
     cx.run_until_parked();
     cx.update(|cx| {
         let s = app.view.read(cx);
-        let saved = s.store().unwrap().load().unwrap();
+        let saved = s.store.load().unwrap();
         assert_eq!(saved.tabs[0].draft.as_deref(), Some("visible"));
     });
 }
@@ -845,7 +847,7 @@ fn oversize_save_watch_draft_restart_and_external_edit(cx: &mut TestAppContext) 
     let saved = cx.update(|cx| {
         app.view.update(cx, |s, cx| {
             assert!(s.flush(cx));
-            s.store().unwrap().load().unwrap()
+            s.store.load().unwrap()
         })
     });
     let restored = Fixture::with_snapshot(cx, saved);

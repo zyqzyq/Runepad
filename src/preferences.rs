@@ -305,9 +305,7 @@ impl Workspace {
     pub(super) fn settings_changed(&mut self, w: &mut Window, cx: &mut Cx) {
         self.editor_font = Self::resolve_font(&self.layout, cx);
         component::set_locale(&self.layout.locale);
-        if self.store().is_some() {
-            menus::native(&self.layout, cx);
-        }
+        menus::native(&self.layout, cx);
         self.apply_theme(w, cx);
         self.sync_title(w);
         let tab_size = self.tab_size();

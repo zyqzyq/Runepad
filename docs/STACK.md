@@ -5,10 +5,10 @@
 ## 渲染和编辑
 
 - [GPUI 0.3.0](https://docs.rs/crate/gpui/0.3.0) 通过 [GPUI Kit 1.0.0](https://docs.rs/crate/gpui-kit/1.0.0) 的 gpui-pre 特性启用。Kit 管理 EditorState、文本布局、IME、输入事务和高亮标记。实际锁定 ropey 2.0.0-beta.1 和 tree-sitter 0.27.3。
-- notify 9.0.1 与 async-channel 2.5.0 连接系统文件事件和 GPUI。rfd 负责原生对话框。encoding_rs、same-file、tempfile、BLAKE3 和 SHA-256 用于编码、保存与迁移验证。sys-locale 提供首次语言偏好。
+- notify 9.0.1 与 async-channel 2.5.0 连接系统文件事件和 GPUI。rfd 负责文件选择和确认框。保存受阻时，Windows 和 macOS 用 GPUI 原生提示，Linux 用 rfd 和 Zenity。encoding_rs、same-file、tempfile、BLAKE3 和 SHA-256 用于编码、保存与迁移验证。sys-locale 提供首次语言偏好。
 - 普通查找使用 unicode-normalization 0.1.25（MIT 或 Apache-2.0）做 NFKD 分解，兼容 Rust 1.36 及以上。复用已锁定的 tinyvec，Unicode 表静态链接到 EXE。新增依赖和本轮代码的合计体积变化见[平迁记录](GPUI-PARITY.md)。
-- 常规正则使用 regex，复杂前后断言和反向引用使用限定回溯次数的 fancy-regex 0.21.0（MIT）。新引入的 bit-set、bit-vec 0.8.0 均为 Apache-2.0 或 MIT。替换模板由应用解析。unicode-segmentation 用于字素簇，macOS 的 core-graphics 和 Linux 的 x11rb 用于旧版窗口坐标转换，均已在锁定依赖树中。Windows 增加既有 windows 库的权限回执和 DPI 接口。兼容仓库固定的 Rust 1.100，增加的正则引擎静态链接进程序。整包体积见[平迁记录](GPUI-PARITY.md)。
-- Windows 用 rusty-leveldb 读取旧 WebView2 副本，其他平台用内嵌 SQLite 读取 WebKit 副本。旧存储只参与导入。Windows 专用代码还涉及 winresource、系统权限移交和 Explorer COM。
+- 常规正则使用 regex，复杂前后断言和反向引用使用限定回溯次数的 fancy-regex 0.21.0（MIT）。新引入的 bit-set、bit-vec 0.8.0 均为 Apache-2.0 或 MIT。替换模板由应用解析。unicode-segmentation 用于字素簇，macOS 的 core-graphics 和 Linux 的 x11rb 用于旧版窗口坐标转换，均已在锁定依赖树中。兼容仓库固定的 Rust 1.100，增加的正则引擎静态链接进程序。整包体积见[平迁记录](GPUI-PARITY.md)。
+- Windows 用 rusty-leveldb 读取旧 WebView2 副本，其他平台用内嵌 SQLite 读取 WebKit 副本。旧存储只参与导入。Windows 专用代码还涉及 winresource 和独立的 Explorer COM 扩展。主程序仅直接启用 `windows` 的 GDI 和高 DPI 接口。移除提权相关特性后，传递依赖仍可能启用其中部分接口。无需新增包、更改锁文件、最低工具链或许可。普通 Release 体积见[验收记录](VALIDATION.md)。
 - [AccessKit 局部修复](../vendor/accesskit_windows/RUNEPAD.md) 是唯一的 crates.io 路径补丁。没有维护 GPUI 或 Kit 的框架副本。
 
 ## 后端决定

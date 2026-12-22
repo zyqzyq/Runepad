@@ -20,10 +20,10 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 `ui-tests` 额外启用 GPUI 测试平台。它在内存中创建真实 Workspace 和 Kit 编辑器，使用临时配置写入会话。测试不接收操作系统输入，不启动工作区的外部监听线程。单实例和文件事件另有系统级测试。测试覆盖设置弹窗开关、正则替换并撤销、组合输入期间阻止退出和新建、10 MiB 正文输入中文后切换标签、回读后台草稿和撤销。实际的输入法候选与系统焦点切换仍需按下文复测。
 
 - 会话测试覆盖旧版 v1/v2、有效空稿、重复路径、备份失败、写入乱序、损坏快照及恢复容量。Windows 和其他平台分别走 LevelDB、SQLite 夹具，需在对应系统各跑一次。
-- 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。 用 `cargo test --release --locked --features ui-tests -- storage::safety_tests ui_tests::safety save_race previous_checkpoint restricted_close forwarding_waits` 复测写入中断、短写后模拟磁盘满、目标替换、批量保存、关窗和恢复。具备创建符号链接权限的 Windows 环境可单独执行 `cargo test --release --locked -- --ignored restore_refuses_a_redirected_leaf`。
+- 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。 用 `cargo test --release --locked --features ui-tests -- storage::safety_tests ui_tests::safety save_race previous_checkpoint files::ui_tests::permissions forwarding_waits` 复测写入中断、短写后模拟磁盘满、目标替换、批量保存、关窗和恢复。具备创建符号链接权限的 Windows 环境可单独执行 `cargo test --release --locked -- --ignored restore_refuses_a_redirected_leaf`。
 - 监听与转发测试使用真实临时目录。超时时记录文件系统类型、监控配额和测试输出。计词用增量结果与完整扫描交叉验证。
 
-本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview restricted_workspace` 复查草稿重排、保存时撤销、跨标签预览和 Windows 管理员编辑边界。最后一项仅在 Windows 编译，不会请求 UAC。
+本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview files::ui_tests::permissions` 复查草稿重排、保存时撤销、跨标签预览和权限不足时的选择、取消、重试及会话回读。
 
 用 `cargo test --release --locked --features ui-tests -- search::engine search_parity syntax_parity markdown` 复测查找、选区映射、折叠、语法导航、缩进和 Markdown。用 `cargo test --release --locked instance::tests::` 复测中文路径、空激活及 Windows 回执删除期间的访问错误。Explorer 扩展的独立 Clippy 和链接器检查见[打包说明](PACKAGING.md)。
 
@@ -56,22 +56,22 @@ Get-FileHash -LiteralPath $exe
 
 [UIA 脚本](../scripts/windows/close-uia.ps1)每轮使用独立目录和带中文的草稿。辅助线程连续读取自动化元素边界，主线程正常关闭窗口。核对每轮退出码、`SessionOK` 和 `RootReads`。若 `ChildReads` 为零，该轮仅覆盖顶层元素。另用 Narrator 在有选区、搜索面板和多个标签时回归，检查焦点、选区朗读、跳转和关窗。排查步骤见 [AccessKit 维护说明](../vendor/accesskit_windows/RUNEPAD.md)。
 
-## Windows 拼音、多屏和管理员保存
+## Windows 拼音、多屏和保存受阻
 
 在普通权限的 PowerShell 7.2 以上终端运行。真实窗口脚本使用独立目录、合成文件和普通 Release。逐项运行，测试期间避免同时操作键盘、鼠标或切换窗口。每轮成功会输出构建哈希和通过项目。
 
 ```powershell
 $exe = 'target/release/runepad.exe'
-cargo test --release --locked --features ui-tests -- search::ime_tests preferences::tests elevated::tests
+cargo test --release --locked --features ui-tests -- search::ime_tests preferences::tests files::ui_tests::permissions
 ./scripts/windows/mixed-dpi.ps1 -Exe $exe -Verbose
 ./scripts/windows/pinyin.ps1 -Exe $exe
-./scripts/windows/uac-acceptance.ps1 -Exe $exe -CheckOnly
+./scripts/windows/save-permissions.ps1 -CheckOnly
 ```
 
 - [混合 DPI](../scripts/windows/mixed-dpi.ps1) 需要两块不同缩放的活动屏。检查主屏、另一屏和移回主屏时的实际 DPI、客户区、普通重启、最大化重启后还原及磁盘字节。客户区换算误差上限 2 个物理像素，重启前后外框位置和尺寸各允许 3 个物理像素。脚本不更改显示设置。
 - [微软拼音](../scripts/windows/pinyin.ps1) 先选择简体中文全拼中文模式，关闭 Caps Lock。脚本不切换输入法。若未自动置前，在 45 秒内激活新建的“窗口验收.txt”测试窗口，避免点击正文改变光标。每次发键先检查窗口归属、焦点和修饰键。主屏按空格、不同缩放的副屏按数字 1，预期 `nihao` 首选“你好”。每次再输入 `zhong` 并按 Esc。若个人词序不同，先核实首选项。只有一块屏时只执行主屏分支。
 - 另看候选窗是否贴近当前光标、切屏后是否移到新屏、Esc 后是否消失。加 `-RequireCandidateWindow` 要求识别独立候选窗并核对其左上角位于测试窗内。系统未暴露可识别的独立窗口时，默认提示未核实，严格模式报错。窗口边界检查无法判定与插入点的精确距离。
-- [UAC 复测](WINDOWS-UAC.md) 默认及 `-CheckOnly` 仅校验前提和合成断言。真实取消、同账户授权、二次写入确认及普通窗口后续编辑需另行显式运行 `-Interactive`，由操作者在场完成。
+- [只读文件保存复测](SAVE-PERMISSIONS.md) 默认及 `-CheckOnly` 只校验合成断言。`-Interactive -Exe $exe` 使用合成文件逐步验证继续编辑、取消另存、重启恢复、重试和改存副本。另用实际拒绝写入的测试目录覆盖新建和同目录暂存失败。
 
 ## 插桩版与性能
 
@@ -162,6 +162,6 @@ python ./bench/summarize.py "$work/web-pair" --json "$work/web-pair.json"
 | 文件异常 | 修改有未保存编辑的文件、外部删除、原子替换、只读、存储不足、另存覆盖前再次改动。应保留用户内容并明确提示，关闭失败时窗口保持可恢复。 |
 | 容量 | 打开恰好 10 MiB 的合成文本，加一个字节后保存、再次保存、另存和覆盖确认。检查超限提示、关闭重开限制、后续编辑的草稿恢复。另测 BOM、UTF-16 和 CRLF 使写出结果越界，外部仅改动文件尾时不得覆盖。 |
 | 低配 | 恰好 1 MiB、长单行、CJK 混排、100 个以上标签。验证语法降级和滚动长尾。使用低内存、集显和远程桌面复测。 |
-| 系统集成 | Windows 验证单实例、受保护测试文件、UAC 取消、资源管理器多选、默认程序、NSIS 卸载和同身份 MSIX 升级。macOS 验证 Finder 打开与 Command 菜单。Linux 分别检查 X11、Wayland 和文件选择器。 |
+| 系统集成 | Windows 验证单实例、各发行渠道保存受阻时不请求提权、取消后草稿恢复、资源管理器多选、默认程序、NSIS 卸载和同身份 MSIX 升级。macOS 验证 Finder 打开与 Command 菜单。Linux 分别检查 X11、Wayland 和文件选择器。 |
 
 产物验证见[打包指南](PACKAGING.md)。CI 通过后仍须记录上述场景的实际环境、观察结果及未测项。

@@ -81,15 +81,7 @@ impl Source {
     }
 
     pub(super) fn reserved(&self, path: &Path) -> bool {
-        Self::reserved_in(&self.data, path)
-    }
-
-    #[cfg(windows)]
-    pub(super) fn reserved_default(roaming: &Path, path: &Path) -> bool {
-        Self::reserved_in(&roaming.join(ID), path)
-    }
-
-    fn reserved_in(data: &Path, path: &Path) -> bool {
+        let data = &self.data;
         [CURRENT, PREVIEW, EXPORT].iter().any(|name| {
             let old = data.join(name);
             storage::same_file(path, &old)

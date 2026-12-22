@@ -1,9 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod elevated;
 mod files;
 mod instance;
 #[cfg(feature = "bench")]
@@ -212,21 +209,13 @@ fn syntax_language(path: Option<&Path>, scratch: Option<&session::Scratch>) -> &
     }
 }
 
-// A privileged window has no profile, checkpoints or general file commands.
-// Only the handoff module can create and advance its write authorization.
-enum Access {
-    Profile(Arc<Store>),
-    #[cfg(windows)]
-    Restricted(elevated::Destination),
-}
-
 struct Workspace {
     layout: Layout,
     editor_font: SharedString,
     tabs: Vec<Tab>,
     next_id: usize,
     next_scratch: u64,
-    access: Access,
+    store: Arc<Store>,
     generation: u64,
     checkpoint_due: Option<Instant>,
     checkpoint_error: Option<String>,
@@ -287,20 +276,12 @@ impl Workspace {
             }
         })
         .detach();
-        let mut this = Self::empty(Access::Profile(store), saved.layout, w, cx);
+        let mut this = Self::empty(store, saved.layout, w, cx);
         this.startup(saved.tabs, paths, w, cx);
         this
     }
 
-    fn store(&self) -> Option<&Arc<Store>> {
-        match &self.access {
-            Access::Profile(store) => Some(store),
-            #[cfg(windows)]
-            Access::Restricted(_) => None,
-        }
-    }
-
-    fn empty(access: Access, layout: Layout, w: &mut Window, cx: &mut Cx) -> Self {
+    fn empty(store: Arc<Store>, layout: Layout, w: &mut Window, cx: &mut Cx) -> Self {
         let appearance = cx.observe_window_appearance(w, |this, w, cx| {
             if this.layout.mode == Mode::System {
                 this.apply_theme(w, cx);
@@ -335,8 +316,8 @@ impl Workspace {
             _bounds: bounds,
             _visibility: visibility,
             watch: Default::default(),
-            notice: None,
-            access,
+            notice: store.take_notice(),
+            store,
             editor_font: Self::resolve_font(&layout, cx),
             layout,
             tabs: vec![],
@@ -358,7 +339,6 @@ impl Workspace {
         };
         this.record_bounds(w);
         this.apply_theme(w, cx);
-        this.notice = this.store().and_then(|s| s.take_notice());
         this
     }
 
@@ -551,11 +531,6 @@ impl Workspace {
     }
 
     fn sync_title(&self, w: &mut Window) {
-        #[cfg(windows)]
-        if self.store().is_none() {
-            self.restricted_title(w);
-            return;
-        }
         if let Some(t) = self.tabs.get(self.layout.active) {
             w.set_window_title(&format!(
                 "{}{} — Runepad",
@@ -673,9 +648,7 @@ impl Workspace {
         if self.loading {
             return;
         }
-        let Some(store) = self.store().cloned() else {
-            return;
-        };
+        let store = self.store.clone();
         self.generation += 1;
         let generation = self.generation;
         // Continuous input should not keep postponing the first snapshot.
@@ -756,9 +729,6 @@ impl Workspace {
     }
 
     fn flush(&mut self, cx: &mut Cx) -> bool {
-        let Some(store) = self.store().cloned() else {
-            return false;
-        };
         if self.loading {
             return true;
         } // never replace the previous recovery data during startup
@@ -778,7 +748,7 @@ impl Workspace {
         }
         self.debounce = None;
         self.generation += 1;
-        let result = store.commit(self.generation, self.snapshot(cx));
+        let result = self.store.commit(self.generation, self.snapshot(cx));
         let saved = result.is_ok();
         self.checkpoint_result(result, cx);
         if !saved {
@@ -804,15 +774,30 @@ fn alert(message: &str) {
 // Explorer and command-line input may include folders, flags, the editor
 // itself or paths relative to the sender's cwd. Resolve before forwarding.
 // Only the resolved regular file proceeds through the normal read checks.
-fn launch_files(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {
+fn launch_files(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut args = args.into_iter().peekable();
+    // Reject private requests from older Windows builds before opening a
+    // profile or treating any of the remaining arguments as document paths.
+    if cfg!(windows)
+        && args.peek().is_some_and(|arg| {
+            arg.as_encoded_bytes().starts_with(b"--runepad-") && !Path::new(arg).is_file()
+        })
+    {
+        return Err(
+            "不支持此内部启动请求。请直接打开文件。\nUnsupported internal request. Open the file directly."
+                .into(),
+        );
+    }
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok());
-    args.into_iter()
+    Ok(args
         .filter(|p| p != "--open-with-runepad" && !p.is_empty())
         .filter_map(|p| PathBuf::from(p).canonicalize().ok())
         .filter(|p| Some(p) != exe.as_ref() && p.is_file())
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -830,22 +815,33 @@ fn launch_resolves_files_in_the_sender_and_ignores_non_documents() {
             child.join("..").join("a 空格.txt").into_os_string(),
             child.join("missing").into_os_string(),
             child.into_os_string(),
-        ]),
+        ])
+        .unwrap(),
+        vec![file.canonicalize().unwrap()]
+    );
+}
+
+#[cfg(all(test, windows))]
+#[core::prelude::v1::test]
+fn launch_rejects_private_requests_but_accepts_explicit_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("--runepad-example.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let path = file.clone().into_os_string();
+    assert!(launch_files(["--runepad-obsolete".into(), path.clone()]).is_err());
+    assert_eq!(
+        launch_files([path]).unwrap(),
         vec![file.canonicalize().unwrap()]
     );
 }
 
 fn launch() -> Result<(), String> {
-    #[cfg(windows)]
-    if elevated::is_request() {
-        return elevated::run_request();
-    }
+    let paths = launch_files(std::env::args_os().skip(1))?;
     let home = std::env::var_os("RUNEPAD_HOME")
         .or_else(|| std::env::var_os("RUNEPAD_GPUI_HOME"))
         .map(PathBuf::from)
         .or_else(|| directories::BaseDirs::new().map(|b| b.data_local_dir().join("Runepad")))
         .ok_or("无法确定会话目录")?;
-    let paths = launch_files(std::env::args_os().skip(1));
     let Some(instance) = instance::Instance::acquire(&home, &paths)? else {
         return Ok(());
     };

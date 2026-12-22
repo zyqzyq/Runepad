@@ -1,0 +1,265 @@
+use super::*;
+use std::{path::Path, time::Duration};
+
+fn read_only(path: &Path) -> fs::Permissions {
+    fs::write(path, "before").unwrap();
+    let original = fs::metadata(path).unwrap().permissions();
+    let mut locked = original.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(path, locked).unwrap();
+    original
+}
+
+fn answer(cx: &mut TestAppContext, label: &str) {
+    cx.simulate_prompt_answer(label);
+    cx.run_until_parked();
+}
+
+fn save_and_close(app: &Fixture, cx: &mut TestAppContext) {
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "en-US".into();
+            s.save(0, false, true, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn keep_editing_and_cancelled_save_as_preserve_the_checkpoint(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("只读.txt");
+    let original = read_only(&path);
+    let doc = storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc.clone(), None);
+    app.input(cx, "新");
+    save_and_close(&app, cx);
+    let (_, detail) = cx.pending_prompt().unwrap();
+    assert!(detail.contains("只读.txt") && detail.contains("read-only"));
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.native_dialog && !s.flush(cx));
+            assert!(s.pending_save.is_none() && !s.tabs[0].saving);
+        });
+    });
+    answer(cx, "Keep Editing");
+    app.input(cx, "🙂");
+    save_and_close(&app, cx);
+    answer(cx, "Retry");
+    answer(cx, "Save As");
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(800));
+    cx.run_until_parked();
+    let checkpoint = cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(!s.native_dialog && s.pending_save.is_none());
+            let tab = &s.tabs[0];
+            assert!(tab.dirty && !tab.saving);
+            assert_eq!(tab.baseline.as_ref().unwrap().to_string(), "before");
+            let saved = s.store.load().unwrap();
+            assert_eq!(saved.tabs[0].doc.path, doc.path);
+            assert_eq!(saved.tabs[0].doc.fingerprint, doc.fingerprint);
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("新🙂before"));
+            assert!(s.flush(cx));
+            s.store.load().unwrap()
+        })
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    fs::set_permissions(&path, original).unwrap();
+    let reopened = Fixture::with_snapshot(cx, checkpoint);
+    assert_eq!(reopened.text(cx), "新🙂before");
+    reopened.shortcut(cx, "s");
+    assert_eq!(fs::read_to_string(path).unwrap(), "新🙂before");
+}
+
+#[gpui_kit::test]
+fn save_as_writes_a_copy_and_only_then_switches_paths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("原文.txt");
+    let original = read_only(&path);
+    let copy = dir.path().join("副本.txt");
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "zh-CN".into(),
+            ..Default::default()
+        },
+        storage::read(&path).unwrap().0,
+        Some("副本".into()),
+    );
+    app.shortcut(cx, "s");
+    assert!(cx.pending_prompt().unwrap().1.contains("写入权限"));
+    answer(cx, "另存为");
+    cx.simulate_new_path_selection(|_| Some(copy.clone()));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    fs::set_permissions(&path, original).unwrap();
+    let (written, body) = storage::read(&copy).unwrap();
+    assert_eq!(body, "副本");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].doc.path, written.path);
+        assert_eq!(s.tabs[0].doc.fingerprint, written.fingerprint);
+        assert!(!s.tabs[0].dirty && !s.tabs[0].saving && !s.native_dialog);
+        assert!(s.snapshot(cx).tabs[0].draft.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn retry_rechecks_the_original_even_when_closing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.txt");
+    let original = read_only(&path);
+    let doc = storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc.clone(), Some("mine".into()));
+    save_and_close(&app, cx);
+    fs::set_permissions(&path, original).unwrap();
+    fs::write(&path, "external").unwrap();
+    answer(cx, "Retry");
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+    assert_eq!(app.text(cx), "mine");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty && !s.tabs[0].saving && !s.native_dialog);
+        assert_eq!(s.tabs[0].doc.fingerprint, doc.fingerprint);
+        assert!(s.notice.as_ref().unwrap().contains("Save failed"));
+    });
+}
+
+#[gpui_kit::test]
+fn retry_of_failed_save_as_never_targets_the_source(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.txt");
+    fs::write(&path, "original").unwrap();
+    let copy = dir.path().join("new.txt");
+    let original = read_only(&copy);
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "en-US".into(),
+            ..Default::default()
+        },
+        storage::read(&path).unwrap().0,
+        Some("new".into()),
+    );
+    app.shortcut(cx, "shift-s");
+    cx.simulate_new_path_selection(|_| Some(copy.clone()));
+    cx.run_until_parked();
+    assert!(cx.pending_prompt().unwrap().1.contains("new.txt"));
+    fs::set_permissions(&copy, original).unwrap();
+    fs::remove_file(&copy).unwrap();
+    answer(cx, "Retry");
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(fs::read(&copy).unwrap(), b"new");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].doc.path, Some(copy.canonicalize().unwrap()));
+        assert!(s.pending_save.is_none() && !s.tabs[0].dirty);
+    });
+}
+
+#[gpui_kit::test]
+fn stale_retry_cannot_close_or_save_new_input(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.txt");
+    let original = read_only(&path);
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, Some("draft".into()));
+    save_and_close(&app, cx);
+    app.input(cx, "later ");
+    fs::set_permissions(&path, original).unwrap();
+    answer(cx, "Retry");
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+    assert_eq!(app.text(cx), "later draft");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty && !s.tabs[0].saving && !s.native_dialog);
+    });
+}
+
+#[gpui_kit::test]
+fn save_all_stops_on_keep_and_resumes_after_successful_retry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first.txt");
+    let original = read_only(&path);
+    let later = dir.path().join("later.txt");
+    fs::write(&later, "later").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, Some("first".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "zh-CN".into();
+            s.append(
+                storage::read(&later).unwrap().0,
+                "second".into(),
+                true,
+                None,
+                w,
+                cx,
+            );
+            s.activate(1, w, cx);
+            s.save_all(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    answer(cx, "继续编辑");
+    assert_eq!(fs::read(&later).unwrap(), b"later");
+    assert_eq!(app.text(cx), "first");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.tabs.iter().all(|t| t.dirty && !t.saving));
+            s.save_all(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fs::set_permissions(&path, original).unwrap();
+    answer(cx, "重试");
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    assert_eq!(fs::read(&later).unwrap(), b"second");
+    cx.update(|cx| assert!(app.view.read(cx).tabs.iter().all(|t| !t.dirty && !t.saving)));
+}
+
+#[gpui_kit::test]
+fn untitled_draft_survives_a_blocked_destination_and_ime_during_retry(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.txt");
+    let original = read_only(&path);
+    let app = Fixture::new(cx, "draft");
+    save_and_close(&app, cx);
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    fs::set_permissions(&path, original).unwrap();
+    fs::remove_file(&path).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let editor = app.view.read(cx).tabs[0].editor.clone();
+        editor.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+        });
+    })
+    .unwrap();
+    answer(cx, "Retry");
+    assert!(!path.exists());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.composing(cx) && !s.native_dialog && s.pending_save.is_none());
+        let editor = s.tabs[0].editor.clone();
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "中", w, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.flush(cx));
+            let saved = s.store.load().unwrap();
+            assert!(saved.tabs[0].doc.path.is_none());
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("中draft"));
+        });
+    });
+}
