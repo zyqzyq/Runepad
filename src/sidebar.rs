@@ -106,6 +106,7 @@ impl Workspace {
                     && this.tree.root_request == request
                 {
                     this.layout.collapsed = false;
+                    this.focus_mode = false;
                     this.load_dir(folder.path().to_owned(), true, cx);
                 }
             },
@@ -387,7 +388,7 @@ impl Workspace {
                 .h(px(39.))
                 .pl_3()
                 .pr_2()
-                .gap_1()
+                .gap_2()
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(palette.rule)
@@ -456,6 +457,13 @@ impl Workspace {
                                         .id(SharedString::from(format!("entry:{}", path.display())))
                                         .role(Role::TreeItem)
                                         .aria_label(entry.name.clone())
+                                        .tooltip({
+                                            let path = path.clone();
+                                            move |w, cx| {
+                                                Tooltip::new(menus::display_path(&path))
+                                                    .build(w, cx)
+                                            }
+                                        })
                                         .aria_selected(selected)
                                         .aria_level(*depth + 1)
                                         .when(dir, |el| el.aria_expanded(is_open))
@@ -464,16 +472,14 @@ impl Workspace {
                                         .focus_visible(move |s| s.bg(palette.selected))
                                         .w_full()
                                         .h(px(30.))
-                                        .border_l_2()
-                                        .border_color(gpui_kit::transparent_black())
-                                        .pl(px(10. + *depth as f32 * 14.))
+                                        .rounded(px(6.))
+                                        .pl(px(6. + *depth as f32 * 14.))
                                         .pr_2()
                                         .gap_1p5()
                                         .cursor_pointer()
                                         .when(selected, |el| {
                                             el.bg(palette.selected)
                                                 .text_color(palette.accent)
-                                                .border_color(palette.accent)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                         })
                                         .when(!selected, |el| {
@@ -510,8 +516,8 @@ impl Workspace {
                     .unwrap_or_default()
                 })
                 .flex_1()
-                .mt_1()
-                .w_full(),
+                .mt_1p5()
+                .mx_1p5(),
             )
             .child(handle)
     }

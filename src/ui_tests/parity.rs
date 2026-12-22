@@ -71,8 +71,146 @@ fn status_counts_utf16_columns_from_the_current_line(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+    cx.update(|cx| assert_eq!(app.view.read(cx).snapshot(cx).tabs[0].position, (1, 2)));
     app.input(cx, "!");
     assert_eq!(app.text(cx), "🙂\n中🙂!文");
+}
+
+#[gpui_kit::test]
+fn selection_count_uses_characters_and_not_utf16_or_bytes(cx: &mut TestAppContext) {
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "en-US".into(),
+            collapsed: true,
+            ..Default::default()
+        },
+        Document::default(),
+        Some("中🙂\nX".into()),
+    );
+    cx.simulate_window_resize(
+        app.window.into(),
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(540.)),
+    );
+    app.render(cx);
+    app.shortcut(cx, "a");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("document-count").label(), Some("4 selected"));
+    })
+    .unwrap();
+    app.key(cx, "escape");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert!(
+            w.find("document-count")
+                .label()
+                .unwrap()
+                .ends_with("4 chars")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn equal_byte_selections_with_the_same_caret_refresh_the_character_count(cx: &mut TestAppContext) {
+    let app = Fixture::restore(
+        cx,
+        Layout {
+            locale: "en-US".into(),
+            collapsed: true,
+            ..Default::default()
+        },
+        Document::default(),
+        Some("abc中".into()),
+    );
+    cx.simulate_window_resize(
+        app.window.into(),
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(540.)),
+    );
+    app.render(cx);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _watch = cx.update(|cx| {
+        let notified = notified.clone();
+        cx.observe(&app.view, move |_, _| notified.set(true))
+    });
+    for (range, reverse, label) in [(0..3, false, "3 selected"), (3..6, true, "1 selected")] {
+        notified.set(false);
+        cx.update(|cx| {
+            let editor = app.view.read(cx).tabs[0].editor.clone();
+            editor.update(cx, |s, cx| {
+                s.set_selected_range_with_direction(range, reverse, cx)
+            });
+            assert_eq!(editor.read(cx).cursor(), 3);
+        });
+        cx.run_until_parked();
+        assert!(notified.get());
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, _| {
+            assert_eq!(w.find("document-count").label(), Some(label));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn focus_mode_keeps_input_in_the_find_field(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "document");
+    app.shortcut(cx, "f");
+    app.key(cx, "f11");
+    app.input(cx, "foo");
+    app.key(cx, "f11");
+    app.input(cx, "bar");
+    assert_eq!(app.text(cx), "document");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("rx-query").value(), Some("foobar"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn focus_mode_is_transient_and_preserves_drafts_and_undo(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let saved = cx.update(|cx| app.view.read(cx).layout.collapsed);
+    app.key(cx, "f11");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(w.try_find("leave-focus").is_some());
+        assert!(w.try_find("add").is_none());
+        assert_eq!(app.view.read(cx).snapshot(cx).layout.collapsed, saved);
+    })
+    .unwrap();
+    app.input(cx, "x");
+    app.shortcut(cx, "n");
+    app.input(cx, "other");
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "xdraft");
+    app.key(cx, "f11");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "draft");
+    cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.layout.collapsed, saved);
+        assert!(!view.focus_mode);
+        assert_eq!(view.tabs[1].editor.read(cx).value().as_str(), "other");
+    });
+}
+
+#[gpui_kit::test]
+fn close_saved_skips_scratch_missing_and_saving(cx: &mut TestAppContext) {
+    let app = Fixture::with_tab(cx, Document::default(), None);
+    cx.update(|cx| {
+        app.view.update(cx, |s, _| {
+            let t = &mut s.tabs[0];
+            assert!(!t.can_close_saved());
+            t.doc.path = Some("missing.txt".into());
+            assert!(t.placeholder() && !t.can_close_saved());
+            t.doc.fingerprint = Some("verified".into());
+            assert!(t.can_close_saved());
+            t.saving = true;
+            assert!(!t.can_close_saved());
+            t.saving = false;
+            t.dirty = true;
+            assert!(!t.can_close_saved());
+        })
+    });
 }
 
 #[gpui_kit::test]

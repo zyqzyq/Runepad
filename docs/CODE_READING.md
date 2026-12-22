@@ -22,7 +22,7 @@
 - [legacy.rs](../src/legacy.rs) 的 `import` 先备份旧版文件，`OldSession::convert` 转换旧标签。只有预览时无法恢复草稿。`storage::legacy_fingerprint` 校验旧 SHA-256，确认原始字节后才建立新的 BLAKE3 指纹。
 - [local_storage.rs](../src/local_storage.rs) 处理旧设置与最近文件，优先读取导出数据，也能处理受支持的旧 WebView 存储副本。平台格式与路径见[迁移指南](MIGRATION.md)。
 
-随后 `launch` 初始化 Kit、菜单和按键，创建窗口。`Workspace::new` 注册退出、外观和窗口边界回调，再进入 [files.rs](../src/files.rs) 的 `startup`。`Loaded::restore` 优先使用草稿。没有草稿时尝试读盘，无法读取时保留可重试的路径并取消原路径覆盖凭据。
+随后 `launch` 调用 [files.rs](../src/files.rs) 的 `Startup::prepare`，在后台准备文档，同时初始化 Kit、菜单和按键，创建窗口。`Workspace::new` 注册退出、外观和窗口边界回调，再通过 `startup` 接收准备好的文档。`Loaded::restore` 优先使用草稿。没有草稿时尝试读盘，无法读取时保留可重试的路径并取消原路径覆盖凭据。
 
 ## 2. 输入一个字符，哪些状态会变
 
@@ -31,8 +31,11 @@
 - `InputEditsEvent` 把局部修改交给 [word_count.rs](../src/word_count.rs) 的 `Counter::record`。操作过多或改动过大时，`count_words` 延迟到后台统计。普通光标移动不扫描全文。
 - `InputEvent::Change` 标记未保存并递增修订号，按扩展名与 UTF-8 长度重查语言模式，安排统计和会话检查点。撤销后若内容回到保存基线，后台相等性检查会在修订号仍匹配时清除修改标记。
 - 编辑器的观察回调只在活动标签的光标或查找状态改变时要求外层刷新。排查滚动卡顿时，先检查新增观察逻辑是否导致文件树、标签栏随每帧重建。
+- [标签栏](../src/ui/tabs.rs)为所有文档保留稳定宽度的布局位置。正文编辑时，超过六个标签就按实际滚动范围构建可见控件。键盘遍历、拖动或启用辅助功能时提供完整列表。文档 ID 用于匹配点击和关闭事件，`header_focus` 用于将键盘焦点所在的标签或关闭按钮滚入视野。
 
 查找界面从 [ui.rs](../src/ui.rs) 的 `render` 和 `bind` 进入。[menus.rs](../src/menus.rs) 组织菜单与注释命令。[search.rs](../src/search.rs) 在后台使用[同一匹配器](../src/search/engine.rs)执行普通和正则查找，返回时复核面板身份、查询、替换内容、标签、修订号、选区与输入法状态。[预览](../src/search/preview.rs)只更新标记。[编辑快捷键](../src/search/keys.rs)集中管理选区和编辑命令。
+
+多文档切换从 [navigator.rs](../src/navigator.rs) 的 `show_navigator` 进入。浮层只保存输入状态和标签 ID，文件异步打开、关闭或改名时刷新列表。键盘事件使用独立的 `RunepadNavigator` 上下文。若发现筛选内容进入正文，优先排查 `activate` 和查找完成回调中的焦点转移。专注模式属于 `Workspace` 的临时显示状态，恢复会话时沿用已保存的常规布局。
 
 ## 3. 保存后，怎样知道磁盘上是哪一版
 

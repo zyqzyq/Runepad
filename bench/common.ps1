@@ -1,4 +1,53 @@
 # Process tree and GPU counters for isolated desktop runs.
+
+# .NET can pick a titleless helper window when the test runs on an
+# inactive desktop. Close only the unique GPUI window of our own child.
+function Close-BenchWindow([Diagnostics.Process]$Child) {
+    $Child.Refresh()
+    if ($Child.HasExited) { return $true }
+    if ($Child.MainWindowTitle.EndsWith('Runepad', [StringComparison]::Ordinal)) {
+        return $Child.CloseMainWindow()
+    }
+    if (!('RunepadBenchWindow' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class RunepadBenchWindow {
+    delegate bool Visit(IntPtr hwnd, IntPtr data);
+    [DllImport("user32")] static extern bool EnumThreadWindows(int thread, Visit visit, IntPtr data);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
+    [DllImport("user32")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+
+    public static bool Close(Process child) {
+        IntPtr target = IntPtr.Zero;
+        int count = 0;
+        Visit visit = (hwnd, _) => {
+            var name = new StringBuilder(64);
+            GetWindowThreadProcessId(hwnd, out int pid);
+            if (pid == child.Id && GetClassName(hwnd, name, name.Capacity) > 0
+                && name.ToString() == "Zed::Window") {
+                count++;
+                target = hwnd;
+            }
+            return true;
+        };
+        foreach (ProcessThread thread in child.Threads)
+            EnumThreadWindows(thread.Id, visit, IntPtr.Zero);
+        if (count != 1 || child.HasExited || !IsWindowEnabled(target)) return false;
+        GetWindowThreadProcessId(target, out int owner);
+        const uint WM_CLOSE = 0x0010;
+        return owner == child.Id && PostMessageW(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
+    }
+    return [RunepadBenchWindow]::Close($Child)
+}
+
 function Get-BenchTree([Diagnostics.Process]$Root) {
     $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate, Name
     $own = $all | Where-Object ProcessId -eq $Root.Id

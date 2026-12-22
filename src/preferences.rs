@@ -280,10 +280,27 @@ impl Workspace {
     }
 
     pub(super) fn remember(&mut self, p: &Path, cx: &App) {
-        let key = session::recent_key(p);
-        self.layout.recent.retain(|v| session::recent_key(v) != key);
-        self.layout.recent.insert(0, p.to_owned());
-        self.layout.recent.truncate(session::RECENT_LIMIT);
+        self.remember_batch(vec![p.to_owned()], cx);
+    }
+
+    // One native menu update per completed open request. Traverse from
+    // the end so A, B, A still makes A most recent, just like opening those files individually.
+    pub(super) fn remember_batch(&mut self, opened: Vec<PathBuf>, cx: &App) {
+        if opened.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(session::RECENT_LIMIT);
+        let recent = opened
+            .into_iter()
+            .rev()
+            .chain(self.layout.recent.iter().cloned())
+            .filter(|path| seen.insert(session::recent_key(path)))
+            .take(session::RECENT_LIMIT)
+            .collect::<Vec<_>>();
+        if recent == self.layout.recent {
+            return;
+        }
+        self.layout.recent = recent;
         menus::native(&self.layout, cx);
     }
 
@@ -427,8 +444,8 @@ impl Workspace {
             theme.style.editor_background = Some(p.paper);
             theme.style.editor_foreground = Some(p.ink);
             theme.style.editor_gutter_background = Some(p.paper);
-            theme.style.editor_active_line = Some(c(0xf0f8fa, 0x202f40));
-            theme.style.editor_line_number = Some(c(0x667e92, 0x8196ac));
+            theme.style.editor_active_line = Some(c(0xf1f8f7, 0x232f36));
+            theme.style.editor_line_number = Some(c(0x66798c, 0x8999af));
             theme.style.editor_active_line_number = Some(p.accent);
             let syntax = &mut theme.style.syntax;
             for (slot, color) in [

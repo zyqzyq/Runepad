@@ -32,6 +32,10 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 用 `cargo test --release --locked --features ui-tests -- deferred_ ui_tests::parity keyboard_finds whole_word dollar_is js_enter jsx_ retry_recovers` 复核按需恢复、指定编码与监听并发、菜单、目录、隐藏检查点、全字替换、JSX 和旧版偏好补导。
 
+用 `cargo test --release --locked --features ui-tests -- many_tabs long_duplicate_tabs tab_arrows opening_many_files startup_rechecks save_as_longer_name equal_byte_selections` 复测 32 个标签的滚动、按键、关闭、缩放、另存改名、最近文件排序、选区字符计数与监听注册空档。测试窗口在内存中运行。标签宽度检查使用 400、640、900、1080 逻辑像素并展开侧栏。
+
+用 `cargo test --release --locked --features bench,ui-tests profile_tab_workloads -- --nocapture` 单独测量读取、保留路径校验、整批接收和切换到测试帧完成的用时。每批 32 个 16 KiB 文件，测 7 批，切换统计排除首批。每批轮换普通编辑和键盘焦点遍历的测试顺序。每种模式先切换一圈预热，再测一圈，两种布局各保留 192 次。整批接收已包含路径校验，两者不可相加。测试帧没有系统合成与真实按键延迟。仅与同一环境下的相同诊断比较，真实进程另用下文的配对基准。
+
 ## 普通 Release 的真实窗口
 
 在干净的 PowerShell 7.2+ 终端运行。以下示例显式指定输出目录。所有验证文件位于临时目录，运行结束后保留证据。
@@ -91,6 +95,7 @@ python ./bench/summarize.py $runs --json "$work/measurements.json"
 ```
 
 - [smoke.ps1](../bench/smoke.ps1)检查组合串、阻止组合期间关窗和新建、中文与 emoji 提交、后台草稿、切换、撤销、重做、替换、双脏稿、检查点、回读和折叠。输入来自 GPUI 文本接口，候选窗口定位需另测。
+- 在非活动 Windows 桌面，系统可能为进程选中辅助窗口。`mainWindowMs` 记录系统首次返回非零窗口句柄的时间。编辑器就绪与切换计时来自进程内插桩。冒烟和基准脚本退出时先核对窗口标题，匹配时通过系统请求正常关闭。若不匹配，按测试子进程的线程和 GPUI 窗口类定位，仅向唯一匹配且可用的窗口发出关闭请求。改变 GPUI 版本后若窗口类有变化，请复核 [common.ps1](../bench/common.ps1)。
 - [run.ps1](../bench/run.ps1)默认覆盖空白、1 / 5 / 10 MiB、32 个文件与恢复 32 个标签。可用 `-Cases 'blank,10'` 做短测。指定 `restore32` 会自动加入前置打开。每次指定尚不存在的 `-Out`。样本中的 32 个文件大小相同。每次切换都核对活动标签和正文长度，等待读取结束后才记录帧时间。`switchesNeedingExtraFrames` 表示首次帧回调时仍在等待的次数。
 - [verify-recovery.ps1](../bench/verify-recovery.ps1)要求前三轮均包含 10 MiB 场景。逐字节检查初始文件和追加 21 个字符的草稿，将第一轮会话复制到新目录后用**普通版**重启，核对标题、正常关闭、草稿和原始文件。相同检查点允许跳过重写，`sessionRewrittenOnClose` 仅供诊断。
 - [summarize.py](../bench/summarize.py)从每轮的 `sample.json` 和 `app.json` 读取限定字段。核对预期轮数、有效轮数、焦点、稳定进程树、滚动位移和各指标样本数。超时、崩溃或缺报告应另外登记。原始文件含本机路径、进程标识和草稿，仅分享复核过的汇总。

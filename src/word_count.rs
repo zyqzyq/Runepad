@@ -1,6 +1,7 @@
-//! Maintain whitespace-delimited word starts. Each edit can change the
-//! characters in its range and the first character immediately to its right.
+//! Count individual CJK letters and word starts in other scripts. Each
+//! contribution depends on at most the two preceding Unicode scalars.
 use gpui_kit::component::input::{InputEditsEvent, Rope};
+use unicode_normalization::char::is_combining_mark;
 
 #[derive(Default)]
 pub(super) struct Counter {
@@ -72,32 +73,78 @@ fn updated(
     count.checked_sub(removed)?.checked_add(added)
 }
 
-// Match JavaScript \s used by the previous editor, including U+FEFF
-// (zero width no-break space) and excluding U+0085 (next line).
-fn space(ch: char) -> bool {
-    ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace())
+#[derive(Default)]
+enum Tail {
+    #[default]
+    Break,
+    Word,
+    // A single connector following a letter or digit, as in don't or file_id.
+    Joined,
 }
 
-fn starts(chars: impl Iterator<Item = char>, mut prior_space: bool) -> usize {
-    chars
-        .filter(|&ch| {
-            let next = space(ch);
-            let start = prior_space && !next;
-            prior_space = next;
-            start
-        })
-        .count()
+impl Tail {
+    fn push(&mut self, ch: char) -> usize {
+        let mut start = false;
+        *self = match ch {
+            _ if ch.is_ascii_alphanumeric() => {
+                start = matches!(self, Self::Break);
+                Self::Word
+            }
+            '\'' | '_' | '’' if matches!(self, Self::Word) => Self::Joined,
+            // Fast paths for frequent separators and common CJK letters.
+            '\0'..='\x7f' | '。' | '、' | '！' | '？' | '，' | '：' | '；' => Self::Break,
+            '\u{4e00}'..='\u{9fff}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{30a1}'..='\u{30fa}'
+            | '\u{ac00}'..='\u{d7a3}' => {
+                start = true;
+                Self::Break
+            }
+            _ if is_combining_mark(ch) => match self {
+                Self::Word => Self::Joined,
+                _ => Self::Break,
+            },
+            _ if ch.is_alphanumeric() => {
+                // Other Han, kana, Bopomofo, Hangul. Checking alphanumeric
+                // first keeps punctuation within these blocks out of the count.
+                let single = matches!(ch as u32,
+                    0x1100..=0x11ff | 0x3005..=0x3007 | 0x3040..=0x31ff |
+                    0x3400..=0x4dbf | 0xa960..=0xa97f | 0xac00..=0xd7ff |
+                    0xf900..=0xfaff | 0xff66..=0xff9d | 0xffa0..=0xffdc |
+                    0x1aff0..=0x1b16f | 0x20000..=0x3347f
+                );
+                start = single || matches!(self, Self::Break);
+                if single { Self::Break } else { Self::Word }
+            }
+            _ => Self::Break,
+        };
+        usize::from(start)
+    }
 }
 
 fn measure(text: &Rope, start: usize, end: usize) -> Option<usize> {
     let changed = text.try_slice(start..end).ok()?;
-    let prior_space = text.chars_at(start).prev().is_none_or(space);
-    let right = text.chars_at(end).next();
-    Some(starts(changed.chars().chain(right), prior_space))
+    let mut left = text.chars_at(start);
+    let last = left.prev();
+    let mut tail = Tail::default();
+    // Reconstruct the incoming state. The first two following characters
+    // can also gain or lose a start when a connector touches this edit.
+    for ch in left.prev().into_iter().chain(last) {
+        tail.push(ch);
+    }
+    let right = text.chars_at(end).take(2);
+    Some(changed.chars().chain(right).map(|ch| tail.push(ch)).sum())
 }
 
 pub(super) fn full(text: &Rope) -> usize {
-    starts(text.chars(), true)
+    let mut tail = Tail::default();
+    let mut words = 0;
+    for chunk in text.chunks() {
+        for ch in chunk.chars() {
+            words += tail.push(ch);
+        }
+    }
+    words
 }
 
 #[cfg(test)]
@@ -105,15 +152,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_writing_counts_cjk_letters_and_other_words() {
+        for (text, expected) in [
+            ("", 0),
+            (" \t\n，。· — … ! ' _ 📝", 0),
+            ("今天用Runepad写Rust代码。", 8),
+            ("ＡＢ１２カナ・かな한글𠀀", 8),
+            ("café cafe\u{301}s don't I’ll snake_case 2026", 6),
+            ("abc,def\n123\t文言文", 6),
+            ("a__b 'test' c_字d", 6),
+        ] {
+            assert_eq!(full(&Rope::from(text)), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn incremental_results_match_full_scan_at_every_unicode_boundary() {
-        let text = "单词🌲abc  中\t \n二\u{a0}三\u{3000}四\u{feff}a\u{85}b";
+        let text = "单词🌲abc  中\t \n二\u{a0}三\u{3000}四\u{feff}a\u{85}b_c'de\u{301}f";
         let old = Rope::from(text);
         let count = full(&old);
-        assert_eq!(count, 6);
+        assert_eq!(count, 9);
         let boundaries = || text.char_indices().map(|(i, _)| i).chain([text.len()]);
         for start in boundaries() {
             for end in boundaries().filter(|&end| end >= start) {
-                for insert in ["", " ", "🚀", "\n中 文", "a\tb"] {
+                for insert in [
+                    "",
+                    " ",
+                    "🚀",
+                    "\n中 文",
+                    "a\tb",
+                    "'",
+                    "e\u{301}",
+                    "_x",
+                    "カ한",
+                ] {
                     let mut after = old.clone();
                     after.remove(start..end);
                     after.insert(start, insert);
@@ -127,10 +199,34 @@ mod tests {
                         start + insert.len(),
                         &mut budget,
                     );
-                    assert_eq!(n, Some(full(&after)));
+                    assert_eq!(n, Some(full(&after)), "{start}..{end} ⇐ {insert:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn long_words_and_cross_chunk_connectors_stay_local() {
+        let old = Rope::from("a".repeat(1024 * 1024));
+        let offset = old.chunks().next().unwrap().len();
+        let mut after = old.clone();
+        after.insert(offset, "中_");
+        assert_eq!(full(&old), 1);
+        assert_eq!(full(&after), 3);
+        let mut budget = "中_".len();
+        assert_eq!(
+            updated(
+                1,
+                &old,
+                &after,
+                offset,
+                offset,
+                offset + "中_".len(),
+                &mut budget
+            ),
+            Some(3)
+        );
+        assert_eq!(budget, 0);
     }
 
     #[test]

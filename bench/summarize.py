@@ -199,10 +199,11 @@ def markdown(groups, tails, samples):
     table(groups, "启动与恢复（毫秒）", {
         "有效轮次": lambda g: f"{g['valid']}/{g['rounds']}",
         "就绪时获焦轮次": lambda g: str(g["focused"]),
-        "检测到主窗口": "mainWindowMs", "编辑器就绪": "readyMs",
+        "首次检测到窗口": "mainWindowMs", "编辑器就绪": "readyMs",
         "首次写入完成": "firstEndMs", "首字符插入耗时": "firstMs",
     })
-    print("\n前三个时间点从启动进程前计时，主窗口句柄每 10 ms 轮询一次。首字符通过编辑器 API 插入，未覆盖真实按键或输入法延迟。")
+    print("\n前三个时间点从启动进程前计时。每 10 ms 轮询一次进程窗口句柄，首次检测到的可能是辅助窗口。"
+          "编辑器就绪时间由程序记录。首字符通过编辑器 API 插入，未覆盖真实按键或输入法延迟。")
     table(groups, "编辑与切换（同步耗时 / 到帧回调的耗时，毫秒）", {
         "插入": "editMs editFrameMs", "移动光标": "cursorMs cursorFrameMs",
         "翻页滚动": "scrollMs scrollFrameMs", "切换标签": "switchMs switchFrameMs",

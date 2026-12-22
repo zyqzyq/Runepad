@@ -100,10 +100,16 @@ enum Event {
     Warning(String),
 }
 
+pub(super) enum Probe {
+    Deferred,
+    AfterRegistration(async_channel::Receiver<()>),
+}
+
 async fn listen(
     dirs: async_channel::Receiver<HashSet<PathBuf>>,
     events: async_channel::Sender<Event>,
     overflow: Arc<AtomicBool>,
+    registered: async_channel::Sender<()>,
 ) -> Result<(), String> {
     let sender = events.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -118,6 +124,7 @@ async fn listen(
     })
     .map_err(|e| e.to_string())?;
     let mut active = HashSet::<PathBuf>::new();
+    let mut ready = Some(registered);
     while let Ok(mut next) = dirs.recv().await {
         while let Ok(newer) = dirs.try_recv() {
             next = newer;
@@ -138,6 +145,9 @@ async fn listen(
             } else {
                 active.insert(path);
             }
+        }
+        if let Some(tx) = ready.take() {
+            let _ = tx.try_send(());
         }
     }
     Ok(())
@@ -248,9 +258,11 @@ impl Workspace {
         let overflow = Arc::new(AtomicBool::new(false));
         self.watch.registrations = Some(tx);
         self.sync_watch();
+        let (registered, ready) = async_channel::bounded(1);
+        self.probe_tabs(Probe::AfterRegistration(ready), w, cx);
         let full = overflow.clone();
         cx.background_spawn(async move {
-            if let Err(e) = listen(rx, events.clone(), full).await {
+            if let Err(e) = listen(rx, events.clone(), full, registered).await {
                 let _ = events.send(Event::Warning(e)).await;
             }
         })
@@ -475,7 +487,7 @@ impl Workspace {
             .set_title("Runepad")
             .set_level(MessageLevel::Warning)
             .set_buttons(buttons)
-            .set_description(format!("{}\n{prompt}", tab.name()));
+            .set_description(format!("{}\n{prompt}", tab.display_location()));
         self.show_dialog(
             w,
             cx,
@@ -517,14 +529,25 @@ impl Workspace {
         );
     }
 
-    // Changes made while Runepad was closed cannot trigger a watcher event.
-    // Once the foreground is ready, check one reference at a time. Identical
-    // bytes need neither decoding nor a new editor buffer until activation.
-    pub(super) fn probe_deferred(&self, w: &mut Window, cx: &mut Cx) {
+    // A write between a startup read and registration has no watch event.
+    // Recheck those loaded files once after registration. Keep deferred
+    // references on their own schedule, even if the watcher is unavailable.
+    // Both passes are serial and skip decoding unchanged bytes.
+    pub(super) fn probe_tabs(&self, when: Probe, w: &mut Window, cx: &mut Cx) {
+        let deferred = matches!(when, Probe::Deferred);
         let ids: Vec<_> = self
             .tabs
             .iter()
-            .filter(|t| t.awaiting_restore())
+            .filter(|t| {
+                if deferred {
+                    t.awaiting_restore()
+                } else {
+                    !t.dirty
+                        && !t.placeholder()
+                        && t.doc.fingerprint.is_some()
+                        && t.doc.path.is_some()
+                }
+            })
             .map(|t| t.id)
             .collect();
         if ids.is_empty() {
@@ -532,14 +555,17 @@ impl Workspace {
         }
         let delay = cx.background_executor().timer(Duration::from_millis(350));
         cx.spawn_in(w, async move |weak, cx| {
+            if let Probe::AfterRegistration(ready) = when {
+                let _ = ready.recv().await;
+            }
             delay.await;
             for id in ids {
                 match weak.update_in(cx, |this, w, cx| {
                     let index = this
                         .tabs
                         .iter()
-                        .position(|t| t.id == id && t.awaiting_restore())?;
-                    if this.layout.active == index || this.watch.reading(id) {
+                        .position(|t| t.id == id && t.awaiting_restore() == deferred)?;
+                    if (deferred && this.layout.active == index) || this.watch.reading(id) {
                         return None;
                     }
                     this.read_task(index, false, None, w, cx)

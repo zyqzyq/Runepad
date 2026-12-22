@@ -67,6 +67,10 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn has_focus(&self, w: &Window, cx: &App) -> bool {
+        self.open && self.focus.contains_focused(w, cx)
+    }
+
     #[cfg(all(test, feature = "ui-tests"))]
     pub(crate) fn query_input(&self) -> Entity<InputState> {
         self.query.clone()
@@ -248,12 +252,8 @@ impl Workspace {
         if self.composing(cx) {
             return;
         }
-        let row = self.tabs[self.layout.active]
-            .editor
-            .read(cx)
-            .cursor_position()
-            .line
-            + 1;
+        let state = self.tabs[self.layout.active].editor.read(cx);
+        let row = state.text().offset_to_point(state.cursor()).row + 1;
         let input = cx.new(|cx| InputState::new(w, cx).default_value(row.to_string()));
         input.update(cx, |s, cx| {
             s.focus_handle(cx).focus(w, cx);
@@ -306,7 +306,11 @@ impl Workspace {
         tab.editor.update(cx, |s, cx| {
             s.set_selection_focus(None, cx);
             s.close_search(cx);
-            s.focus_handle(cx).focus(w, cx);
+            // A pending Select All Matches can finish while the user is
+            // filtering tabs. Its completion must never divert typing.
+            if self.navigator.is_none() {
+                s.focus_handle(cx).focus(w, cx);
+            }
         });
         cx.notify();
     }
@@ -577,11 +581,32 @@ impl Workspace {
             }));
         if let Some(line) = &panel.line {
             let label = self.tr("跳转到行", "Go to Line");
+            let lines = self.tabs[self.layout.active]
+                .editor
+                .read(cx)
+                .text()
+                .lines_len();
+            let help = self.tr(
+                "行号、相对行或百分比，例如 42、+3、50%。冒号后是从 0 开始的 UTF-16 列。",
+                "Line, offset or percentage, e.g. 42, +3 or 50%. After a colon, use a zero-based UTF-16 column.",
+            );
             return bar.child(
                 h_flex()
                     .gap_2()
                     .when(!compact, |el| el.child(label))
                     .child(field("goto-line", line, label, "hash"))
+                    .when(!compact, |row| {
+                        row.child(
+                            div()
+                                .id("line-count")
+                                .tooltip(move |w, cx| {
+                                    component::tooltip::Tooltip::new(help).build(w, cx)
+                                })
+                                .text_color(palette.sub)
+                                .text_size(px(12.))
+                                .child(format!("1 – {lines}")),
+                        )
+                    })
                     .child(
                         Button::new("go")
                             .tab_index(1)
@@ -770,7 +795,7 @@ fn line_offset(text: &Rope, cursor: usize, input: &str) -> Option<usize> {
     let input = input.trim();
     let percent = input.ends_with('%');
     let input = input.strip_suffix('%').unwrap_or(input);
-    let (number, column) = match input.split_once(':') {
+    let (number, column) = match input.split_once([':', '：']) {
         Some((n, c)) => (n, c.parse::<usize>().ok()?),
         None => (input, 0),
     };
@@ -802,6 +827,10 @@ mod tests {
     use super::{Rope, line_offset};
     #[test]
     fn jump_relative_percent_and_utf16() {
+        assert_eq!(
+            line_offset(&Rope::from("中🙂文"), 0, "1：3"),
+            Some("中🙂".len())
+        );
         let text = Rope::from("a\nb\n中🙂文\nd");
         assert_eq!(line_offset(&text, 2, "+1:3"), Some(11));
         assert_eq!(line_offset(&text, 4, "-2"), Some(0));

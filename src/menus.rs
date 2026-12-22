@@ -6,6 +6,7 @@ use component::{
 };
 
 use gpui_kit as gpui;
+use gpui_kit::prelude::FluentBuilder;
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = runepad, no_json)]
@@ -43,6 +44,7 @@ pub(super) fn native(layout: &Layout, cx: &App) {
         Menu::new(tr("文件", "File")).items([
             M::action(tr("新建", "New"), New),
             M::action(tr("打开…", "Open…"), Open),
+            M::action(tr("切换标签…", "Switch Tab…"), SwitchTab),
             M::submenu(Menu::new(tr("最近打开", "Open Recent")).items(recent)),
             M::action(tr("打开文件夹…", "Open Folder…"), Folder),
             M::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
@@ -65,6 +67,11 @@ pub(super) fn native(layout: &Layout, cx: &App) {
             M::action(tr("替换", "Replace"), input::Replace),
             M::action(tr("查找下一个", "Find Next"), FindNext),
             M::action(tr("查找上一个", "Find Previous"), FindPrevious),
+        ]),
+        Menu::new(tr("视图", "View")).items([
+            M::action(tr("专注模式", "Focus Mode"), FocusMode),
+            M::action(tr("资源管理器", "Explorer"), Sidebar),
+            M::action(tr("自动换行", "Word Wrap"), Wrap),
         ]),
     ]);
 }
@@ -132,6 +139,7 @@ impl Workspace {
                     let owner = weak.clone();
                     m.menu(tr("新建", "New"), Box::new(New))
                         .menu(tr("打开文件…", "Open…"), Box::new(Open))
+                        .menu(tr("切换标签…", "Switch Tab…"), Box::new(SwitchTab))
                         .submenu(
                             tr("最近打开", "Open Recent"),
                             w,
@@ -208,6 +216,7 @@ impl Workspace {
                         comment.is_none(),
                     ),
                 Panel::View => m
+                    .menu(tr("专注模式", "Focus Mode"), Box::new(FocusMode))
                     .menu_with_check(
                         tr("资源管理器", "Explorer"),
                         !layout.collapsed,
@@ -278,7 +287,27 @@ impl Workspace {
                     m
                 }
                 Panel::Tab(id) => {
-                    let mut m = m;
+                    let Ok(Some((at, len, saved, path))) = weak.read_with(cx, |s, _| {
+                        let at = s.tabs.iter().position(|t| t.id == id)?;
+                        Some((
+                            at,
+                            s.tabs.len(),
+                            s.tabs.iter().any(Tab::can_close_saved),
+                            s.tabs[at].doc.path.clone(),
+                        ))
+                    }) else {
+                        return m;
+                    };
+                    let mut m = m.when_some(path, |m, path| {
+                        m.item(Item::new(tr("复制文件路径", "Copy File Path")).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(display_path(
+                                    &path,
+                                )));
+                            },
+                        ))
+                        .separator()
+                    });
                     for (i, label) in [
                         tr("关闭当前标签", "Close Tab"),
                         tr("关闭左侧", "Close Left"),
@@ -293,26 +322,36 @@ impl Workspace {
                         if i == 1 {
                             m = m.separator()
                         }
-                        m = m.item(item(label, &weak, move |s, w, cx| {
-                            let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
-                                return;
-                            };
-                            let ids = s
-                                .tabs
-                                .iter()
-                                .enumerate()
-                                .filter(|(j, t)| match i {
-                                    0 => *j == idx,
-                                    1 => *j < idx,
-                                    2 => *j > idx,
-                                    3 => *j != idx,
-                                    4 => !t.dirty,
-                                    _ => true,
-                                })
-                                .map(|(_, t)| t.id)
-                                .collect();
-                            s.close_many(ids, w, cx)
-                        }));
+                        let disabled = match i {
+                            1 => at == 0,
+                            2 => at + 1 == len,
+                            3 => len == 1,
+                            4 => !saved,
+                            _ => false,
+                        };
+                        m = m.item(
+                            item(label, &weak, move |s, w, cx| {
+                                let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
+                                    return;
+                                };
+                                let ids = s
+                                    .tabs
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(j, t)| match i {
+                                        0 => *j == idx,
+                                        1 => *j < idx,
+                                        2 => *j > idx,
+                                        3 => *j != idx,
+                                        4 => t.can_close_saved(),
+                                        _ => true,
+                                    })
+                                    .map(|(_, t)| t.id)
+                                    .collect();
+                                s.close_many(ids, w, cx)
+                            })
+                            .disabled(disabled),
+                        );
                     }
                     m
                 }
@@ -356,6 +395,12 @@ impl Workspace {
 pub(super) enum CommentStyle {
     Line(&'static str),
     Block(&'static str, &'static str),
+}
+
+impl Tab {
+    pub(super) fn can_close_saved(&self) -> bool {
+        !self.dirty && !self.saving && self.doc.path.is_some() && self.doc.fingerprint.is_some()
+    }
 }
 
 fn comment_style(path: Option<&Path>, scratch: Option<&session::Scratch>) -> Option<CommentStyle> {

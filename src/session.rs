@@ -387,10 +387,20 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
     {
         return true;
     }
-    names
-        .iter()
-        .any(|n| storage::same_file(path, &home.join(n)))
-        || legacy.is_some_and(|source| source.reserved(path))
+    // On Windows same_file opens both paths. Pin the candidate once per
+    // check, keeping it alive while probing each current reserved identity.
+    // Never cache handles across checks: a checkpoint may replace a file.
+    #[cfg(windows)]
+    let candidate = same_file::Handle::from_path(path).ok();
+    names.iter().any(|name| {
+        let target = home.join(name);
+        #[cfg(windows)]
+        if let Some(source) = &candidate {
+            return path == target
+                || same_file::Handle::from_path(target).is_ok_and(|other| *source == other);
+        }
+        storage::same_file(path, &target)
+    }) || legacy.is_some_and(|source| source.reserved(path))
 }
 
 fn stage_backup(home: &Path, prefix: &str) -> Result<tempfile::TempDir, String> {
@@ -682,6 +692,16 @@ mod tests {
         store.commit(1, snap("secret")).unwrap();
         fs::hard_link(&store.file, &alias).unwrap();
         assert!(store.is_internal(&alias));
+        // Checkpoints rotate. A previous generation remains reserved only
+        // as long as a reserved name still refers to that identity.
+        store.commit(2, snap("second")).unwrap();
+        assert!(!store.is_internal(&alias));
+        let backup_alias = dir.path().join("backup-alias.txt");
+        fs::hard_link(home.join(PREVIOUS), &backup_alias).unwrap();
+        assert!(store.is_internal(&backup_alias));
+        store.commit(3, snap("third")).unwrap();
+        assert!(!store.is_internal(&alias));
+        assert!(!store.is_internal(&backup_alias));
         assert!(!store.is_internal(&home.join("notes.txt")));
         assert!(!store.is_internal(&dir.path().join("session.json")));
     }

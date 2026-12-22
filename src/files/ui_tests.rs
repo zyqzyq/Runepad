@@ -5,6 +5,110 @@ use std::fs;
 
 mod permissions;
 
+// Opt in with both bench and ui-tests. Compare the same host/build profile.
+// This isolates CPU and file-system work from compositor/frame scheduling.
+#[cfg(feature = "bench")]
+#[gpui_kit::test]
+fn profile_tab_workloads(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    use std::time::Instant;
+    fn summary(mut ms: Vec<f64>) -> (f64, f64) {
+        ms.sort_by(f64::total_cmp);
+        let median = (ms[(ms.len() - 1) / 2] + ms[ms.len() / 2]) / 2.;
+        (median, ms[(ms.len() * 95).div_ceil(100) - 1])
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let text = format!("{:<63}\n", "Runepad 0123456789 abcdef ").repeat(256);
+    let paths: Vec<_> = (1..=32)
+        .map(|n| {
+            let path = tmp.path().join(format!("tab-{n:02}.txt"));
+            fs::write(&path, &text).unwrap();
+            path
+        })
+        .collect();
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.simulate_window_resize(app.window.into(), size(px(800.), px(600.)));
+    let mut disk = vec![];
+    let mut identity = vec![];
+    let mut apply = vec![];
+    let mut frames = vec![];
+    let mut full_frames = vec![];
+    for run in 0..7 {
+        let t = Instant::now();
+        let batch = super::Opened::batch(paths.clone(), None);
+        disk.push(t.elapsed().as_secs_f64() * 1000.);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let t = Instant::now();
+                for opened in &batch {
+                    assert!(
+                        !s.store.is_internal(
+                            opened.result.as_ref().unwrap().doc.path.as_deref().unwrap()
+                        )
+                    );
+                }
+                identity.push(t.elapsed().as_secs_f64() * 1000.);
+                s.tabs.clear();
+                s.layout.active = 0;
+                s.layout.recent.clear();
+                let t = Instant::now();
+                s.accept_files(batch, w, cx);
+                apply.push(t.elapsed().as_secs_f64() * 1000.);
+                assert_eq!(s.tabs.len(), 32);
+                assert_eq!(s.layout.active, 31);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+        // Compare the visible strip and the complete keyboard traversal
+        // list on the same documents. Alternate order to balance warmup.
+        for full in [run % 2 == 0, run % 2 != 0] {
+            let toggle = if cfg!(target_os = "macos") {
+                "alt-shift-m"
+            } else {
+                "ctrl-m"
+            };
+            if cx.update(|cx| app.view.read(cx).tabs[0].commands.tab_moves_focus()) != full {
+                for _ in 0..32 {
+                    app.key(cx, toggle);
+                    app.key(cx, "ctrl-tab");
+                }
+            }
+            cx.update(|cx| {
+                app.view.update(cx, |s, _| {
+                    assert!(s.tabs.iter().all(|t| t.commands.tab_moves_focus() == full));
+                    assert_eq!(s.layout.active, 31);
+                    s.notice = None;
+                })
+            });
+            app.render(cx);
+            let samples = if full { &mut full_frames } else { &mut frames };
+            // Each batch creates fresh editor entities. Warm all 32 once
+            // in each mode, independent of the keys used to enter it.
+            for step in 0..64 {
+                let t = Instant::now();
+                cx.update_window(app.window.into(), |_, w, cx| {
+                    app.view.update(cx, |s, cx| s.step(true, w, cx));
+                })
+                .unwrap();
+                app.render(cx);
+                if run > 0 && step >= 32 {
+                    samples.push(t.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "tabs32 median/p95 ms: disk {:?}, identity alone {:?}, apply incl. identity {:?}, visible switch+frame {:?}, full switch+frame {:?}",
+        summary(disk),
+        summary(identity),
+        summary(apply),
+        summary(frames),
+        summary(full_frames)
+    );
+}
+
 fn inactive_file(doc: storage::Document) -> Snapshot<String> {
     Snapshot {
         version: 1,
@@ -29,6 +133,86 @@ fn inactive_file(doc: storage::Document) -> Snapshot<String> {
             },
         ],
     }
+}
+
+#[gpui_kit::test]
+fn opening_and_closing_under_a_live_tab_filter_never_redirects_typing(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agenda.txt");
+    fs::write(&path, "original").unwrap();
+    let app = Fixture::new(cx, "draft");
+    app.shortcut(cx, "p");
+    app.input(cx, "agen");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(vec![path], w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), "original");
+    app.input(cx, "da");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(w.find("tab-filter").value(), Some("agenda"));
+        let id = app.view.read(cx).tabs[1].id;
+        assert!(w.find(("pick-tab", id)).bounds().size.width > gpui_kit::px(0.));
+        app.view.update(cx, |s, cx| s.remove(1, w, cx));
+    })
+    .unwrap();
+    app.render(cx);
+    app.input(cx, ".txt");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("tab-filter").value(), Some("agenda.txt"));
+    })
+    .unwrap();
+    app.key(cx, "escape");
+    assert_eq!(app.text(cx), "draft");
+    app.input(cx, "!");
+    assert_eq!(app.text(cx), "!draft");
+}
+
+#[gpui_kit::test]
+fn startup_rechecks_after_watch_registration_and_preserves_typed_edits(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("startup.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, None);
+    let prepare = |cx: &mut TestAppContext| {
+        let (tx, rx) = async_channel::bounded(1);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.probe_tabs(crate::watch::Probe::AfterRegistration(rx), w, cx)
+            })
+        })
+        .unwrap();
+        tx
+    };
+    let ready = prepare(cx);
+    fs::write(&file, "newer").unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "original");
+    ready.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "newer");
+
+    let ready = prepare(cx);
+    app.input(cx, "my ");
+    // A vanished file must not discard the local text, even if its read
+    // was queued as a clean startup verification.
+    fs::remove_file(&file).unwrap();
+    ready.try_send(()).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "my newer");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty);
+        assert!(s.tabs[0].baseline.is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -105,6 +289,45 @@ fn activating_during_a_probe_loads_the_clean_body_once(cx: &mut TestAppContext) 
         let s = app.view.read(cx);
         assert_eq!(s.tabs[0].revision, 1);
         assert!(!s.watch.reading(s.tabs[0].id));
+    });
+}
+
+#[gpui_kit::test]
+fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..32)
+        .map(|n| {
+            let p = dir.path().join(format!("note-{n}.txt"));
+            fs::write(&p, format!("document {n}")).unwrap();
+            p.canonicalize().unwrap()
+        })
+        .collect();
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    let mut request = paths.clone();
+    request.extend([
+        paths[12].clone(),
+        dir.path().join("missing.txt"),
+        paths[30].clone(),
+        paths[12].clone(),
+    ]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(request, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.layout.active, 12);
+        assert_eq!(s.tabs.len(), 32);
+        assert!(
+            s.tabs
+                .iter()
+                .zip(&paths)
+                .all(|(t, p)| t.doc.path.as_ref() == Some(p))
+        );
+        let expected =
+            [12, 30, 31, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18].map(|i| paths[i].clone());
+        assert_eq!(s.layout.recent, expected);
     });
 }
 

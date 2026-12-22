@@ -206,21 +206,29 @@ impl Batch {
     }
 }
 
-impl Workspace {
-    pub(super) fn startup(
-        &mut self,
+pub(super) struct Startup {
+    active: usize,
+    restored: Vec<Restored>,
+    opened: Vec<Opened>,
+}
+
+impl Startup {
+    // Start the same bounded, ordered read as soon as the session has been
+    // accepted. Kit, fonts and the native window can initialise in parallel.
+    pub(super) fn prepare(
+        store: &Arc<Store>,
         tabs: Vec<Saved<String>>,
+        requested_active: usize,
         paths: Vec<PathBuf>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        let store = self.store.clone();
-        let active = if self.layout.active < tabs.len() {
-            self.layout.active
+        executor: &BackgroundExecutor,
+    ) -> Task<Self> {
+        let store = store.clone();
+        let active = if requested_active < tabs.len() {
+            requested_active
         } else {
             0
         };
-        let work = cx.background_spawn(async move {
+        executor.spawn(async move {
             let restored = tabs
                 .into_iter()
                 .enumerate()
@@ -233,10 +241,23 @@ impl Workspace {
                 })
                 .collect::<Vec<_>>();
             let opened = Opened::batch(paths, None);
-            (restored, opened)
-        });
+            Self {
+                active,
+                restored,
+                opened,
+            }
+        })
+    }
+}
+
+impl Workspace {
+    pub(super) fn startup(&mut self, work: Task<Startup>, w: &mut Window, cx: &mut Cx) {
         cx.spawn_in(w, async move |weak, cx| {
-            let (restored, opened) = work.await;
+            let Startup {
+                active,
+                restored,
+                opened,
+            } = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 let mut views = std::mem::take(&mut this.layout.views).into_iter();
                 for (i, res) in restored.into_iter().enumerate() {
@@ -297,7 +318,7 @@ impl Workspace {
                 if !cfg!(test) {
                     this.start_watch(w, cx);
                 }
-                this.probe_deferred(w, cx);
+                this.probe_tabs(watch::Probe::Deferred, w, cx);
                 for index in 0..this.tabs.len() {
                     let tab = &this.tabs[index];
                     if tab.dirty && tab.doc.path.is_some() && tab.doc.fingerprint.is_some() {
@@ -347,6 +368,7 @@ impl Workspace {
 
     fn accept_files(&mut self, batch: Vec<Opened>, w: &mut Window, cx: &mut Cx) {
         let mut active = None;
+        let mut recent = Vec::with_capacity(batch.len());
         for Opened { path, result } in batch {
             match result.and_then(|t| t.check_pending(self.pending_save.as_deref())) {
                 Ok(t) => {
@@ -366,7 +388,7 @@ impl Workspace {
                         continue;
                     }
                     if let Some(path) = &t.doc.path {
-                        self.remember(path, cx);
+                        recent.push(path.clone());
                     }
                     // Atomic saves replace one directory entry. A different
                     // hard link must keep its own name, even for identical bytes.
@@ -404,6 +426,7 @@ impl Workspace {
             }
         }
         if let Some(i) = active {
+            self.remember_batch(recent, cx);
             self.activate(i, w, cx);
             self.sync_watch();
         }
@@ -611,8 +634,16 @@ impl Workspace {
             tab.revision += 1;
             self.count_words(id, w, cx);
         }
-        if renamed && index == self.layout.active {
-            self.refresh_preview(cx);
+        if renamed {
+            // A longer name (or a newly required parent hint on another
+            // tab) can push the active tab's close button out of view.
+            self.tab_scroll.scroll_to_item(self.layout.active);
+            if let Some(nav) = &mut self.navigator {
+                nav.refresh(&self.tabs);
+            }
+            if index == self.layout.active {
+                self.refresh_preview(cx);
+            }
         }
         if !settled || oversized {
             let mut notice = self.tabs[index].name();
@@ -1138,7 +1169,7 @@ impl Workspace {
                         .set_buttons(MessageButtons::YesNoCancel)
                         .set_description(format!(
                             "{}\n{}",
-                            tab.name(),
+                            tab.display_location(),
                             self.tr(
                                 "保存此文件的更改？选择“否”将放弃未保存内容。",
                                 "Save changes? Choosing No discards unsaved edits."

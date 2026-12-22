@@ -2,9 +2,9 @@
 
 面向日常写作、日志、配置和代码片段的轻量桌面文本编辑器。Runepad 使用 Rust、GPUI 和 GPUI Kit，可直接打开文件或一个文件夹。每个标签都有独立的编辑器、撤销记录和滚动位置。
 
-![Runepad 浅色模式](docs/screenshots/native-light.jpg)
+![Runepad 浅色模式](docs/screenshots/ux-audit/after-light.jpeg)
 
-[深色窗口](docs/screenshots/native-dark.jpg) · [查找与替换](docs/screenshots/native-find.jpg) · [旧版窗口](docs/gpui/tauri.jpg) · [实测与风险](docs/VALIDATION.md)
+[深色窗口](docs/screenshots/ux-audit/after-dark.jpeg) · [专注书写](docs/screenshots/ux-audit/after-focus.jpeg) · [标签切换](docs/screenshots/ux-audit/after-switcher.jpeg) · [查找与替换](docs/screenshots/ux-audit/after-find.jpeg) · [体验审计与对照](docs/UX-AUDIT.md) · [旧版窗口](docs/gpui/tauri.jpg) · [实测与风险](docs/VALIDATION.md)
 
 ## 运行
 
@@ -22,6 +22,7 @@ cargo run --release --locked -- README.md CHANGELOG.md
 ## 常用操作
 
 - 用 Ctrl+O 打开文件，Ctrl+Shift+O 打开目录，Ctrl+B 切换文件树。拖动标签排序，右键批量关闭。
+- 用 Ctrl+P 按文件名或路径切换已打开的标签。F11 暂时收起工具栏和侧栏，便于专注写作。
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。
 - Ctrl+S 保存，Ctrl+Shift+S 另存，Ctrl+Alt+S 全部保存。关闭一个有改动的标签会询问如何处理。退出窗口会写入恢复会话，原文件保持上次手动保存的状态。
 - 文件只读、没有写入权限或文件被占用时，可[另存为、重试或继续编辑](docs/UI.md#无法保存文件)。Microsoft Store 版、GitHub 安装版和便携版都使用当前进程的权限保存。

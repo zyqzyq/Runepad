@@ -279,6 +279,10 @@ pub(crate) struct Commands {
 }
 
 impl Commands {
+    pub(crate) fn tab_moves_focus(&self) -> bool {
+        self.tab_focus
+    }
+
     pub(crate) fn new(editor: &EditorState) -> Self {
         let mut commands = Self::default();
         commands.observe(0, editor);

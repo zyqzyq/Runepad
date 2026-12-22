@@ -1,6 +1,7 @@
 #requires -Version 7.2
 param([Parameter(Mandatory)][string]$Gpui)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $exe = (Resolve-Path -LiteralPath $Gpui).Path
 if (![Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe)).Contains('RUNEPAD_GPUI_SMOKE')) {
     throw 'Requires an isolated build with --features bench.'
@@ -29,7 +30,7 @@ try {
 } finally {
     if (!$process.HasExited) {
         $process.Refresh()
-        if (!$process.CloseMainWindow() -or !$process.WaitForExit(10000)) { throw "Unable to close test process $($process.Id)" }
+        if (!(Close-BenchWindow $process) -or !$process.WaitForExit(10000)) { throw "Unable to close test process $($process.Id)" }
     }
     $code=$process.ExitCode
     $process.Dispose()

@@ -104,7 +104,7 @@ function Invoke-BenchRun([string]$App, [string]$Case, [int]$Round, [string]$Grou
         try {
             if (!$process.HasExited) {
                 $process.Refresh()
-                if (!$process.CloseMainWindow() -or !$process.WaitForExit(30000)) {
+                if (!(Close-BenchWindow $process) -or !$process.WaitForExit(30000)) {
                     throw "Window did not close. Process $($process.Id) left running. No files moved."
                 }
             }

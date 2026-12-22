@@ -6,6 +6,7 @@ mod instance;
 #[cfg(feature = "bench")]
 mod measure;
 mod menus;
+mod navigator;
 mod preferences;
 mod search;
 mod session;
@@ -62,6 +63,7 @@ struct DeferredView {
 
 struct Tab {
     id: usize,
+    header_focus: FocusHandle,
     scratch: Option<session::Scratch>,
     search: Option<search::Panel>,
     commands: search::Commands,
@@ -114,12 +116,27 @@ impl Tab {
             .or_else(|| self.scratch.as_ref().map(|m| m.name.clone()))
             .unwrap_or_default()
     }
+    fn display_location(&self) -> String {
+        self.doc
+            .path
+            .as_deref()
+            .map(menus::display_path)
+            .unwrap_or_else(|| self.name())
+    }
+
     fn saved(&self, cx: &App) -> Saved<Rope> {
         let editor = self.editor.read(cx);
         let position = self.pending_restore.as_ref().map_or_else(
             || {
-                let pos = editor.cursor_position();
-                (pos.line, pos.character)
+                // Session columns count Unicode scalars. Avoid scanning long
+                // line prefixes in the foreground on every checkpoint.
+                use component::input::RopeExt;
+                let text = editor.text();
+                let cursor = editor.cursor();
+                let row = text.offset_to_point(cursor).row;
+                let column = text.byte_to_char_idx(cursor)
+                    - text.byte_to_char_idx(text.line_start_offset(row));
+                (row as u32, column as u32)
             },
             |saved| saved.position,
         );
@@ -228,8 +245,11 @@ struct Workspace {
     _visibility: Subscription,
     tab_scroll: ScrollHandle,
     tab_area_width: Pixels,
+    tab_keyboard_focus: Option<WeakFocusHandle>,
     tab_arrows: (bool, bool),
     title_menu: Option<ui::TitleMenu>,
+    navigator: Option<navigator::Navigator>,
+    focus_mode: bool,
     notice: Option<String>,
     loading: bool,
     _appearance: Subscription,
@@ -238,8 +258,8 @@ struct Workspace {
 impl Workspace {
     fn new(
         store: Arc<Store>,
-        saved: Snapshot<String>,
-        paths: Vec<PathBuf>,
+        layout: Layout,
+        startup: Task<files::Startup>,
         instance: instance::Instance,
         urls: async_channel::Receiver<Vec<PathBuf>>,
         w: &mut Window,
@@ -276,8 +296,8 @@ impl Workspace {
             }
         })
         .detach();
-        let mut this = Self::empty(store, saved.layout, w, cx);
-        this.startup(saved.tabs, paths, w, cx);
+        let mut this = Self::empty(store, layout, w, cx);
+        this.startup(startup, w, cx);
         this
     }
 
@@ -332,8 +352,11 @@ impl Workspace {
             tree: Default::default(),
             tab_scroll: ScrollHandle::new(),
             tab_area_width: Pixels::ZERO,
+            tab_keyboard_focus: None,
             tab_arrows: (false, false),
             title_menu: None,
+            navigator: None,
+            focus_mode: false,
             loading: true,
             _appearance: appearance,
         };
@@ -460,7 +483,10 @@ impl Workspace {
                 }
                 let state = editor.read(cx);
                 tab.commands.observe(tab.revision, state);
-                let next = (state.cursor(), state.selected_range().len());
+                // Opposite selections around a caret can span the same
+                // number of bytes but a different number of characters.
+                let range = state.selected_range();
+                let next = (state.cursor(), range.start, range.end);
                 if last.replace(next) != Some(next) {
                     cx.notify();
                 }
@@ -472,6 +498,7 @@ impl Workspace {
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
             scratch,
+            header_focus: cx.focus_handle().tab_stop(true),
             search: None,
             commands: search::Commands::new(editor.read(cx)),
             baseline,
@@ -583,7 +610,11 @@ impl Workspace {
         let tab = &self.tabs[index];
         self.tab_scroll.scroll_to_item(index);
         self.prewrap_active(w, cx);
-        tab.editor.focus_handle(cx).focus(w, cx);
+        if let Some(nav) = &mut self.navigator {
+            nav.activated_in_background(&self.tabs, w, cx);
+        } else {
+            tab.editor.focus_handle(cx).focus(w, cx);
+        }
         let id = tab.id;
         self.refresh_preview(cx);
         self.sync_title(w);
@@ -723,6 +754,9 @@ impl Workspace {
     }
 
     fn composing(&self, cx: &App) -> bool {
+        if self.navigator.as_ref().is_some_and(|n| n.composing(cx)) {
+            return true;
+        }
         self.tabs.iter().any(|t| {
             t.editor.read(cx).is_composing() || t.search.as_ref().is_some_and(|p| p.composing(cx))
         })
@@ -865,6 +899,13 @@ fn launch() -> Result<(), String> {
     };
     let (tx, urls) = async_channel::unbounded();
     let app = gpui_kit::application().with_assets(assets::AllAssets);
+    let startup = files::Startup::prepare(
+        &store,
+        saved.tabs,
+        saved.layout.active,
+        paths,
+        &app.background_executor(),
+    );
     app.on_open_urls(move |urls| {
         let paths = urls
             .into_iter()
@@ -907,7 +948,7 @@ fn launch() -> Result<(), String> {
             if let Some(id) = display_id {
                 preferences::restore_client(window_bounds, id, w, cx);
             }
-            cx.new(|cx| Workspace::new(store, saved, paths, instance, urls, w, cx))
+            cx.new(|cx| Workspace::new(store, saved.layout, startup, instance, urls, w, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(e) = window.await {

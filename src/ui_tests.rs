@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod parity;
 mod safety;
+mod tabs;
 
 pub(super) struct Fixture {
     pub(super) window: WindowHandle<Root>,
@@ -61,7 +62,15 @@ impl Fixture {
         let mut view = None;
         let window = cx.add_window(|w, cx| {
             let (_, urls) = async_channel::unbounded();
-            let workspace = cx.new(|cx| Workspace::new(store, saved, vec![], owner, urls, w, cx));
+            let startup = crate::files::Startup::prepare(
+                &store,
+                saved.tabs,
+                saved.layout.active,
+                vec![],
+                cx.background_executor(),
+            );
+            let workspace =
+                cx.new(|cx| Workspace::new(store, saved.layout, startup, owner, urls, w, cx));
             view = Some(workspace.clone());
             Root::new(workspace, w, cx)
         });
@@ -521,8 +530,10 @@ fn tab_arrows_follow_actual_overflow_and_scroll_direction(cx: &mut TestAppContex
         app.render(cx);
         cx.update_window(app.window.into(), |_, w, _| {
             (
-                w.try_find("previous").is_some(),
-                w.try_find("next").is_some(),
+                w.try_find("previous")
+                    .is_some_and(|el| el.disabled() != Some(true)),
+                w.try_find("next")
+                    .is_some_and(|el| el.disabled() != Some(true)),
             )
         })
         .unwrap()
