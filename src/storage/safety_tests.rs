@@ -1,5 +1,81 @@
 use super::*;
 
+#[test]
+fn only_an_in_place_save_can_replace_the_original_without_confirmation() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original");
+    fs::write(&path, b"before").unwrap();
+    let (doc, _) = read(&path).unwrap();
+    let source = doc.path.clone().unwrap();
+    let mut direct = SaveDestination::Original(source.clone());
+    assert!(!direct.select(&doc).unwrap().confirm);
+    let mut picked = SaveDestination::save_as(source);
+    assert!(picked.select(&doc).unwrap().inspect().unwrap().confirm);
+    // Retrying the same selection must not grant permission or adopt new bytes.
+    fs::write(&path, b"external").unwrap();
+    let retry = picked.select(&doc).unwrap();
+    assert!(retry.confirm);
+    assert!(matches!(retry.inspect(), Err(SaveError::Failed(_))));
+    let other = root.path().join("other");
+    fs::write(&other, b"before").unwrap();
+    assert!(direct.select(&read(&other).unwrap().0).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"external");
+}
+
+#[test]
+fn retry_rechecks_an_existing_copy_and_requires_fresh_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("copy");
+    fs::write(&path, b"first").unwrap();
+    let doc = Document::default();
+    let mut picked = SaveDestination::save_as(path.clone());
+    let target = picked.select(&doc).unwrap().inspect().unwrap();
+    assert!(target.confirm);
+    let permissions = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    let result = write(&doc, target, "draft");
+    fs::set_permissions(&path, permissions).unwrap();
+    assert!(matches!(result, Err(SaveError::PermissionDenied)));
+    fs::write(&path, b"second").unwrap();
+    let retry = picked.select(&doc).unwrap().inspect().unwrap();
+    assert!(retry.confirm);
+    fs::write(&path, b"third").unwrap();
+    assert!(write(&doc, retry, "draft").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"third");
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_rechecks_the_selected_symlink_even_if_its_old_target_is_still_writable() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("original");
+    let copy = root.path().join("copy");
+    let link = root.path().join("picked");
+    fs::write(&source, b"original").unwrap();
+    fs::write(&copy, b"copy").unwrap();
+    symlink(&copy, &link).unwrap();
+    let (doc, _) = read(&source).unwrap();
+    let mut picked = SaveDestination::save_as(link.clone());
+    assert_eq!(
+        picked.select(&doc).unwrap().path,
+        copy.canonicalize().unwrap()
+    );
+    fs::remove_file(&link).unwrap();
+    symlink(&source, &link).unwrap();
+    assert!(matches!(picked.select(&doc), Err(SaveError::Failed(_))));
+    // Only a fresh selection can ask to overwrite the resolved original.
+    let mut fresh = SaveDestination::save_as(link);
+    let target = fresh.select(&doc).unwrap();
+    assert!(target.confirm);
+    fs::write(&source, b"external").unwrap();
+    assert!(target.inspect().is_err());
+    assert_eq!(fs::read(&source).unwrap(), b"external");
+    assert_eq!(fs::read(&copy).unwrap(), b"copy");
+}
+
 #[cfg(any(unix, windows))]
 #[cfg_attr(
     windows,

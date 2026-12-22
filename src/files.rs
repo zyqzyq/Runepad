@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::SaveDestination;
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::collections::VecDeque;
 
@@ -56,7 +57,7 @@ impl Tab {
 impl Loaded {
     fn check_pending(self, pending: Option<&Path>) -> Result<Self, String> {
         if let (Some(path), Some(pending)) = (self.doc.path.as_deref(), pending)
-            && storage::same_file(path, pending)
+            && (storage::same_entry(path, pending) || storage::same_file(path, pending))
         {
             return Err("A save is in progress. Try again shortly.".into());
         }
@@ -183,7 +184,7 @@ enum Batch {
 struct SaveAttempt {
     id: usize,
     revision: u64,
-    path: PathBuf,
+    destination: SaveDestination,
     close: bool,
     batch: Option<Batch>,
 }
@@ -311,12 +312,11 @@ impl Workspace {
     }
 
     fn open_tab(&self, path: &Path) -> Option<usize> {
-        let key = session::recent_key(path);
         self.tabs.iter().position(|t| {
             t.doc
                 .path
                 .as_ref()
-                .is_some_and(|p| session::recent_key(p) == key)
+                .is_some_and(|p| storage::same_entry(p, path))
         })
     }
 
@@ -681,7 +681,7 @@ impl Workspace {
             .clone()
             .filter(|_| !save_as && tab.doc.fingerprint.is_some())
         {
-            self.write_to(index, path, close, batch, w, cx);
+            self.write_to(index, SaveDestination::Original(path), close, batch, w, cx);
         } else {
             self.pick_save_path(index, None, close, batch, w, cx);
         }
@@ -736,7 +736,7 @@ impl Workspace {
                 if let Some(path) = choice
                     && let Some(index) = this.dialog_tab(id, rev)
                 {
-                    this.write_to(index, path, close, batch, w, cx);
+                    this.write_to(index, SaveDestination::save_as(path), close, batch, w, cx);
                 }
             },
         );
@@ -751,7 +751,7 @@ impl Workspace {
     fn write_to(
         &mut self,
         index: usize,
-        path: PathBuf,
+        destination: SaveDestination,
         close: bool,
         batch: Option<Batch>,
         w: &mut Window,
@@ -762,11 +762,11 @@ impl Workspace {
         let mut attempt = SaveAttempt {
             id: tab.id,
             revision: tab.revision,
-            path,
+            destination,
             close,
             batch,
         };
-        let target = match storage::select(&doc, &attempt.path) {
+        let target = match attempt.destination.select(&doc) {
             Ok(t) => t,
             Err(e) => return self.save_failed(attempt, e, w, cx),
         };
@@ -780,13 +780,10 @@ impl Workspace {
                 cx,
             );
         }
-        let destination = session::recent_key(&target.path);
         if self.tabs.iter().any(|t| {
             t.id != tab.id
                 && t.doc.path.as_deref().is_some_and(|p| {
-                    // Missing paths have no file identity yet. Compare their
-                    // names using the same rules as opening an existing tab.
-                    session::recent_key(p) == destination
+                    storage::same_entry(p, &target.path)
                         || (doc.path.as_ref() != Some(&target.path)
                             && storage::same_file(p, &target.path))
                 })
@@ -801,7 +798,6 @@ impl Workspace {
             );
         }
         let store = self.store.clone();
-        attempt.path = target.path.clone();
         let approval = target.confirm.then(|| {
             AsyncMessageDialog::new()
                 .set_parent(w)
@@ -940,7 +936,7 @@ impl Workspace {
         let SaveAttempt {
             id,
             revision,
-            path,
+            destination,
             close,
             batch,
         } = attempt;
@@ -952,7 +948,10 @@ impl Workspace {
         if self.native_dialog || self.composing(cx) || self.dialog_tab(id, revision).is_none() {
             return self.warn(format!("{title} · {reason} {hint}"), cx);
         }
-        let detail = format!("{}\n\n{reason} {hint}", menus::display_path(&path));
+        let detail = format!(
+            "{}\n\n{reason} {hint}",
+            menus::display_path(destination.path())
+        );
         let answer = self.save_prompt(title, detail, w, cx);
         self.show_dialog(w, cx, answer, move |this, answer, w, cx| {
             let Some(index) = this.dialog_tab(id, revision) else {
@@ -960,11 +959,11 @@ impl Workspace {
             };
             match answer {
                 Some(SaveChoice::SaveAs) => {
-                    this.pick_save_path(index, Some(&path), close, batch, w, cx)
+                    this.pick_save_path(index, Some(destination.path()), close, batch, w, cx)
                 }
                 // Re-select, inspect and ask again before replacing any
                 // other file. The previous attempt grants no write access.
-                Some(SaveChoice::Retry) => this.write_to(index, path, close, batch, w, cx),
+                Some(SaveChoice::Retry) => this.write_to(index, destination, close, batch, w, cx),
                 Some(SaveChoice::KeepEditing) => this.activate(index, w, cx),
                 None => this.warn(format!("{title} · {reason} {hint}"), cx),
             }
@@ -1311,6 +1310,15 @@ mod tests {
                 .check_pending(None)
                 .is_ok()
         );
+        #[cfg(windows)]
+        {
+            // The name is still reserved if the file disappeared between
+            // the worker read and accepting its result on the UI thread.
+            let loaded = Loaded::from_disk(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            let pending = target.path.with_file_name("TARGET.txt");
+            assert!(loaded.check_pending(Some(&pending)).is_err());
+        }
     }
 
     #[test]
@@ -1349,10 +1357,8 @@ mod tests {
             &Store::open(dir.path()).unwrap(),
         );
         assert!(loaded.dirty && loaded.text.is_empty());
-        let target = storage::select(&loaded.doc, &file)
-            .unwrap()
-            .inspect()
-            .unwrap();
+        let mut destination = storage::SaveDestination::Original(file.canonicalize().unwrap());
+        let target = destination.select(&loaded.doc).unwrap().inspect().unwrap();
         assert!(storage::write(&loaded.doc, target, &loaded.text).is_err());
     }
 }

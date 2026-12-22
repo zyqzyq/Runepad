@@ -460,7 +460,8 @@ fn save_race_missing_windows_path_already_owned_by_another_tab(cx: &mut TestAppC
     let app = Fixture::with_snapshot(cx, inactive_file(original));
     cx.update_window(app.window.into(), |_, w, cx| {
         app.view.update(cx, |s, cx| {
-            s.write_to(1, dir.path().join("MISSING.txt"), false, None, w, cx);
+            let target = storage::SaveDestination::save_as(dir.path().join("MISSING.txt"));
+            s.write_to(1, target, false, None, w, cx);
         });
     })
     .unwrap();
@@ -471,6 +472,46 @@ fn save_race_missing_windows_path_already_owned_by_another_tab(cx: &mut TestAppC
         assert!(s.tabs[1].dirty && s.tabs[1].doc.path.is_none());
         assert!(s.notice.is_some());
     });
+}
+
+#[gpui_kit::test]
+fn save_race_missing_entry_behind_a_directory_alias_stays_reserved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir(&source).unwrap();
+    permissions::link_destination(dir.path());
+    let reserved = dir.path().join("destination").join("missing.txt");
+    let target = source.join(if cfg!(windows) {
+        "MISSING.txt"
+    } else {
+        "missing.txt"
+    });
+    let original = storage::Document {
+        path: Some(reserved.clone()),
+        ..Default::default()
+    };
+    let app = Fixture::with_snapshot(cx, inactive_file(original));
+    app.shortcut(cx, "shift-s");
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert!(!reserved.exists() && !target.exists());
+    assert_eq!(app.text(cx), "draft");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.open_tab(&target), Some(0));
+        assert_eq!(s.tabs[0].doc.path.as_ref(), Some(&reserved));
+        assert!(s.tabs[0].placeholder() && !s.tabs[0].dirty);
+        assert!(s.tabs[1].dirty && s.tabs[1].doc.path.is_none());
+        assert!(s.notice.is_some() && !s.native_dialog && s.pending_save.is_none());
+    });
+
+    // The same leaf in another directory is still a valid Save As target.
+    let separate = dir.path().join("missing.txt");
+    app.shortcut(cx, "shift-s");
+    cx.simulate_new_path_selection(|_| Some(separate.clone()));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&separate).unwrap(), b"draft");
+    assert!(!reserved.exists() && !target.exists());
 }
 
 #[gpui_kit::test]
@@ -627,7 +668,14 @@ fn save_as_over_limit_moves_the_write_baseline_to_the_new_name(cx: &mut TestAppC
     cx.update_window(app.window.into(), |_, w, cx| {
         app.view.update(cx, |s, cx| {
             s.convert_encoding("UTF-16 LE", w, cx);
-            s.write_to(0, copy.clone(), false, None, w, cx);
+            s.write_to(
+                0,
+                storage::SaveDestination::save_as(copy.clone()),
+                false,
+                None,
+                w,
+                cx,
+            );
         });
     })
     .unwrap();

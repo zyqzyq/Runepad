@@ -14,6 +14,7 @@ mod encoding;
 mod paths;
 pub use encoding::ENCODINGS;
 use encoding::encode_file_content as encode;
+pub(super) use paths::{path_key, same_entry};
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -275,37 +276,95 @@ pub struct Target {
     expected: Expected,
 }
 
-/// Reserve a new name immediately. Capture the bytes of a different, existing
-/// file on a worker *before* asking for the final overwrite confirmation.
+// A retry keeps the picker path as well as the first resolved destination.
+// Only an explicit in-place save may replace a file without a new prompt.
+pub enum SaveDestination {
+    Original(PathBuf),
+    SaveAs {
+        requested: PathBuf,
+        resolved: Option<PathBuf>,
+    },
+}
+
+impl SaveDestination {
+    pub fn save_as(requested: PathBuf) -> Self {
+        Self::SaveAs {
+            requested,
+            resolved: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Original(path)
+            | Self::SaveAs {
+                requested: path, ..
+            } => path,
+        }
+    }
+
+    pub fn select(&mut self, doc: &Document) -> Result<Target, SaveError> {
+        match self {
+            Self::Original(path) => {
+                if doc.path.as_ref() != Some(path)
+                    || paths::validate_path_for_write(path_str(path)?)? != *path
+                {
+                    return Err(SaveError::Failed(CONFLICT.into()));
+                }
+                Ok(Target {
+                    path: path.clone(),
+                    confirm: false,
+                    expected: original_bytes(doc)?,
+                })
+            }
+            Self::SaveAs {
+                requested,
+                resolved,
+            } => {
+                let target = select(doc, requested)?;
+                if resolved.get_or_insert_with(|| target.path.clone()) != &target.path {
+                    return Err(SaveError::Failed(CONFLICT.into()));
+                }
+                Ok(target)
+            }
+        }
+    }
+}
+
+fn original_bytes(doc: &Document) -> Result<Expected, SaveError> {
+    let hash = doc
+        .fingerprint
+        .clone()
+        .ok_or_else(|| SaveError::Failed(CONFLICT.into()))?;
+    Ok(Expected::Existing(hash, None))
+}
+
+/// A picker selection never inherits permission to replace the original.
+/// If it names the original, require both its saved bytes and confirmation.
 pub fn select(doc: &Document, target: &Path) -> Result<Target, SaveError> {
     let path = paths::validate_path_for_write(path_str(target)?)?;
     if doc.path.as_deref() == Some(target) && target != path {
         return Err(SaveError::Failed(CONFLICT.into())); // e.g. the original path became a symlink
     }
-    let original = doc.path.as_ref() == Some(&path);
-    let alias = !original && doc.path.as_deref().is_some_and(|p| same_file(p, &path));
+    let original = doc
+        .path
+        .as_deref()
+        .is_some_and(|p| same_entry(p, &path) || same_file(p, &path));
+    // An unverified restored path may itself be a link. Resolve it even if
+    // opening a handle to compare file identities failed.
     if !original
         && doc.fingerprint.is_none()
         && let Some(source) = doc.path.as_deref()
         && paths::validate_path_for_write(path_str(source)?).is_ok_and(|p| p == path)
     {
-        // Save As to a hard link or a previously missing legacy path must
-        // not sidestep the original's byte-level write permit.
         return Err(SaveError::Failed(CONFLICT.into()));
     }
-    // Replacing a verified hard link must use the original fingerprint, never
-    // a new permit derived from bytes written by another process.
-    let expected = if original || alias {
-        Expected::Existing(
-            doc.fingerprint
-                .clone()
-                .ok_or_else(|| SaveError::Failed(CONFLICT.into()))?,
-            None,
-        )
+    let expected = if original {
+        original_bytes(doc)?
     } else {
         Expected::Missing
     };
-    let confirm = !original && path.try_exists()?;
+    let confirm = original || path.try_exists()?;
     Ok(Target {
         path,
         confirm,
@@ -865,6 +924,8 @@ mod tests {
             ..Document::default()
         };
         assert!(select(&draft, &path).is_err());
+        #[cfg(windows)]
+        assert!(select(&draft, &dir.path().join("ORIGINAL.txt")).is_err());
         fs::write(&path, b"disk").unwrap();
         fs::hard_link(&path, &alias).unwrap();
         assert!(select(&draft, &path).is_err());

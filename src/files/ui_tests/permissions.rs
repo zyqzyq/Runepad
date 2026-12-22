@@ -1,6 +1,27 @@
 use super::*;
 use std::{path::Path, time::Duration};
 
+pub(super) fn link_destination(root: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("source"), root.join("destination")).unwrap();
+    // Junctions work without Developer Mode or symlink privileges. Both
+    // names are constants relative to this test's private working directory.
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("powershell.exe")
+            .current_dir(root)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path destination -Target (Get-Item source).FullName | Out-Null",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 fn read_only(path: &Path) -> fs::Permissions {
     fs::write(path, "before").unwrap();
     let original = fs::metadata(path).unwrap().permissions();
@@ -158,6 +179,53 @@ fn retry_of_failed_save_as_never_targets_the_source(cx: &mut TestAppContext) {
         let s = app.view.read(cx);
         assert_eq!(s.tabs[0].doc.path, Some(copy.canonicalize().unwrap()));
         assert!(s.pending_save.is_none() && !s.tabs[0].dirty);
+    });
+}
+
+#[gpui_kit::test]
+fn retry_rejects_a_save_as_directory_redirected_to_the_source(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let destination = dir.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let path = source.join("notes.txt");
+    let copy = destination.join("notes.txt");
+    fs::write(&path, "original").unwrap();
+    let permissions = read_only(&copy);
+    let doc = storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc.clone(), None);
+    app.input(cx, "my ");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "en-US".into();
+            s.save(0, true, true, w, cx);
+        });
+    })
+    .unwrap();
+    cx.simulate_new_path_selection(|_| Some(copy.clone()));
+    cx.run_until_parked();
+    assert!(cx.pending_prompt().unwrap().1.contains("read-only"));
+    fs::set_permissions(&copy, permissions).unwrap();
+    fs::remove_file(&copy).unwrap();
+    fs::remove_dir(&destination).unwrap();
+    link_destination(dir.path());
+    assert_eq!(copy.canonicalize().unwrap(), path.canonicalize().unwrap());
+    answer(cx, "Retry");
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(app.text(cx), "my original");
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.pending_save.is_none() && !s.native_dialog);
+            let tab = &s.tabs[0];
+            assert!(tab.dirty && !tab.saving);
+            assert_eq!(tab.baseline.as_ref().unwrap().to_string(), "original");
+            assert!(s.flush(cx));
+            let saved = s.store.load().unwrap();
+            assert_eq!(saved.tabs[0].doc.path, doc.path);
+            assert_eq!(saved.tabs[0].doc.fingerprint, doc.fingerprint);
+            assert_eq!(saved.tabs[0].draft.as_deref(), Some("my original"));
+        });
     });
 }
 

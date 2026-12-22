@@ -21,6 +21,7 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 - 会话测试覆盖旧版 v1/v2、有效空稿、重复路径、备份失败、写入乱序、损坏快照及恢复容量。Windows 和其他平台分别走 LevelDB、SQLite 夹具，需在对应系统各跑一次。
 - 文件测试覆盖 BOM、字节序、传统编码、混合换行、覆盖确认后再次修改、原文件消失及新目标意外出现。比较写出字节和原文件，不能只检查界面文本。 用 `cargo test --release --locked --features ui-tests -- storage::safety_tests ui_tests::safety save_race previous_checkpoint files::ui_tests::permissions forwarding_waits` 复测写入中断、短写后模拟磁盘满、目标替换、批量保存、关窗和恢复。具备创建符号链接权限的 Windows 环境可单独执行 `cargo test --release --locked -- --ignored restore_refuses_a_redirected_leaf`。
+- 用 `cargo test --release --locked --features ui-tests -- retry_rejects_a_save_as_directory save_race_missing` 复测另存为失败后目录改指原件，以及后台标签占用缺失文件名的情况。Windows 测试调用系统 Windows PowerShell 在临时目录内创建目录联接，无需开发者模式。Unix 使用目录符号链接，常规 Release 测试另有文件符号链接改指的用例。
 - 监听与转发测试使用真实临时目录。超时时记录文件系统类型、监控配额和测试输出。计词用增量结果与完整扫描交叉验证。
 
 本轮[平迁核对清单](GPUI-PARITY.md)将内存编辑器测试、真实系统 I/O、旧版合成样本和待做的实机验收分开记录。可用 `cargo test --release --locked --features ui-tests -- scratch_metadata undo_during_save regex_preview files::ui_tests::permissions` 复查草稿重排、保存时撤销、跨标签预览和权限不足时的选择、取消、重试及会话回读。

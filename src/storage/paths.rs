@@ -3,6 +3,51 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub fn path_key(path: &Path) -> String {
+    let name = path.to_string_lossy();
+    if cfg!(windows) {
+        let name = name.replace('/', "\\");
+        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}").to_lowercase();
+        }
+        return name.trim_start_matches(r"\\?\").to_lowercase();
+    }
+    name.into_owned()
+}
+
+/// Compare directory entries even before a file exists. Restored paths can
+/// use short names or directory aliases that the save picker has resolved.
+/// Keep distinct hard links separate and only probe parents for matching names.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    fn parts(path: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Some((parent, path.file_name()?))
+    }
+
+    let (Some((dir_a, name_a)), Some((dir_b, name_b))) = (parts(a), parts(b)) else {
+        return false;
+    };
+    // Whole-string lowercasing changes a word-final Σ to ς, although the
+    // Windows names ΟΣ and οσ can refer to the same entry.
+    let same_name = name_a == name_b
+        || (cfg!(windows)
+            && name_a
+                .to_string_lossy()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .eq(name_b
+                    .to_string_lossy()
+                    .chars()
+                    .flat_map(char::to_lowercase)));
+    same_name
+        && (dir_a == dir_b
+            || (cfg!(windows) && path_key(dir_a) == path_key(dir_b))
+            || super::same_file(dir_a, dir_b))
+}
+
 fn checked_input(path: &str) -> Result<&Path, String> {
     let path = Path::new(path);
     for component in path.components() {

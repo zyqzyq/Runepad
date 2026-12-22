@@ -1,4 +1,5 @@
 //! The writer serializes immutable snapshots, never live editor entities.
+pub(super) use crate::storage::path_key as recent_key;
 use crate::storage::{self, Document};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use std::{
@@ -191,18 +192,6 @@ impl Layout {
         });
         repaired
     }
-}
-
-pub fn recent_key(path: &Path) -> String {
-    let name = path.to_string_lossy();
-    if cfg!(windows) {
-        let name = name.replace('/', "\\");
-        if let Some(unc) = name.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{unc}").to_lowercase();
-        }
-        return name.trim_start_matches(r"\\?\").to_lowercase();
-    }
-    name.into_owned()
 }
 
 fn valid_font(name: &str) -> bool {

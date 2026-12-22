@@ -2,6 +2,16 @@ use super::*;
 use std::fs;
 use std::io::Write;
 
+#[cfg(windows)]
+#[test]
+fn missing_windows_entries_match_case_without_expanding_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str| dir.path().join(name);
+    assert!(same_entry(&entry("ΟΣ"), &entry("οσ")));
+    assert!(!same_entry(&entry("ΟΣ"), &entry("ος")));
+    assert!(!same_entry(&entry("Straße"), &entry("STRASSE")));
+}
+
 #[test]
 fn rejects_parent_traversal() {
     assert!(validate_user_path("../secret.txt").is_err());
