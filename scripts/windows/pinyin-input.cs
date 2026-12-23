@@ -62,19 +62,23 @@ public static class RunepadPinyin {
             return -1;
         return (int)(result.ToUInt64() & 1);
     }
-    static void Press(Process child, IntPtr h, ushort vk) {
+    static void Press(Process child, IntPtr h, ushort vk, bool ctrl = false) {
         if (!Focused(child,h)) throw new InvalidOperationException("Focus lost. Input stopped.");
         foreach (int modifier in new int[] {16,17,18,91,92})
             if (GetAsyncKeyState(modifier) < 0) throw new InvalidOperationException("Modifier held. Input stopped.");
-        var input = new Input[2];
-        for (int i=0;i<2;i++) {
+        var input = new Input[ctrl ? 4 : 2];
+        for (int i=0;i<input.Length;i++) {
             input[i].type = 1;
-            input[i].ev.key = new Key { vk = vk, flags = (uint)(i*2) };
+            input[i].ev.key = new Key {
+                vk = ctrl && (i == 0 || i == 3) ? (ushort)17 : vk,
+                flags = i < input.Length/2 ? 0u : 2u
+            };
         }
-        if (!Focused(child,h) || SendInput(2,input,Marshal.SizeOf<Input>()) != 2)
+        if (!Focused(child,h) || SendInput((uint)input.Length,input,Marshal.SizeOf<Input>()) != input.Length)
             throw new InvalidOperationException("Test input interrupted.");
         Thread.Sleep(85);
     }
+    public static void OpenSwitcher(Process child, IntPtr h) => Press(child,h,'P',true);
     public static void Type(Process child, IntPtr h, string keys) {
         foreach (char key in keys) {
             if (!((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || key == ' ' || key == 27 || key == 13))

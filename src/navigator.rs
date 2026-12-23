@@ -555,10 +555,11 @@ mod tests {
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests {
-    use crate::{Document, Layout, Saved, Snapshot, ui_tests::Fixture};
+    use crate::{Document, Layout, Saved, Snapshot, storage, ui_tests::Fixture};
     use gpui_kit::{
         AppContext, EntityInputHandler, Focusable, TestAppContext, px, size, test::TestWindowExt,
     };
+    use std::{fs, path::Path, time::Duration};
 
     #[gpui_kit::test]
     fn switcher_preserves_search_focus_and_edits(cx: &mut TestAppContext) {
@@ -684,5 +685,99 @@ mod ui_tests {
         app.key(cx, "escape");
         assert_eq!(app.text(cx), "unchanged");
         cx.update(|cx| assert!(app.view.read(cx).navigator.is_none()));
+    }
+
+    fn save_all_during_switcher_preedit(cx: &mut TestAppContext, dir: &Path) -> Fixture {
+        let first = dir.join("first.txt");
+        let next = dir.join("next.txt");
+        fs::write(&first, "before").unwrap();
+        fs::write(&next, "before").unwrap();
+        let app = Fixture::with_tab(cx, storage::read(&first).unwrap().0, Some("first".into()));
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.append(
+                    storage::read(&next).unwrap().0,
+                    "next".into(),
+                    true,
+                    None,
+                    w,
+                    cx,
+                );
+                s.append(Document::default(), "草稿".into(), true, None, w, cx);
+                s.save_all(w, cx);
+                assert!(s.tabs[0].saving);
+                s.show_navigator(w, cx);
+                let field = &s.navigator.as_ref().unwrap().input;
+                field.update(cx, |q, cx| {
+                    q.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx)
+                });
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&next).unwrap(), b"next");
+        app
+    }
+
+    #[gpui_kit::test]
+    fn switcher_preedit_preserves_save_all_and_draft_checkpoints(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = save_all_during_switcher_preedit(cx, dir.path());
+        let untitled = dir.path().join("new.txt");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                assert!(s.composing(cx) && !s.native_dialog && s.pending_save.is_none());
+                assert!(!s.flush(cx));
+                let saved = s.store.load().unwrap();
+                assert!(saved.tabs[..2].iter().all(|t| t.draft.is_none()));
+                assert_eq!(saved.tabs[2].draft.as_deref(), Some("草稿"));
+                let field = &s.navigator.as_ref().unwrap().input;
+                assert!(field.focus_handle(cx).is_focused(w));
+                assert_eq!(field.read(cx).value().as_ref(), "wen");
+                field.update(cx, |q, cx| q.replace_text_in_range(None, "文", w, cx));
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(app.view.read(cx).native_dialog));
+        cx.simulate_new_path_selection(|_| Some(untitled.clone()));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(untitled).unwrap(), "草稿");
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert!(s.tabs.iter().all(|t| !t.dirty && !t.saving));
+            assert_eq!(s.navigator.as_ref().unwrap().committed.as_ref(), "文");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn switcher_cancel_rechecks_the_queued_draft_before_save_as(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = save_all_during_switcher_preedit(cx, dir.path());
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                assert!(s.composing(cx) && !s.native_dialog && s.notice.is_none());
+                let field = &s.navigator.as_ref().unwrap().input;
+                field.update(cx, |q, cx| {
+                    q.replace_and_mark_text_in_range(None, "", None, w, cx)
+                });
+                s.dismiss_navigator(w, cx);
+                s.activate(2, w, cx);
+                s.tabs[2].editor.update(cx, |e, cx| e.insert("新", w, cx));
+            });
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "新草稿");
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert!(s.notice.is_some() && !s.native_dialog && s.pending_save.is_none());
+            assert!(s.tabs[2].dirty && !s.tabs[2].saving);
+        });
     }
 }

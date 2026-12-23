@@ -2,9 +2,21 @@
 
 根目录 `Cargo.toml` 提供主程序版本，`rust-toolchain.toml` 固定编译器。先执行 `cargo test --release --locked` 和 `cargo build --release --locked`。普通 Release 只需启动 `target/release/runepad.exe` 或 `target/release/runepad`。若指定 `CARGO_TARGET_DIR`，按设置替换目标目录。
 
-[桌面工作流](../.github/workflows/release.yml) 在拉取请求、主线推送、版本标签或手动触发时分别构建 Windows x64、Ubuntu 22.04 x64、macOS Apple Silicon 和 Intel，上传限期审核工件。构建任务只读仓库。手动运行默认只生成审核工件。
+## GitHub Actions
 
-**推送符合版本的 `vX.Y.Z` 标签会正式发布 GitHub Release。** 手动发布同样需要选择已有版本标签并显式开启 `publish`。只有四个平台全部通过后，单独的发布任务才取得仓库内容写权限。[离线检查脚本](../scripts/prepare-release.py) 核对标签与 Cargo 版本、对应的 CHANGELOG 段落和 [v0.6.4 的九个附件](https://github.com/zyqzyq/Runepad/releases/tag/v0.6.4)的文件名、大小下限及格式标识，再由 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 一次创建正式发布。开发 MSIX 和额外 ZIP 仅作审核。工作流不使用生产签名凭据，不提交商店。获授权推送标签前，应完成版本、许可、安装、回退和签名策略审核。
+普通分支推送不触发 CI。三个入口调用[共享构建](../.github/workflows/reusable-build.yml)，按触发提交检出源码，构建阶段只有读取仓库的权限。全平台包括 Windows x64、Ubuntu 22.04 x64、macOS Apple Silicon 和 Intel。
+
+| 入口 | 触发方式 | 结果 |
+|---|---|---|
+| [CI](../.github/workflows/ci.yml) | PR 或手动 | 四平台格式、检查、Release 测试和普通构建。Windows 加跑 Clippy、内存 UI、Explorer 扩展及 MSIX 清单检查。无安装包。 |
+| [Release Candidate](../.github/workflows/release-candidate.yml) | 手动选择分支和 `platforms` | `windows` 默认只构建 Windows，`all` 构建全平台。执行相同检查并打包，工件名为 `runepad-rc-<runner>`，保留 14 天。无发布入口。 |
+| [Release](../.github/workflows/release.yml) | 推送正式 `vX.Y.Z` 标签 | 四平台检查及打包，`runepad-release-<runner>` 工件保留 14 天。四项全部成功后单独发布 GitHub Release。 |
+
+[手动工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)需先存在于默认分支。在 **Actions → Release Candidate → Run workflow** 选择待测分支，完成后从本次运行的 **Artifacts** 下载，核对提交 SHA。Windows 工件含便携 ZIP、NSIS、MSI 和未签名的开发 MSIX。试用首选[隔离便携版](../README.md#试用-v070-rc)。RC 与正式构建采用同一个三段版本号，不要用 RC 安装包覆盖生产环境。
+
+**正式版本标签会触发发布。** RC 与正式包都会先用 [Python 3.11+ 脚本](../scripts/prepare-release.py) 核对主程序、Explorer 版本和非空 CHANGELOG 段落。可在本地运行 `python scripts/prepare-release.py --check-metadata`，追加 `v0.7.0` 可校验目标标签字符串，不创建标签。正式发布任务单独取得内容写权限，合并本次工件，校验标签与版本、[九个附件](https://github.com/zyqzyq/Runepad/releases/tag/v0.6.4)的文件名、大小下限和格式标识，确认远端标签仍指向构建提交，再由 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 Release。附件为 Windows 两个安装包、Linux 三个包以及两种架构各自的 DMG 和 App TAR.GZ。开发 MSIX 和额外 ZIP 仅作审核。工作流不使用生产签名凭据，不提交商店。
+
+正式发布前应完成版本、许可、安装、回退及签名策略审核，确认 CHANGELOG 标题和日期，取得发布授权后再推送正式标签。不要用版本标签试跑 RC。
 
 ## Windows
 
@@ -29,12 +41,14 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 两条命令任选其一。前者构建 Release，后者复用指定二进制。脚本校验 PE 架构及 CLSID，单独构建 DLL，调用 [MakeAppx](https://learn.microsoft.com/windows/msix/package/create-app-package-with-makeappx-tool) 打包、解包并逐文件校验 SHA-256。临时布局保留在 Cargo 目标目录的 `msix-stage` 下。默认包使用开发 Publisher，未经签名，不能直接安装。传入 `-Architecture arm64` 需要对应 Rust target、ARM64 编译工具及应用程序，当前 CI 仅验证 x64。
 
-[应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。MSIX 的版本由 Cargo 三段版本追加 `.0`，升级包需高于已安装版本。仅声明桌面入口所需的 `runFullTrust`，移除 `allowElevation`。Microsoft Store、GitHub 安装包和便携版使用相同的保存流程。安装器本身的权限策略不变。
+[应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。仅声明桌面入口所需的 `runFullTrust`，移除 `allowElevation`。Microsoft Store、GitHub 安装包和便携版使用相同的保存流程。安装器本身的权限策略不变。
+
+**产品版本与 Store 包版本。** 应用与 Explorer 扩展均为 `0.7.0`，模板和开发 MSIX 为 `0.7.0.0`。微软列出的 [Windows 10/11 商店编号规则](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements#package-version-numbering)要求首段非零，第四段留给商店。为兼容这条规则，只有 `-Store` 模式使用 `(主版本 + 1).次版本.补丁.0`，本次是 `1.7.0.0`。这个偏移是 Runepad 的打包约定，可保持产品跨越 1.0 时的升级顺序。切勿将它作为应用版本或 Git 标签。升级前须比对实际在售版本。
 
 - 开发机可用 winapp CLI 执行 `./scripts/windows/create-msix-dev-cert.ps1` 创建测试证书，已有证书不会被覆盖。使用 `-CertificatePath target/msix/certs/devcert.pfx` 打本地测试包，签名使用 Windows SDK SignTool。证书信任由测试机单独管理。禁止提交证书。
 - `./scripts/windows/pack-msix.ps1 -Store` 只生成待审核的未签名文件。使用 `-Publisher`、环境变量或根目录私有 `.env` 的 `RUNEPAD_MSIX_PUBLISHER`，按此顺序取值。兼容旧版 `.env` 的 `MSIX_PUBLISHER` 和 `PUBLISHER`。商店模式拒绝缺失值和默认开发值。须与 Partner Center 的原应用 Publisher 精确匹配，开发包默认不会读取这些值。
-- 通过 `-PreviousManifest` 传入已安装包的 `AppxManifest.xml` 可在打包前校验同架构升级。包名、Publisher、架构、资源 ID 和应用 ID 必须一致，版本必须严格递增。当前版本仍是 `0.6.4.0`，不能覆盖升级同版本。运行 `./scripts/windows/test-manifest.ps1` 可检查开发与 Store 清单的权限、文件关联和参数，并模拟从带额外权限的低版本升级，拒绝同版本及身份不匹配的情形。提交前仍须核对[商店要求](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements)。
-- 当前尚未核实商店账户、生产身份或升级资格。应在隔离机先安装旧签名包、创建含中文路径的草稿和最近文件，再用同身份的更高版本包升级。验证包虚拟化后的数据位置、旧数据备份、未保存稿恢复、资源管理器多选、默认程序、右键、二次激活、卸载和回退，最后运行 WACK。
+- 通过 `-PreviousManifest` 传入已安装包的 `AppxManifest.xml` 可校验同架构升级。包名、Publisher、PublisherDisplayName、架构、资源 ID 和应用 ID 须一致，版本须严格递增。运行 `./scripts/windows/test-manifest.ps1` 模拟从 `0.6.4.0` 升级，另测旧权限集、同版、降级及身份不匹配。检查覆盖关联扩展名、打开参数、Explorer CLSID 和唯一桌面权限。
+- 本机开发签名包的核对结果见[验收记录](VALIDATION.md)。Partner Center 原应用身份、最高适用包版本、架构覆盖和升级资格仍需确认。应在隔离机先安装旧签名包、创建含中文路径的草稿和最近文件，再用同身份的更高版本包升级。验证包虚拟化后的数据位置、旧数据备份、未保存稿恢复、资源管理器多选、默认程序、右键、二次激活、卸载和回退，最后运行 WACK。
 
 ### 传统安装包
 

@@ -1,0 +1,23 @@
+name: Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Build test packages for Windows or all desktop platforms
+        type: choice
+        required: true
+        default: windows
+        options:
+          - windows
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      all_platforms: ${{ inputs.platforms == 'all' }}
+      artifact_prefix: runepad-rc

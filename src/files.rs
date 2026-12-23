@@ -342,9 +342,8 @@ impl Workspace {
     }
 
     // A native dialog or IME can take focus after the request was sent.
-    // Retain the request, not the potentially stale bytes read before a
-    // Save As or a discard. Re-read once the UI is ready to accept it.
-    fn resume_open(
+    // Retain the request and revalidate it once the UI can accept it.
+    fn when_ui_ready(
         &self,
         w: &mut Window,
         cx: &mut Cx,
@@ -452,7 +451,7 @@ impl Workspace {
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this.native_dialog || this.composing(cx) {
                     return this
-                        .resume_open(w, cx, move |s, w, cx| s.open_recent(requested, w, cx));
+                        .when_ui_ready(w, cx, move |s, w, cx| s.open_recent(requested, w, cx));
                 }
                 if opened.result.is_err() && this.open_tab(&opened.path).is_none() {
                     this.layout.recent.retain(|p| p != &requested);
@@ -478,7 +477,7 @@ impl Workspace {
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this.native_dialog || this.composing(cx) {
                     let paths = batch.into_iter().map(|entry| entry.path).collect();
-                    return this.resume_open(w, cx, move |s, w, cx| s.open(paths, w, cx));
+                    return this.when_ui_ready(w, cx, move |s, w, cx| s.open(paths, w, cx));
                 }
                 this.accept_files(batch, w, cx);
             });
@@ -580,7 +579,7 @@ impl Workspace {
             let (entry, encoding) = task.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this.native_dialog || this.composing(cx) {
-                    return this.resume_open(w, cx, move |s, w, cx| {
+                    return this.when_ui_ready(w, cx, move |s, w, cx| {
                         s.open_as(entry.path, encoding, w, cx)
                     });
                 }
@@ -679,7 +678,13 @@ impl Workspace {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        if self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
+        // A queued write to an original path leaves the switcher's IME alone.
+        let composing = if matches!(batch, Some(Batch::Save(_))) {
+            self.tabs_composing(cx)
+        } else {
+            self.composing(cx)
+        };
+        if self.tabs.iter().any(|t| t.saving) || composing {
             self.warn(
                 self.tr(
                     "请等待保存完成或确认输入法候选。",
@@ -713,6 +718,15 @@ impl Workspace {
             .filter(|_| !save_as && tab.doc.fingerprint.is_some())
         {
             self.write_to(index, SaveDestination::Original(path), close, batch, w, cx);
+        } else if self.composing(cx)
+            && let Some(Batch::Save(mut revisions)) = batch
+        {
+            // A picker would steal focus. Keep this entry in the original
+            // queue so run_batch checks its ID and revision again on resume.
+            revisions.push_front((tab.id, tab.revision));
+            self.when_ui_ready(w, cx, move |s, w, cx| {
+                s.run_batch(Batch::Save(revisions), w, cx);
+            });
         } else {
             self.pick_save_path(index, None, close, batch, w, cx);
         }
@@ -933,7 +947,7 @@ impl Workspace {
                         }
                         if let Some(batch) = batch
                             && settled
-                            && !this.composing(cx)
+                            && (!close || !this.composing(cx))
                         {
                             this.run_batch(batch, w, cx);
                         }
@@ -1118,6 +1132,9 @@ impl Workspace {
     }
 
     pub(super) fn save_all(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.native_dialog || self.navigator.is_some() {
+            return;
+        }
         let revisions = self
             .tabs
             .iter()
@@ -1131,6 +1148,11 @@ impl Workspace {
     /// new input during close, or a cancelled close stops the whole batch.
     fn run_batch(&mut self, mut batch: Batch, w: &mut Window, cx: &mut Cx) {
         if self.native_dialog {
+            // An unrelated picker can open during the write. Only resume
+            // an already authorized Save All queue, never a close request.
+            if matches!(&batch, Batch::Save(rest) if !rest.is_empty()) {
+                self.when_ui_ready(w, cx, move |s, w, cx| s.run_batch(batch, w, cx));
+            }
             return;
         }
         let close = matches!(batch, Batch::Close(_));
@@ -1149,7 +1171,7 @@ impl Workspace {
                 }
             }
             let tab = &self.tabs[index];
-            if tab.saving || self.composing(cx) {
+            if tab.saving || (close && self.composing(cx)) {
                 return self.warn(
                     self.tr(
                         "请等待保存完成或确认输入法候选。",

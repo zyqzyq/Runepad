@@ -1,6 +1,6 @@
 # Runepad 从 Tauri 到 GPUI 的功能核对
 
-基准为已发布的 `v0.6.4`（`d43f0e1`）和迁移前的 `85d2f66`。GPUI 起点为 `bb22374`。本轮只做功能兼容和数据保护。没有更改版本、打标签、发布、签名或提交商店。
+基准为已发布的 `v0.6.4`（`d43f0e1`）和迁移前的 `85d2f66`。GPUI 起点为 `bb22374`。下列构建数据记录平迁阶段的结果。当前 v0.7.0 RC 的验证范围见[验收记录](VALIDATION.md)。
 
 ## 本轮复核（从 c01957e 开始）
 
@@ -49,9 +49,9 @@
 |---|---|---|
 | Windows NSIS | 恢复旧卸载项、选择目录、维护页、快捷方式、完成后启动、占用检查和常用安装参数。NSIS 严格编译通过。 | 已识别的旧版本原位更新，不强制结束运行中的编辑器。此前单独安装过 `Runepad.Native` 测试包的环境需先备份并卸载该测试包。 |
 | Windows MSI | 保留 x64 UpgradeCode、交互式安装目录提示及完成后启动。WiX 编译和只读表检查通过。 | 同版本不同包会被阻止。首次从旧 MSI 无人值守迁移到自选路径时显式传 `INSTALLDIR`。 |
-| Microsoft Store / MSIX | 保留 `zyqzyq.Runepad`、App ID、34 项文件关联、Explorer CLSID 和打开参数。只保留 `runFullTrust`。合成清单覆盖从旧权限集升级。 | 当前 `0.6.4.0` 不能覆盖同版本。正式升级仍需更高版本、匹配的 Publisher、签名及审核。 |
+| Microsoft Store / MSIX | 保留 `zyqzyq.Runepad`、App ID、34 项文件关联、Explorer CLSID 和打开参数。只保留 `runFullTrust`。合成清单覆盖从旧权限集升级。 | [RC 包版本与升级核对](PACKAGING.md#msix)已覆盖 `0.6.4.0`。正式升级仍需核对在售包、签名及审核。 |
 | macOS 与 Linux | 恢复两个架构的应用归档及 DMG，Linux DEB、RPM 和 AppImage，并保留旧桌面文件名。Bash 语法及 macOS plist 解析通过。 | [1854ec7 构建](https://github.com/zyqzyq/Runepad/actions/runs/50761451403)的两个 macOS 任务和 Linux 任务均通过，仍需目标桌面安装及启动测试。原生 Wayland 开窗前无法取得精确缩放，旧坐标按 1 倍回退。 |
-| GitHub Release | 已解析[工作流](../.github/workflows/release.yml)，四个构建目标全部通过才允许发布。手动执行默认只构建。使用两份真实 Windows 包和七份模拟格式头验证九个附件，错误标签、缺失、空文件、错误格式及缺少日志均被拒绝。 | 云端矩阵按对应 Git 提交核查。推送匹配版本标签或在已有标签上显式开启手动发布才会走发布任务。 |
+| GitHub Release | 已解析[工作流](../.github/workflows/release.yml)，四个构建目标全部通过才允许发布。使用两份真实 Windows 包和七份模拟格式头验证九个附件，错误标签、缺失、空文件、错误格式及缺少日志均被拒绝。 | 云端矩阵按对应 Git 提交核查。仅正式标签推送可进入发布流程，手动 RC 只生成测试包。 |
 
 上一轮本地产物位于 `target/gpui-parity-final/`。用 7-Zip 独立提取 NSIS、MSI 和未签名 MSIX 中的主程序，三个 SHA-256 均等于上面的普通 Release。
 

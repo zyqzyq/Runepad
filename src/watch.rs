@@ -529,24 +529,21 @@ impl Workspace {
         );
     }
 
-    // A write between a startup read and registration has no watch event.
-    // Recheck those loaded files once after registration. Keep deferred
-    // references on their own schedule, even if the watcher is unavailable.
-    // Both passes are serial and skip decoding unchanged bytes.
+    // A deferred tab can load before the first watch registration, even
+    // without a saved fingerprint. Include its ID in both passes and check
+    // its current state when the pass reaches it. Unopened references still
+    // follow their own schedule, even if the watcher is unavailable.
     pub(super) fn probe_tabs(&self, when: Probe, w: &mut Window, cx: &mut Cx) {
         let deferred = matches!(when, Probe::Deferred);
         let ids: Vec<_> = self
             .tabs
             .iter()
             .filter(|t| {
-                if deferred {
-                    t.awaiting_restore()
-                } else {
-                    !t.dirty
-                        && !t.placeholder()
+                t.awaiting_restore()
+                    || (!deferred
+                        && !t.dirty
                         && t.doc.fingerprint.is_some()
-                        && t.doc.path.is_some()
-                }
+                        && t.doc.path.is_some())
             })
             .map(|t| t.id)
             .collect();
@@ -561,11 +558,18 @@ impl Workspace {
             delay.await;
             for id in ids {
                 match weak.update_in(cx, |this, w, cx| {
-                    let index = this
-                        .tabs
-                        .iter()
-                        .position(|t| t.id == id && t.awaiting_restore() == deferred)?;
-                    if (deferred && this.layout.active == index) || this.watch.reading(id) {
+                    let index = this.tabs.iter().position(|t| t.id == id)?;
+                    if this.watch.reading(id) {
+                        // The bytes may predate registration. Let the current
+                        // request finish first, preserving any explicit decoder.
+                        if !deferred {
+                            this.watch.recheck.insert(id);
+                        }
+                        return None;
+                    }
+                    if this.tabs[index].awaiting_restore() != deferred
+                        || (deferred && this.layout.active == index)
+                    {
                         return None;
                     }
                     this.read_task(index, false, None, w, cx)
@@ -697,7 +701,7 @@ impl Workspace {
                     return;
                 }
                 this.watch.reads.remove(&id);
-                if explicit && this.watch.take_recheck(id) {
+                if this.watch.take_recheck(id) {
                     cx.defer_in(w, move |this, w, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                             this.read_again(i, false, None, w, cx);

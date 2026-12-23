@@ -55,6 +55,19 @@ try {
         Start-Sleep -Milliseconds 1250
         Assert-DesktopCase $test ((Read-TestDraft) -ceq $expected) 'Escape discards only the new composition'
     }
+    # Move into Ctrl+P before the new editor change reaches its debounce
+    # deadline. The filter's marked text must not block that checkpoint.
+    [RunepadPinyin]::Type($app,$h,'NIHAO ')
+    [RunepadPinyin]::OpenSwitcher($app,$h)
+    [RunepadPinyin]::Type($app,$h,'ZHONG')
+    Start-Sleep -Milliseconds 1300
+    $expected = '你好' + $expected
+    Assert-DesktopCase $test ((Read-TestDraft) -ceq $expected) 'Checkpoint includes the committed edit during switcher preedit'
+    [RunepadPinyin]::Type($app,$h,' ')
+    Start-Sleep -Milliseconds 300
+    [RunepadPinyin]::Type($app,$h,[string][char]27)
+    Start-Sleep -Milliseconds 850
+    Assert-DesktopCase $test ((Read-TestDraft) -ceq $expected) 'Committing the filter did not edit the document'
     $state = Close-RunepadFixture $test $app
     Assert-DesktopCase $test ($state.tabs[0].draft -ceq $expected -and
         [IO.File]::ReadAllText($test.File) -ceq 'fixture') 'Final checkpoint contains only committed text and disk is unchanged'

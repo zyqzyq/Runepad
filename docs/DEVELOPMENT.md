@@ -10,7 +10,7 @@
 |---|---|
 | Windows x64 | Visual Studio C++ 桌面开发工具、MSVC、Windows SDK。窗口回归与打包脚本使用 PowerShell 7.2 及以上版本。 |
 | macOS | Xcode、Command Line Tools 和 CMake。检查 `xcrun --find metal`。打包需要 jq、plutil、codesign、ditto。 |
-| Ubuntu 22.04 | 安装[工作流](../.github/workflows/release.yml)中 Linux 步骤列出的编译器、库头文件、桌面和打包工具。运行时安装 `zenity` 用于确认框，在 X11 或 Wayland 桌面检查显卡驱动、中文字体和文件选择器。 |
+| Ubuntu 22.04 | 安装[共享构建](../.github/workflows/reusable-build.yml)中 Linux 步骤列出的编译器、库头文件、桌面和打包工具。运行时安装 `zenity` 用于确认框，在 X11 或 Wayland 桌面检查显卡驱动、中文字体和文件选择器。 |
 
 ```sh
 rustup show active-toolchain
@@ -79,4 +79,4 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 涉及 Windows 外壳的变更还需在 Windows 运行 `cargo build --release --locked --manifest-path packaging/windows/shell-ext/Cargo.toml`。打包前确认使用普通 Release，避免带入基准或测试特性。
 
-[GitHub Actions](../.github/workflows/release.yml) 在拉取请求、主线推送、版本标签或手动触发时运行四种原生环境。各任务检查格式、运行 Release 测试、构建并打包，审核工件保留 14 天。桌面交互、真实输入法、升级路径需按[测试指南](TESTING.md)另行验证。版本和日期由维护者在发布时确认。分发步骤见[打包指南](PACKAGING.md)。
+普通分支推送不触发工作流。[CI](../.github/workflows/ci.yml) 由 PR 或手动触发，在四种原生环境检查、测试及构建。[Release Candidate](../.github/workflows/release-candidate.yml) 仅手动生成测试包，默认 Windows。正式版本标签会触发[全平台构建及发布](../.github/workflows/release.yml)。三者共用[同一构建流程](../.github/workflows/reusable-build.yml)。v0.7.0 RC 未指定发布日期。桌面交互、真实输入法和升级路径按[测试指南](TESTING.md)验证，分发前检查见[打包指南](PACKAGING.md)。

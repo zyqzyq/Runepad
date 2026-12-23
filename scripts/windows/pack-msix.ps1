@@ -60,7 +60,10 @@ $manifestPath = Join-Path $layout "AppxManifest.xml"
 [xml]$manifest = Get-Content -Raw -LiteralPath $manifestPath
 $version = $manifest.Package.Identity.Version
 $info = (Get-Item -LiteralPath $Exe).VersionInfo
-if ($info.ProductName -cne "Runepad" -or "$($info.ProductVersion).0" -ne $version) {
+# write-manifest verifies the unmodified template against Cargo before
+# applying the Store-only package version. The EXE keeps its product version.
+[xml]$template = Get-Content -Raw -LiteralPath "$windows/Package.appxmanifest"
+if ($info.ProductName -cne "Runepad" -or "$($info.ProductVersion).0" -ne $template.Package.Identity.Version) {
     throw "Build the matching Runepad release before packaging."
 }
 $app = $manifest.Package.Applications.Application

@@ -1,0 +1,102 @@
+name: Reusable desktop build
+
+on:
+  workflow_call:
+    inputs:
+      all_platforms:
+        type: boolean
+        required: true
+      artifact_prefix:
+        description: Leave empty to run checks without packaging
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.all_platforms && '["windows-latest","ubuntu-22.04","macos-15","macos-15-intel"]' || '["windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: inputs.artifact_prefix != ''
+        with:
+          python-version: '3.12'
+      - name: Check source versions and release notes before building
+        if: inputs.artifact_prefix != ''
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python scripts/prepare-release.py --check-metadata "$GITHUB_REF_NAME"
+          else
+            python scripts/prepare-release.py --check-metadata
+          fi
+      - name: Linux build and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config jq dpkg-dev desktop-file-utils rpm squashfs-tools \
+            libssl-dev libasound2-dev libfontconfig1-dev libfreetype-dev libvulkan-dev libwayland-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xinput-dev libxcb-xkb-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-present-dev libxcb-sync-dev
+      - name: macOS Metal compiler
+        if: runner.os == 'macOS'
+        run: xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo check --locked
+      - run: cargo check --locked --features bench
+      - name: Lint editor and validation builds
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D warnings
+      - run: cargo test --release --locked
+      - name: Test Kit components in memory
+        if: runner.os == 'Windows'
+        run: cargo test --release --locked --features ui-tests
+      - run: cargo build --release --locked
+      - name: Check Explorer extension formatting
+        if: runner.os == 'Windows'
+        run: cargo fmt --manifest-path packaging/windows/shell-ext/Cargo.toml --all --check
+      - name: Lint Explorer extension
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --release --manifest-path packaging/windows/shell-ext/Cargo.toml --target-dir target/shell-ext --target x86_64-pc-windows-msvc --no-deps -- -D warnings
+      - name: Test MSIX manifest and upgrades
+        if: runner.os == 'Windows'
+        run: ./scripts/windows/test-manifest.ps1
+      - name: Package Windows
+        if: inputs.artifact_prefix != '' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/windows/pack-msix.ps1 -Exe target/release/runepad.exe -SkipSigning -OutputDir dist
+          Compress-Archive -LiteralPath target/release/runepad.exe,LICENSE -DestinationPath dist/Runepad-windows-x64.zip
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE) { throw "NSIS installation failed." }
+          $zip = "$env:RUNNER_TEMP/wix314-binaries.zip"
+          Invoke-WebRequest -Uri https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw "Unexpected WiX archive."
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/wix"
+          ./scripts/windows/pack-installers.ps1 -WixBin "$env:RUNNER_TEMP/wix" -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
+      - name: Package macOS or Linux
+        if: inputs.artifact_prefix != '' && runner.os != 'Windows'
+        run: bash scripts/package-unix.sh
+      - uses: actions/upload-artifact@v6
+        if: inputs.artifact_prefix != ''
+        with:
+          name: ${{ inputs.artifact_prefix }}-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

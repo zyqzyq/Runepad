@@ -1,12 +1,34 @@
 # Runepad
 
+**v0.7.0 RC · 测试中，尚未正式发布。** 本次将桌面客户端迁移至 Rust 原生界面。试用前请阅读[升级与恢复说明](docs/MIGRATION.md)。[更新日志](CHANGELOG.md) · [RC 验收记录](docs/VALIDATION.md) · [正式发布历史](https://github.com/zyqzyq/Runepad/releases)
+
 面向日常写作、日志、配置和代码片段的轻量桌面文本编辑器。Runepad 使用 Rust、GPUI 和 GPUI Kit，可直接打开文件或一个文件夹。每个标签都有独立的编辑器、撤销记录和滚动位置。
 
 ![Runepad 浅色模式](docs/screenshots/ux-audit/after-light.jpeg)
 
 [深色窗口](docs/screenshots/ux-audit/after-dark.jpeg) · [专注书写](docs/screenshots/ux-audit/after-focus.jpeg) · [标签切换](docs/screenshots/ux-audit/after-switcher.jpeg) · [查找与替换](docs/screenshots/ux-audit/after-find.jpeg) · [体验审计与对照](docs/UX-AUDIT.md) · [旧版窗口](docs/gpui/tauri.jpg) · [实测与风险](docs/VALIDATION.md)
 
-## 运行
+## 试用 v0.7.0 RC
+
+工作流合入默认分支后，在 GitHub Actions 的 **Release Candidate → Run workflow** 选择待测分支。默认 `windows`，选择 `all` 可同时构建 Linux 和两种架构的 macOS 包。测试包保留 14 天，详见[打包指南](docs/PACKAGING.md)。
+
+Windows 推荐从 `runepad-rc-windows-latest` 工件中解压 `Runepad-windows-x64.zip`。在解压目录打开新的 PowerShell，使用隔离会话体验，避免导入日常草稿。
+
+```powershell
+$env:RUNEPAD_LEGACY_DIR = $null
+$env:RUNEPAD_HOME = Join-Path $env:TEMP ("runepad-rc-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $env:RUNEPAD_HOME | Out-Null
+$files = '示例 A.txt','示例 B.txt' | ForEach-Object {
+    $path = Join-Path $env:RUNEPAD_HOME $_
+    [IO.File]::WriteAllText($path, '试用文本')
+    $path
+}
+./Runepad.exe @files
+```
+
+退出后在同一终端执行 `./Runepad.exe` 可检查恢复。建议按[RC 体验清单](docs/TESTING.md#v070-rc-体验)复核全部保存、中文选词和外部修改。测试文件和明文草稿留在该临时目录。测试安装包与未来正式版使用相同的产品版本，安装升级请使用隔离系统。
+
+## 从源码运行
 
 安装 [Rustup](https://rustup.rs/) 和所在平台的[构建工具](docs/DEVELOPMENT.md)，在仓库根目录执行以下命令。
 
@@ -15,7 +37,7 @@ cargo run --release --locked
 cargo run --release --locked -- README.md CHANGELOG.md
 ```
 
-如只需构建，执行 `cargo build --release --locked`。Windows 可直接启动 `target/release/runepad.exe`，macOS 和 Linux 使用 `target/release/runepad`。本轮改动和验证范围见[平迁核对清单](docs/GPUI-PARITY.md)。以往 `dist` 目录的工件仅对应各自的[审核记录](docs/VALIDATION.md)。尚未发布新的安装版本。
+如只需构建，执行 `cargo build --release --locked`。Windows 可直接启动 `target/release/runepad.exe`，macOS 和 Linux 使用 `target/release/runepad`。从源码试用也可按[开发指南](docs/DEVELOPMENT.md#隔离开发会话)设置独立数据目录。历史构建对照见[平迁核对清单](docs/GPUI-PARITY.md)。
 
 **从旧版升级前请先退出旧应用。** 新客户端第一次启动会备份并导入可识别的旧会话、草稿、设置和最近文件。原始数据原位保留。Windows 的新会话在 `%LOCALAPPDATA%\Runepad`。首次试用可按[迁移与恢复指南](docs/MIGRATION.md)隔离测试。备份和草稿为明文，请妥善保管。
 

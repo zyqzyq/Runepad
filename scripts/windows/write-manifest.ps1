@@ -34,9 +34,20 @@ $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path
 if ($LASTEXITCODE) { throw "Cannot read package version." }
 $version = ($metadata.packages | Where-Object name -eq runepad).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "A numeric Runepad version is required." }
+if ($manifest.Package.Identity.Version -cne "$version.0") {
+    throw 'Update the MSIX template to match the Cargo product version.'
+}
 $manifest.Package.Identity.Publisher = $Publisher
 $manifest.Package.Identity.ProcessorArchitecture = $Architecture
-$manifest.Package.Identity.Version = "$version.0"
+if ($Store) {
+    # Store reserves revision and requires a nonzero major. Offset every
+    # major so that 1.0.0 remains a valid upgrade from a 0.x product.
+    $product = [version]$version
+    if ($product.Major -ge 65535 -or $product.Minor -gt 65535 -or $product.Build -gt 65535) {
+        throw 'Product version exceeds the Store package version range.'
+    }
+    $manifest.Package.Identity.Version = "$($product.Major + 1).$($product.Minor).$($product.Build).0"
+}
 if ($PreviousManifest) {
     # Check the actual installed identity, without storing or logging its CN.
     [xml]$prior = Get-Content -LiteralPath $PreviousManifest -Raw
@@ -44,6 +55,9 @@ if ($PreviousManifest) {
     $new = $manifest.Package.Identity
     foreach ($field in 'Name','Publisher','ProcessorArchitecture','ResourceId') {
         if ($old.$field -cne $new.$field) { throw "MSIX upgrade mismatch: $field." }
+    }
+    if ($prior.Package.Properties.PublisherDisplayName -cne $manifest.Package.Properties.PublisherDisplayName) {
+        throw 'MSIX upgrade mismatch: PublisherDisplayName.'
     }
     if ($prior.Package.Applications.Application.Id -cne $manifest.Package.Applications.Application.Id) {
         throw 'MSIX upgrade mismatch: application ID.'

@@ -706,7 +706,8 @@ impl Workspace {
                         if s.generation != generation {
                             return None;
                         }
-                        if s.composing(cx) {
+                        // The tab switcher has no state in the snapshot.
+                        if s.tabs_composing(cx) {
                             return Some(None);
                         }
                         s.checkpoint_due = None;
@@ -754,9 +755,10 @@ impl Workspace {
     }
 
     fn composing(&self, cx: &App) -> bool {
-        if self.navigator.as_ref().is_some_and(|n| n.composing(cx)) {
-            return true;
-        }
+        self.navigator.as_ref().is_some_and(|n| n.composing(cx)) || self.tabs_composing(cx)
+    }
+
+    fn tabs_composing(&self, cx: &App) -> bool {
         self.tabs.iter().any(|t| {
             t.editor.read(cx).is_composing() || t.search.as_ref().is_some_and(|p| p.composing(cx))
         })

@@ -171,6 +171,17 @@ fn opening_and_closing_under_a_live_tab_filter_never_redirects_typing(cx: &mut T
     assert_eq!(app.text(cx), "!draft");
 }
 
+fn delay_watch_registration(app: &Fixture, cx: &mut TestAppContext) -> async_channel::Sender<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.probe_tabs(crate::watch::Probe::AfterRegistration(rx), w, cx)
+        })
+    })
+    .unwrap();
+    tx
+}
+
 #[gpui_kit::test]
 fn startup_rechecks_after_watch_registration_and_preserves_typed_edits(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -178,17 +189,7 @@ fn startup_rechecks_after_watch_registration_and_preserves_typed_edits(cx: &mut 
     fs::write(&file, "original").unwrap();
     let doc = storage::read(&file).unwrap().0;
     let app = Fixture::with_tab(cx, doc, None);
-    let prepare = |cx: &mut TestAppContext| {
-        let (tx, rx) = async_channel::bounded(1);
-        cx.update_window(app.window.into(), |_, w, cx| {
-            app.view.update(cx, |s, cx| {
-                s.probe_tabs(crate::watch::Probe::AfterRegistration(rx), w, cx)
-            })
-        })
-        .unwrap();
-        tx
-    };
-    let ready = prepare(cx);
+    let ready = delay_watch_registration(&app, cx);
     fs::write(&file, "newer").unwrap();
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(500));
@@ -198,7 +199,7 @@ fn startup_rechecks_after_watch_registration_and_preserves_typed_edits(cx: &mut 
     cx.run_until_parked();
     assert_eq!(app.text(cx), "newer");
 
-    let ready = prepare(cx);
+    let ready = delay_watch_registration(&app, cx);
     app.input(cx, "my ");
     // A vanished file must not discard the local text, even if its read
     // was queued as a clean startup verification.
@@ -213,6 +214,78 @@ fn startup_rechecks_after_watch_registration_and_preserves_typed_edits(cx: &mut 
         assert!(s.tabs[0].dirty);
         assert!(s.tabs[0].baseline.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn startup_rechecks_deferred_tab_activated_before_registration(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("early.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    let ready = delay_watch_registration(&app, cx);
+    app.key(cx, "ctrl-tab");
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "original");
+
+    fs::write(&file, "external").unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "original");
+    ready.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "external");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.tabs[0].dirty && !s.tabs[0].placeholder());
+        assert_eq!(s.tabs[1].editor.read(cx).text().to_string(), "draft");
+    });
+}
+
+#[gpui_kit::test]
+fn startup_rechecks_deferred_read_still_in_flight_at_registration(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("early.txt");
+    fs::write(&file, "original").unwrap();
+    let mut doc = storage::read(&file).unwrap().0;
+    doc.fingerprint = None;
+    let app = Fixture::with_snapshot(cx, inactive_file(doc));
+    let ready = delay_watch_registration(&app, cx);
+    // Hold the UI callback after the disk read, across the registration signal.
+    let query = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.activate(0, w, cx);
+                s.find(false, false, false, w, cx);
+                let query = s.tabs[0].search.as_ref().unwrap().query_input();
+                query.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx);
+                });
+                query
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    fs::write(&file, "external").unwrap();
+    ready.try_send(()).unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].awaiting_restore() && s.watch.reading(s.tabs[0].id));
+        query.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "你", w, cx)
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "external");
+    cx.update(|cx| assert_eq!(query.read(cx).value().as_ref(), "你"));
 }
 
 #[gpui_kit::test]
@@ -629,6 +702,48 @@ fn save_race_close_keeps_the_only_copy_after_a_late_truncation(cx: &mut TestAppC
         );
         assert!(s.notice.is_some());
     });
+}
+
+#[gpui_kit::test]
+fn save_race_all_waits_for_an_unrelated_native_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let next = dir.path().join("next.txt");
+    fs::write(&first, "before").unwrap();
+    fs::write(&next, "before").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&first).unwrap().0, Some("first".into()));
+    let (send, receive) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.append(
+                storage::read(&next).unwrap().0,
+                "next".into(),
+                true,
+                None,
+                w,
+                cx,
+            );
+            s.save_all(w, cx);
+            assert!(s.tabs[0].saving);
+            s.show_dialog(
+                w,
+                cx,
+                async move { receive.recv().await.unwrap() },
+                |_, (), _, _| {},
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&first).unwrap(), b"first");
+    assert_eq!(fs::read(&next).unwrap(), b"before");
+    send.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&next).unwrap(), b"next");
+    cx.update(|cx| assert!(app.view.read(cx).tabs.iter().all(|t| !t.dirty && !t.saving)));
 }
 
 #[gpui_kit::test]
