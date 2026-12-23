@@ -46,6 +46,10 @@ impl Monitor {
         self.reads.contains_key(&id)
     }
 
+    pub(super) fn reloading(&self, id: usize) -> bool {
+        self.reads.get(&id).is_some_and(|r| r.explicit)
+    }
+
     pub fn mark_unavailable(&mut self, id: usize) {
         self.unavailable.insert(id);
     }
@@ -464,7 +468,7 @@ impl Workspace {
         cx: &mut Cx,
     ) {
         let tab = &self.tabs[self.layout.active];
-        let (id, revision, path) = (tab.id, tab.revision, tab.doc.path.clone());
+        let (id, path) = (tab.id, tab.doc.path.clone());
         let shown = self.watch.conflicts.get(&id).cloned();
         let encoding = encoding.map(str::to_owned);
         let (buttons, discard, prompt) = if conflict {
@@ -488,22 +492,19 @@ impl Workspace {
             .set_level(MessageLevel::Warning)
             .set_buttons(buttons)
             .set_description(format!("{}\n{prompt}", tab.display_location()));
-        self.show_dialog(
+        self.await_discard(
+            self.layout.active,
+            discard.clone(),
+            async move { dialog.show().await },
             w,
             cx,
-            async move { dialog.show().await },
-            move |this, answer, w, cx| {
-                let index = this.layout.active;
-                let Some(tab) = this.tabs.get(index) else {
-                    return;
-                };
+            move |this, index, answer, w, cx| {
+                let tab = &this.tabs[index];
                 // A discard is specific to the draft the user was shown. The
                 // watcher may also have established that the conflict is gone.
-                if tab.id != id
-                    || tab.revision != revision
+                if index != this.layout.active
                     || tab.doc.path != path
                     || !tab.dirty
-                    || tab.saving
                     || this.watch.conflicts.get(&id) != shown.as_ref()
                 {
                     return;
@@ -609,7 +610,7 @@ impl Workspace {
         let pending = tab.awaiting_restore();
         let placeholder = tab.placeholder();
         let probe = pending && !explicit && index != self.layout.active;
-        if tab.saving || (!explicit && self.watch.reads.get(&tab.id).is_some_and(|r| r.explicit)) {
+        if tab.saving || (!explicit && self.watch.reloading(tab.id)) {
             // A watch notification must not replace an in-flight user request
             // (especially "Reopen with Encoding"). Recheck its result instead.
             self.watch.recheck.insert(tab.id);
@@ -741,7 +742,7 @@ impl Workspace {
                         over_open_limit,
                         protect,
                     }) => {
-                        let name = tab.name();
+                        let name = tab.display_location();
                         if placeholder && !probe {
                             tab.doc.over_open_limit = over_open_limit;
                         }

@@ -146,7 +146,11 @@ fn retry_rechecks_the_original_even_when_closing(cx: &mut TestAppContext) {
         let s = app.view.read(cx);
         assert!(s.tabs[0].dirty && !s.tabs[0].saving && !s.native_dialog);
         assert_eq!(s.tabs[0].doc.fingerprint, doc.fingerprint);
-        assert!(s.notice.as_ref().unwrap().contains("Save failed"));
+        let notice = s.notice.as_ref().unwrap();
+        assert!(
+            notice.contains("Save failed")
+                && notice.contains(&crate::menus::display_path(&path.canonicalize().unwrap()))
+        );
     });
 }
 
@@ -217,6 +221,12 @@ fn retry_rejects_a_save_as_directory_redirected_to_the_source(cx: &mut TestAppCo
     cx.update(|cx| {
         app.view.update(cx, |s, cx| {
             assert!(s.pending_save.is_none() && !s.native_dialog);
+            assert!(
+                s.notice
+                    .as_ref()
+                    .unwrap()
+                    .contains(&crate::menus::display_path(&copy))
+            );
             let tab = &s.tabs[0];
             assert!(tab.dirty && !tab.saving);
             assert_eq!(tab.baseline.as_ref().unwrap().to_string(), "original");
@@ -245,6 +255,59 @@ fn stale_retry_cannot_close_or_save_new_input(cx: &mut TestAppContext) {
         let s = app.view.read(cx);
         assert!(s.tabs[0].dirty && !s.tabs[0].saving && !s.native_dialog);
     });
+}
+
+#[gpui_kit::test]
+fn save_all_names_the_read_only_target_when_a_dialog_blocks_the_prompt(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("只读");
+    fs::create_dir(&child).unwrap();
+    let path = child.join("same.txt");
+    let original = read_only(&path);
+    let other = dir.path().join("same.txt");
+    fs::write(&other, "other").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, Some("first".into()));
+    let (send, receive) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "zh-CN".into();
+            s.append(
+                storage::read(&other).unwrap().0,
+                "second".into(),
+                true,
+                None,
+                w,
+                cx,
+            );
+            s.activate(1, w, cx);
+            s.save_all(w, cx);
+            assert!(s.tabs[0].saving);
+            s.show_dialog(
+                w,
+                cx,
+                async move { receive.recv().await.unwrap() },
+                |_, (), _, _| {},
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fs::set_permissions(&path, original).unwrap();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.native_dialog && s.pending_save.is_none());
+        assert!(s.tabs.iter().all(|t| t.dirty && !t.saving));
+        let notice = s.notice.as_ref().unwrap();
+        assert!(
+            notice.contains("写入权限")
+                && notice.contains(&crate::menus::display_path(&path.canonicalize().unwrap()))
+        );
+        assert!(!notice.contains(&crate::menus::display_path(&other.canonicalize().unwrap())));
+    });
+    send.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(path).unwrap(), b"before");
+    assert_eq!(fs::read(other).unwrap(), b"other");
 }
 
 #[gpui_kit::test]
@@ -291,6 +354,45 @@ fn save_all_stops_on_keep_and_resumes_after_successful_retry(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn overwrite_interrupted_by_find_ime_releases_the_destination(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.txt");
+    fs::write(&path, "before").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "en-US".into();
+            s.find(false, false, false, w, cx);
+            let query = s.tabs[0].search.as_ref().unwrap().query_input();
+            let attempt = crate::files::SaveAttempt {
+                id: s.tabs[0].id,
+                revision: s.tabs[0].revision,
+                destination: storage::SaveDestination::save_as(path.clone()),
+                close: true,
+                batch: None,
+            };
+            s.tabs[0].saving = true;
+            s.pending_save = Some(path.clone());
+            s.native_dialog = true;
+            query.update(cx, |q, cx| {
+                q.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx)
+            });
+            assert!(!s.approve_reservation(&attempt, MessageDialogResult::Yes, w, cx));
+            assert!(s.composing(cx) && !s.native_dialog && s.pending_save.is_none());
+            assert!(s.tabs[0].dirty && !s.tabs[0].saving);
+            let notice = s.notice.as_deref().unwrap();
+            assert!(
+                notice.contains("composition")
+                    && notice.contains(&crate::menus::display_path(&path))
+            );
+        });
+    })
+    .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"before");
+}
+
+#[gpui_kit::test]
 fn untitled_draft_survives_a_blocked_destination_and_ime_during_retry(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
     let dir = tempfile::tempdir().unwrap();
@@ -315,6 +417,10 @@ fn untitled_draft_survives_a_blocked_destination_and_ime_during_retry(cx: &mut T
     cx.update_window(app.window.into(), |_, w, cx| {
         let s = app.view.read(cx);
         assert!(s.composing(cx) && !s.native_dialog && s.pending_save.is_none());
+        let notice = s.notice.as_ref().unwrap();
+        assert!(
+            notice.contains("composition") && notice.contains(&crate::menus::display_path(&path))
+        );
         let editor = s.tabs[0].editor.clone();
         editor.update(cx, |state, cx| {
             state.replace_text_in_range(None, "中", w, cx)

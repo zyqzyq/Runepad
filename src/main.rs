@@ -73,6 +73,8 @@ struct Tab {
     dirty: bool,
     baseline: Option<Rope>,
     revision: u64,
+    // A discard can revoke queued writes without changing the editor text.
+    discard_generation: u64,
     saving: bool,
     words: Option<usize>,
     counter: word_count::Counter,
@@ -508,6 +510,7 @@ impl Workspace {
             pending_restore: None,
             dirty,
             revision: 0,
+            discard_generation: 0,
             saving: false,
             words: None,
             counter: Default::default(),

@@ -176,7 +176,22 @@ impl Opened {
 
 enum Batch {
     Close(VecDeque<usize>),
-    Save(VecDeque<(usize, u64)>),
+    Save(VecDeque<(usize, SaveRevision)>),
+}
+
+#[derive(PartialEq)]
+struct SaveRevision {
+    revision: u64,
+    discard_generation: u64,
+}
+
+impl Tab {
+    fn save_revision(&self) -> SaveRevision {
+        SaveRevision {
+            revision: self.revision,
+            discard_generation: self.discard_generation,
+        }
+    }
 }
 
 // Keep the failed destination separate from the tab's saved document.
@@ -198,7 +213,7 @@ enum SaveChoice {
 impl Batch {
     // Save All authorizes only the revisions visible at invocation. Closing
     // asks separately before discarding or writing the current dirty revision.
-    fn pop(&mut self) -> Option<(usize, Option<u64>)> {
+    fn pop(&mut self) -> Option<(usize, Option<SaveRevision>)> {
         match self {
             Self::Close(ids) => ids.pop_front().map(|id| (id, None)),
             Self::Save(revisions) => revisions.pop_front().map(|(id, rev)| (id, Some(rev))),
@@ -485,14 +500,66 @@ impl Workspace {
         .detach();
     }
 
-    // Synchronous native dialogs pump the Windows message loop while GPUI
-    // still holds its mutable App borrow. Even a caret blink can then panic.
     pub(super) fn show_dialog<T: 'static>(
         &mut self,
         w: &mut Window,
         cx: &mut Cx,
         dialog: impl Future<Output = T> + 'static,
         finish: impl FnOnce(&mut Self, T, &mut Window, &mut Cx) + 'static,
+    ) {
+        self.await_dialog(w, cx, dialog, move |this, choice, interrupted, w, cx| {
+            if interrupted {
+                this.warn(this.ime_interrupted().into(), cx);
+            } else {
+                finish(this, choice, w, cx);
+            }
+        });
+    }
+
+    // Both close and reload can discard a draft. Even if IME or a new disk
+    // check blocks the action, the queued save has lost its authorization.
+    pub(super) fn await_discard(
+        &mut self,
+        index: usize,
+        discard: MessageDialogResult,
+        dialog: impl Future<Output = MessageDialogResult> + 'static,
+        w: &mut Window,
+        cx: &mut Cx,
+        finish: impl FnOnce(&mut Self, usize, MessageDialogResult, &mut Window, &mut Cx) + 'static,
+    ) {
+        let tab = &self.tabs[index];
+        let (id, rev) = (tab.id, tab.revision);
+        self.await_dialog(w, cx, dialog, move |this, answer, interrupted, w, cx| {
+            if interrupted {
+                this.warn(this.ime_interrupted().into(), cx);
+            }
+            let Some(index) = this.dialog_tab(id, rev) else {
+                return;
+            };
+            if answer == discard {
+                this.tabs[index].discard_generation += 1;
+            }
+            if !interrupted {
+                finish(this, index, answer, w, cx);
+            }
+        });
+    }
+
+    fn ime_interrupted(&self) -> &'static str {
+        self.tr(
+            "操作已停止。请确认或取消输入法候选后重试。",
+            "Operation stopped. Finish or cancel text composition and try again.",
+        )
+    }
+
+    // Synchronous native dialogs pump the Windows message loop while GPUI
+    // still holds its mutable App borrow. Even a caret blink can then panic.
+    fn await_dialog<T: 'static>(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Cx,
+        dialog: impl Future<Output = T> + 'static,
+        finish: impl FnOnce(&mut Self, T, bool, &mut Window, &mut Cx) + 'static,
     ) {
         if self.native_dialog || self.loading || self.composing(cx) {
             return;
@@ -502,9 +569,8 @@ impl Workspace {
             let choice = dialog.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 this.native_dialog = false;
-                if !this.composing(cx) {
-                    finish(this, choice, w, cx);
-                }
+                let interrupted = this.composing(cx);
+                finish(this, choice, interrupted, w, cx);
             });
         })
         .detach();
@@ -645,7 +711,7 @@ impl Workspace {
             }
         }
         if !settled || oversized {
-            let mut notice = self.tabs[index].name();
+            let mut notice = self.tabs[index].display_location();
             if !settled {
                 notice.push_str(self.tr(
                     " · 已保存较早的版本，最新修改仍未保存。",
@@ -663,6 +729,24 @@ impl Workspace {
         settled
     }
 
+    fn warn_tab(&mut self, index: usize, message: &str, cx: &mut Cx) {
+        self.warn(
+            format!("{} · {message}", self.tabs[index].display_location()),
+            cx,
+        );
+    }
+
+    fn warn_reloading(&mut self, index: usize, cx: &mut Cx) {
+        self.warn_tab(
+            index,
+            self.tr(
+                "正在重新加载，操作已停止。请核对内容后重试。",
+                "Operation stopped while reloading. Review the file and try again.",
+            ),
+            cx,
+        );
+    }
+
     fn save_next(
         &mut self,
         index: usize,
@@ -678,6 +762,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if self.watch.reloading(tab.id) {
+            return self.warn_reloading(index, cx);
+        }
         // A queued write to an original path leaves the switcher's IME alone.
         let composing = if matches!(batch, Some(Batch::Save(_))) {
             self.tabs_composing(cx)
@@ -685,24 +772,23 @@ impl Workspace {
             self.composing(cx)
         };
         if self.tabs.iter().any(|t| t.saving) || composing {
-            self.warn(
+            return self.warn_tab(
+                index,
                 self.tr(
                     "请等待保存完成或确认输入法候选。",
                     "Please wait for the save or finish composition.",
-                )
-                .into(),
+                ),
                 cx,
             );
-            return;
         }
         if tab.placeholder() {
             // A clean, unavailable tab is a placeholder, not an empty file.
-            return self.warn(
+            return self.warn_tab(
+                index,
                 self.tr(
                     "文件尚未加载，请先从磁盘重新加载。",
                     "File unavailable. Reload it from disk first.",
-                )
-                .into(),
+                ),
                 cx,
             );
         }
@@ -723,7 +809,7 @@ impl Workspace {
         {
             // A picker would steal focus. Keep this entry in the original
             // queue so run_batch checks its ID and revision again on resume.
-            revisions.push_front((tab.id, tab.revision));
+            revisions.push_front((tab.id, tab.save_revision()));
             self.when_ui_ready(w, cx, move |s, w, cx| {
                 s.run_batch(Batch::Save(revisions), w, cx);
             });
@@ -803,6 +889,11 @@ impl Workspace {
         cx: &mut Cx,
     ) {
         let tab = &self.tabs[index];
+        // Retry and picker callbacks enter here directly. Only background
+        // checks may be cancelled when reserving a write.
+        if self.watch.reloading(tab.id) {
+            return self.warn_reloading(index, cx);
+        }
         let doc = tab.doc.clone();
         let mut attempt = SaveAttempt {
             id: tab.id,
@@ -817,11 +908,14 @@ impl Workspace {
         };
         if self.store.is_internal(&target.path) {
             return self.warn(
-                self.tr(
-                    "此路径由会话管理器使用，请另选保存位置。",
-                    "This path is reserved for session recovery. Choose another location.",
-                )
-                .into(),
+                format!(
+                    "{} · {}",
+                    menus::display_path(attempt.destination.path()),
+                    self.tr(
+                        "此路径由会话管理器使用，请另选保存位置。",
+                        "This path is reserved for session recovery. Choose another location.",
+                    ),
+                ),
                 cx,
             );
         }
@@ -834,11 +928,14 @@ impl Workspace {
                 })
         }) {
             return self.warn(
-                self.tr(
-                    "目标文件已在其他标签中打开。",
-                    "Destination is open in another tab.",
-                )
-                .into(),
+                format!(
+                    "{} · {}",
+                    menus::display_path(attempt.destination.path()),
+                    self.tr(
+                        "目标文件已在其他标签中打开。",
+                        "Destination is open in another tab.",
+                    ),
+                ),
                 cx,
             );
         }
@@ -878,7 +975,7 @@ impl Workspace {
                     if let Some(dialog) = approval {
                         let answer = dialog.show().await;
                         let Ok(true) = weak.update_in(cx, |this, w, cx| {
-                            this.approve_reservation(id, rev, answer, w, cx)
+                            this.approve_reservation(&attempt, answer, w, cx)
                         }) else {
                             return;
                         };
@@ -924,17 +1021,30 @@ impl Workspace {
                             this.tabs[index].protect_missing(cx);
                             if this.tabs[index].dirty {
                                 settled = false;
-                                this.warn(
+                                this.warn_tab(
+                                    index,
                                     this.tr(
                                         "写入后文件已丢失或被截空。已保留草稿，请另存。",
                                         "The file disappeared or was truncated after saving. Draft kept. Save As elsewhere.",
-                                    )
-                                    .into(),
+                                    ),
                                     cx,
                                 );
                             }
                         }
-                        if close && settled && !this.composing(cx) {
+                        // Focus can change during the write. Never replay a
+                        // close later, even if the save itself succeeded.
+                        if close && let Some(reason) = this.close_blocked(cx) {
+                            let mut message = reason.to_owned();
+                            if (!settled || this.tabs[index].doc.over_open_limit)
+                                && let Some(detail) = &this.notice
+                            {
+                                message.push(' ');
+                                message.push_str(detail);
+                            }
+                            this.warn(message, cx);
+                            settled = false;
+                        }
+                        if close && settled {
                             this.remove(index, w, cx);
                         } else {
                             this.sync_watch();
@@ -947,7 +1057,6 @@ impl Workspace {
                         }
                         if let Some(batch) = batch
                             && settled
-                            && (!close || !this.composing(cx))
                         {
                             this.run_batch(batch, w, cx);
                         }
@@ -965,6 +1074,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        let path = menus::display_path(attempt.destination.path());
         let reason = match error {
             storage::SaveError::PermissionDenied => self.tr(
                 "文件为只读或你没有写入权限。",
@@ -975,7 +1085,10 @@ impl Workspace {
                 "Another program is using this file.",
             ),
             storage::SaveError::Failed(e) => {
-                return self.warn(format!("{} · {e}", self.tr("保存失败", "Save failed")), cx);
+                return self.warn(
+                    format!("{path} · {} · {e}", self.tr("保存失败", "Save failed")),
+                    cx,
+                );
             }
         };
         let SaveAttempt {
@@ -990,15 +1103,20 @@ impl Workspace {
             "内容仍在编辑器中。可另存到其他位置，或等文件可写后重试。",
             "Your changes are still in the editor. Save elsewhere or retry when the file is writable.",
         );
-        if self.native_dialog || self.composing(cx) || self.dialog_tab(id, revision).is_none() {
-            return self.warn(format!("{title} · {reason} {hint}"), cx);
+        let notice = format!("{path} · {title} · {reason} {hint}");
+        if self.native_dialog
+            || self.loading
+            || self.composing(cx)
+            || self.dialog_tab(id, revision).is_none()
+        {
+            return self.warn(notice, cx);
         }
-        let detail = format!(
-            "{}\n\n{reason} {hint}",
-            menus::display_path(destination.path())
-        );
+        let detail = format!("{path}\n\n{reason} {hint}");
         let answer = self.save_prompt(title, detail, w, cx);
-        self.show_dialog(w, cx, answer, move |this, answer, w, cx| {
+        self.await_dialog(w, cx, answer, move |this, answer, interrupted, w, cx| {
+            if interrupted {
+                return this.warn(format!("{notice} {}", this.ime_interrupted()), cx);
+            }
             let Some(index) = this.dialog_tab(id, revision) else {
                 return;
             };
@@ -1010,7 +1128,7 @@ impl Workspace {
                 // other file. The previous attempt grants no write access.
                 Some(SaveChoice::Retry) => this.write_to(index, destination, close, batch, w, cx),
                 Some(SaveChoice::KeepEditing) => this.activate(index, w, cx),
-                None => this.warn(format!("{title} · {reason} {hint}"), cx),
+                None => this.warn(notice, cx),
             }
         });
     }
@@ -1078,24 +1196,32 @@ impl Workspace {
 
     fn approve_reservation(
         &mut self,
-        id: usize,
-        revision: u64,
+        attempt: &SaveAttempt,
         consent: MessageDialogResult,
         w: &mut Window,
         cx: &mut Cx,
     ) -> bool {
         self.native_dialog = false;
-        if consent == MessageDialogResult::Yes && self.reservation_current(id, revision, cx) {
+        if consent == MessageDialogResult::Yes
+            && self.reservation_current(attempt.id, attempt.revision, cx)
+        {
             return true;
         }
-        self.release_reservation(id, w, cx);
+        self.release_reservation(attempt.id, w, cx);
         if consent == MessageDialogResult::Yes {
-            self.warn(
+            let reason = if self.composing(cx) {
+                self.ime_interrupted()
+            } else {
                 self.tr(
                     "草稿已更改，请确认输入后重试保存。",
                     "Draft changed. Finish editing and retry the save.",
                 )
-                .into(),
+            };
+            self.warn(
+                format!(
+                    "{} · {reason}",
+                    menus::display_path(attempt.destination.path())
+                ),
                 cx,
             );
         }
@@ -1131,15 +1257,40 @@ impl Workspace {
         self.run_batch(Batch::Close(ids.into()), w, cx);
     }
 
+    fn close_blocked(&self, cx: &App) -> Option<&'static str> {
+        if self.composing(cx) {
+            Some(self.tr(
+                "已停止关闭标签。请确认或取消输入法候选后重试。",
+                "Stopped closing tabs. Finish or cancel text composition and try again.",
+            ))
+        } else if self.native_dialog {
+            Some(self.tr(
+                "已停止关闭标签。请关闭对话框后重试。",
+                "Stopped closing tabs. Close the dialog and try again.",
+            ))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn save_all(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.native_dialog || self.navigator.is_some() {
             return;
+        }
+        // A later tab's reload may have failed by the time the queue reaches
+        // it. Never authorize its old draft while the read is outstanding.
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.dirty && self.watch.reloading(t.id))
+        {
+            return self.warn_reloading(i, cx);
         }
         let revisions = self
             .tabs
             .iter()
             .filter(|t| t.dirty)
-            .map(|t| (t.id, t.revision))
+            .map(|t| (t.id, t.save_revision()))
             .collect();
         self.run_batch(Batch::Save(revisions), w, cx);
     }
@@ -1171,19 +1322,21 @@ impl Workspace {
                 }
             }
             let tab = &self.tabs[index];
-            if tab.saving || (close && self.composing(cx)) {
-                return self.warn(
-                    self.tr(
-                        "请等待保存完成或确认输入法候选。",
-                        "Please wait for the save or finish composition.",
-                    )
-                    .into(),
+            if close && let Some(reason) = self.close_blocked(cx) {
+                return self.warn(reason.into(), cx);
+            }
+            if tab.saving {
+                return self.warn_tab(
+                    index,
+                    self.tr("请等待保存完成。", "Please wait for the save to finish."),
                     cx,
                 );
             }
             if tab.dirty {
                 if close {
-                    let rev = tab.revision;
+                    if self.watch.reloading(id) {
+                        return self.warn_reloading(index, cx);
+                    }
                     let dialog = AsyncMessageDialog::new()
                         .set_parent(w)
                         .set_title("Runepad")
@@ -1197,36 +1350,30 @@ impl Workspace {
                                 "Save changes? Choosing No discards unsaved edits."
                             )
                         ));
-                    return self.show_dialog(
+                    return self.await_discard(
+                        index,
+                        MessageDialogResult::No,
+                        async move { dialog.show().await },
                         w,
                         cx,
-                        async move { dialog.show().await },
-                        move |this, answer, w, cx| {
-                            let Some(index) = this.dialog_tab(id, rev) else {
-                                return;
-                            };
-                            match answer {
-                                MessageDialogResult::Yes => {
-                                    this.save_next(index, false, true, Some(batch), w, cx)
-                                }
-                                MessageDialogResult::No => {
-                                    this.remove(index, w, cx);
-                                    this.run_batch(batch, w, cx);
-                                }
-                                _ => {}
+                        move |this, index, answer, w, cx| match answer {
+                            MessageDialogResult::Yes => {
+                                this.save_next(index, false, true, Some(batch), w, cx)
                             }
+                            MessageDialogResult::No => {
+                                this.remove(index, w, cx);
+                                this.run_batch(batch, w, cx);
+                            }
+                            _ => {}
                         },
                     );
                 }
-                if revision != Some(tab.revision) {
-                    return self.warn(
-                        format!(
-                            "{} · {}",
-                            tab.name(),
-                            self.tr(
-                                "草稿已更改，已停止全部保存。请检查后重试。",
-                                "Draft changed. Save All stopped. Review your edits and try again.",
-                            )
+                if revision != Some(tab.save_revision()) {
+                    return self.warn_tab(
+                        index,
+                        self.tr(
+                            "草稿已更改或已选择放弃修改，全部保存已停止。请检查后重试。",
+                            "The draft changed or you chose to discard it. Save All stopped. Review the file and try again.",
                         ),
                         cx,
                     );

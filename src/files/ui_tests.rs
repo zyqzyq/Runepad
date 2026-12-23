@@ -1,8 +1,10 @@
 use crate::ui_tests::Fixture;
 use crate::{Layout, Saved, Snapshot, session, storage};
 use gpui_kit::{AppContext, TestAppContext};
+use rfd::MessageDialogResult;
 use std::fs;
 
+mod close;
 mod permissions;
 
 // Opt in with both bench and ui-tests. Compare the same host/build profile.
@@ -747,6 +749,136 @@ fn save_race_all_waits_for_an_unrelated_native_dialog(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn save_race_explicit_reload_cannot_be_cancelled_by_a_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reload.txt");
+    fs::write(&file, "café").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&file).unwrap().0, Some("discard".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            // After discard confirmation, before the reader returns to the UI.
+            s.read_again(0, true, Some("Windows-1252"), w, cx);
+            s.save_all(w, cx);
+            s.save(0, false, false, w, cx);
+            s.save(0, true, false, w, cx);
+            s.save(0, false, true, w, cx);
+            assert!(s.watch.reading(s.tabs[0].id));
+            assert!(s.pending_save.is_none() && !s.native_dialog && !s.tabs[0].saving);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&file).unwrap(), "café".as_bytes());
+    assert_eq!(app.text(cx), "cafÃ©");
+    cx.update(|cx| assert!(!app.view.read(cx).tabs[0].dirty));
+}
+
+#[gpui_kit::test]
+fn save_race_all_cannot_revive_a_discard_after_failed_reload(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let later = dir.path().join("later.txt");
+    fs::write(&first, "one").unwrap();
+    fs::write(&later, "two").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&first).unwrap().0, Some("first".into()));
+    let (send, receive) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.append(
+                storage::read(&later).unwrap().0,
+                "discard".into(),
+                true,
+                None,
+                w,
+                cx,
+            );
+            s.activate(1, w, cx);
+            s.save_all(w, cx);
+            // Keep the queue waiting until the user accepts the discard.
+            s.await_discard(
+                1,
+                MessageDialogResult::Yes,
+                async move { receive.recv().await.unwrap() },
+                w,
+                cx,
+                |s, i, _, w, cx| s.read_again(i, true, Some("UTF-16 LE"), w, cx),
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&first).unwrap(), b"first");
+    send.try_send(MessageDialogResult::Yes).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        let notice = s.notice.as_deref().unwrap();
+        assert!(notice.contains("Read failed") || notice.contains("读取失败"));
+    });
+    // Three bytes cannot decode as UTF-16. The draft is still recoverable
+    // and the original fingerprint still matches, but the old save is void.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&later).unwrap(), b"two");
+    assert_eq!(app.text(cx), "discard");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[1].dirty && !s.tabs[1].saving && !s.watch.reading(s.tabs[1].id));
+        assert!(s.snapshot(cx).tabs[1].draft.is_some());
+    });
+    // The user can still deliberately save the retained draft.
+    app.shortcut(cx, "s");
+    assert_eq!(fs::read(&later).unwrap(), b"discard");
+}
+
+#[gpui_kit::test]
+fn save_race_all_cannot_revive_an_ime_interrupted_discard(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reload.txt");
+    fs::write(&file, "before").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&file).unwrap().0, Some("draft".into()));
+    let (send, receive) = async_channel::bounded(1);
+    let query = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.find(false, false, false, w, cx);
+                let query = s.tabs[0].search.as_ref().unwrap().query_input();
+                let queue = super::Batch::Save([(s.tabs[0].id, s.tabs[0].save_revision())].into());
+                s.await_discard(
+                    0,
+                    MessageDialogResult::No,
+                    async move { receive.recv().await.unwrap() },
+                    w,
+                    cx,
+                    |_, _, _, _, _| panic!("must not close a composing editor"),
+                );
+                s.run_batch(queue, w, cx);
+                query.update(cx, |q, cx| {
+                    q.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx);
+                });
+                query
+            })
+        })
+        .unwrap();
+    send.try_send(MessageDialogResult::No).unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.composing(cx) && !s.native_dialog && !s.watch.reading(s.tabs[0].id));
+        query.update(cx, |q, cx| q.replace_text_in_range(None, "文", w, cx));
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(fs::read(file).unwrap(), b"before");
+    assert_eq!(app.text(cx), "draft");
+    cx.update(|cx| assert!(app.view.read(cx).tabs[0].dirty));
+}
+
+#[gpui_kit::test]
 fn save_race_all_stops_before_a_newer_queued_revision(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.txt");
@@ -782,7 +914,12 @@ fn save_race_all_stops_before_a_newer_queued_revision(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let s = app.view.read(cx);
         assert!(!s.tabs[0].dirty && s.tabs[1].dirty);
-        assert!(s.notice.is_some());
+        assert!(
+            s.notice
+                .as_ref()
+                .unwrap()
+                .contains(&crate::menus::display_path(&later.canonicalize().unwrap()))
+        );
     });
 }
 
