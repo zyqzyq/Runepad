@@ -1,6 +1,6 @@
 # Runepad
 
-**v0.7.0 RC · 测试中，尚未正式发布。** 本次将桌面客户端迁移至 Rust 原生界面。试用前请阅读[升级与恢复说明](docs/MIGRATION.md)。[更新日志](CHANGELOG.md) · [RC 验收记录](docs/VALIDATION.md) · [正式发布历史](https://github.com/zyqzyq/Runepad/releases)
+**[下载 Runepad v0.7.0](https://github.com/zyqzyq/Runepad/releases/tag/v0.7.0)** · [更新日志](CHANGELOG.md) · [验收记录](docs/VALIDATION.md) · [历史版本](https://github.com/zyqzyq/Runepad/releases)
 
 面向日常写作、日志、配置和代码片段的轻量桌面文本编辑器。Runepad 使用 Rust、GPUI 和 GPUI Kit，可直接打开文件或一个文件夹。每个标签都有独立的编辑器、撤销记录和滚动位置。
 
@@ -8,9 +8,18 @@
 
 [深色窗口](docs/screenshots/ux-audit/after-dark.jpeg) · [专注书写](docs/screenshots/ux-audit/after-focus.jpeg) · [标签切换](docs/screenshots/ux-audit/after-switcher.jpeg) · [查找与替换](docs/screenshots/ux-audit/after-find.jpeg) · [体验审计与对照](docs/UX-AUDIT.md) · [旧版窗口](docs/gpui/tauri.jpg) · [实测与风险](docs/VALIDATION.md)
 
+## 下载与升级
+
+从 [GitHub Releases](https://github.com/zyqzyq/Runepad/releases/tag/v0.7.0) 下载适合系统的安装包。Windows x64 提供 EXE 和 MSI，升级时请沿用原安装方式。macOS 请按芯片选择 Apple Silicon（aarch64）或 Intel（x64）。Linux x64 提供 DEB、RPM 和 AppImage，使用 AppImage 前请安装 Zenity。
+
+v0.7.0 将桌面客户端迁移至 Rust 原生界面。升级前请退出旧版并备份重要草稿，详见[升级与恢复说明](docs/MIGRATION.md)。
+
+<details>
+<summary>开发测试用的候选构建</summary>
+
 ## 试用 v0.7.0 RC
 
-工作流合入默认分支后，在 GitHub Actions 的 **Release Candidate → Run workflow** 选择待测分支。默认 `windows`，选择 `all` 可同时构建 Linux 和两种架构的 macOS 包。测试包保留 14 天，详见[打包指南](docs/PACKAGING.md)。
+在 GitHub Actions 的 **Release Candidate → Run workflow** 选择待测分支。默认 `windows`，选择 `all` 可同时构建 Linux 和两种架构的 macOS 包。测试包保留 14 天，详见[打包指南](docs/PACKAGING.md)。
 
 Windows 推荐从 `runepad-rc-windows-latest` 工件中解压 `Runepad-windows-x64.zip`。在解压目录打开新的 PowerShell，使用隔离会话体验，避免导入日常草稿。
 
@@ -26,7 +35,9 @@ $files = '示例 A.txt','示例 B.txt' | ForEach-Object {
 ./Runepad.exe @files
 ```
 
-退出后在同一终端执行 `./Runepad.exe` 可检查恢复。建议按[RC 体验清单](docs/TESTING.md#v070-rc-体验)复核全部保存、中文选词和外部修改。测试文件和明文草稿留在该临时目录。测试安装包与未来正式版使用相同的产品版本，安装升级请使用隔离系统。
+退出后在同一终端执行 `./Runepad.exe` 可检查恢复。建议按[RC 体验清单](docs/TESTING.md#v070-rc-体验)复核全部保存、中文选词和外部修改。测试文件和明文草稿留在该临时目录。测试安装包与正式版使用相同的产品版本，安装升级请使用隔离系统。
+
+</details>
 
 ## 从源码运行
 

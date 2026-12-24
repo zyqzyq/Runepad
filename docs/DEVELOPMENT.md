@@ -79,4 +79,4 @@ cargo clippy --locked --all-targets --features bench,ui-tests --no-deps -- -D wa
 
 涉及 Windows 外壳的变更还需在 Windows 运行 `cargo build --release --locked --manifest-path packaging/windows/shell-ext/Cargo.toml`。打包前确认使用普通 Release，避免带入基准或测试特性。
 
-普通分支推送不触发工作流。[CI](../.github/workflows/ci.yml) 由 PR 或手动触发，在四种原生环境检查、测试及构建。[Release Candidate](../.github/workflows/release-candidate.yml) 仅手动生成测试包，默认 Windows。正式版本标签会触发[全平台构建及发布](../.github/workflows/release.yml)。三者共用[同一构建流程](../.github/workflows/reusable-build.yml)。v0.7.0 RC 未指定发布日期。桌面交互、真实输入法和升级路径按[测试指南](TESTING.md)验证，分发前检查见[打包指南](PACKAGING.md)。
+普通分支推送不触发工作流。[CI](../.github/workflows/ci.yml) 由 PR 或手动触发，在四种原生环境检查、测试及构建。[Release Candidate](../.github/workflows/release-candidate.yml) 仅手动生成测试包，默认 Windows。正式版本标签会触发[全平台构建及发布](../.github/workflows/release.yml)。三者共用[同一构建流程](../.github/workflows/reusable-build.yml)。桌面交互、真实输入法和升级路径按[测试指南](TESTING.md)验证，分发前检查见[打包指南](PACKAGING.md)。
