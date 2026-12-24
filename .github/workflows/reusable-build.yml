@@ -6,6 +6,14 @@ on:
       all_platforms:
         type: boolean
         required: true
+      source_sha:
+        description: Pinned source commit for a release
+        type: string
+        default: ''
+      release_tag:
+        description: Check release metadata against this tag when publishing
+        type: string
+        default: ''
       artifact_prefix:
         description: Leave empty to run checks without packaging
         type: string
@@ -19,12 +27,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.all_platforms && '["windows-latest","ubuntu-22.04","macos-15","macos-15-intel"]' || '["windows-latest"]') }}
+        os: ${{ fromJSON(inputs.all_platforms && '["windows-latest","ubuntu-22.04","macos-latest","macos-15-intel"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         if: inputs.artifact_prefix != ''
@@ -33,9 +41,13 @@ jobs:
       - name: Check source versions and release notes before building
         if: inputs.artifact_prefix != ''
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            python scripts/prepare-release.py --check-metadata "$GITHUB_REF_NAME"
+          if [[ -n "$RELEASE_TAG" || -n "$SOURCE_SHA" ]]; then
+            test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+            python scripts/prepare-release.py --check-metadata "$RELEASE_TAG"
           else
             python scripts/prepare-release.py --check-metadata
           fi

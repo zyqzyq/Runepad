@@ -4,13 +4,15 @@
 
 ## GitHub Actions
 
-普通分支推送不触发 CI。三个入口调用[共享构建](../.github/workflows/reusable-build.yml)，按触发提交检出源码，构建阶段只有读取仓库的权限。全平台包括 Windows x64、Ubuntu 22.04 x64、macOS Apple Silicon 和 Intel。
+普通分支推送不触发 CI。三个入口调用[共享构建](../.github/workflows/reusable-build.yml)，构建阶段只有读取仓库的权限。全平台包括 Windows x64、Ubuntu 22.04 x64、macOS Apple Silicon（`macos-latest`）和 Intel（`macos-15-intel`）。两种 Mac 分别原生构建。`macos-latest` 跟随 GitHub 的[默认镜像](https://github.com/actions/runner-images#available-images)，不会按排队时间切换机器。
 
 | 入口 | 触发方式 | 结果 |
 |---|---|---|
 | [CI](../.github/workflows/ci.yml) | PR 或手动 | 四平台格式、检查、Release 测试和普通构建。Windows 加跑 Clippy、内存 UI、Explorer 扩展及 MSIX 清单检查。无安装包。 |
 | [Release Candidate](../.github/workflows/release-candidate.yml) | 手动选择分支和 `platforms` | `windows` 默认只构建 Windows，`all` 构建全平台。执行相同检查并打包，工件名为 `runepad-rc-<runner>`，保留 14 天。无发布入口。 |
-| [Release](../.github/workflows/release.yml) | 推送正式 `vX.Y.Z` 标签 | 四平台检查及打包，`runepad-release-<runner>` 工件保留 14 天。四项全部成功后单独发布 GitHub Release。 |
+| [Release](../.github/workflows/release.yml) | 推送正式 `vX.Y.Z` 标签，或从默认分支手动指定已有标签 | 四平台检查及打包，`runepad-release-<runner>` 工件保留 14 天。四项全部成功后单独发布 GitHub Release。 |
+
+发布中断后，若只需重试原配置，可重跑失败任务。若需用更新后的工作流补发，在 **Actions → Release → Run workflow** 选择默认分支，填写尚未发布的原标签。两种入口都锁定标签指向的提交，使用该提交的源码和更新日志，发布前复核标签。手动入口会正式发布，无需移动原标签。
 
 [手动工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)需先存在于默认分支。在 **Actions → Release Candidate → Run workflow** 选择待测分支，完成后从本次运行的 **Artifacts** 下载，核对提交 SHA。Windows 工件含便携 ZIP、NSIS、MSI 和未签名的开发 MSIX。试用首选[隔离便携版](../README.md#试用-v070-rc)。RC 与正式构建采用同一个三段版本号，不要用 RC 安装包覆盖生产环境。
 
