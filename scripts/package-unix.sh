@@ -13,7 +13,7 @@ case "$(uname -s)" in
 Darwin)
     machine=$(uname -m)
     case "$machine" in
-        arm64) arch=aarch64 ;;
+        arm64) arch=arm64 ;;
         x86_64) arch=x64 ;;
         *) echo "Unsupported macOS architecture" >&2; exit 1 ;;
     esac
@@ -33,9 +33,9 @@ Darwin)
     # Local test signature only. Distribution requires Developer ID and notarization.
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
-    zip="$out/Runepad-$version-macOS-$machine.zip"
+    zip="$out/Runepad-$version-macos-$arch.zip"
     ditto -c -k --keepParent "$app" "$zip"
-    archive="$out/Runepad_${arch}.app.tar.gz"
+    archive="$out/Runepad-$version-macos-$arch.app.tar.gz"
     tar -czf "$archive" -C "$stage/dmg" Runepad.app
     mkdir "$stage/check-tar" "$stage/check-zip"
     tar -xzf "$archive" -C "$stage/check-tar"
@@ -46,13 +46,18 @@ Darwin)
         codesign --verify --strict "$copy"
     done
     ln -s /Applications "$stage/dmg/Applications"
-    dmg="Runepad_${version}_${arch}.dmg"
+    dmg="Runepad-$version-macos-$arch.dmg"
     hdiutil create -volname Runepad -srcfolder "$stage/dmg" -format UDZO "$stage/$dmg"
     hdiutil verify "$stage/$dmg"
     cp "$stage/$dmg" "$out/"
     ;;
 Linux)
     arch=$(dpkg --print-architecture)
+    case "$arch" in
+        amd64) bundle_arch=x64 ;;
+        arm64) bundle_arch=arm64 ;;
+        *) echo "Unsupported Linux architecture" >&2; exit 1 ;;
+    esac
     root="$stage/runepad"
     id=com.zyqzyq.runepad
     desktop-file-validate "packaging/linux/$id.desktop"
@@ -76,7 +81,7 @@ Depends: $deps, libvulkan1, libxkbcommon0, zenity
 Recommends: xdg-desktop-portal
 Description: Lightweight desktop text editor
 EOF
-    package="$out/Runepad_${version}_${arch}.deb"
+    package="$out/Runepad-$version-linux-$bundle_arch.deb"
     dpkg-deb --build --root-owner-group "$root" "$package"
     dpkg-deb --info "$package"
     test "$(dpkg-deb -f "$package" Package)" = runepad
@@ -94,7 +99,7 @@ EOF
         rpm -qp --requires "$rpm" | grep -Fx zenity
         grep -Fx /usr/bin/runepad "$stage/rpm-files"
         grep -Fx /usr/share/applications/Runepad.desktop "$stage/rpm-files"
-        cp "$rpm" "$out/Runepad-$version-1.x86_64.rpm"
+        cp "$rpm" "$out/Runepad-$version-linux-$bundle_arch.rpm"
 
         # Type 2 AppImage. Pin both the launcher and its license before use.
         appdir="$stage/Runepad.AppDir"
@@ -113,7 +118,7 @@ EOF
         echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $runtime" | sha256sum -c -
         echo "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1  $license" | sha256sum -c -
         mksquashfs "$appdir" "$stage/app.squashfs" -noappend -all-root -comp zstd
-        image="$stage/Runepad_${version}_amd64.AppImage"
+        image="$stage/Runepad-$version-linux-$bundle_arch.AppImage"
         cat "$runtime" "$stage/app.squashfs" > "$image"
         chmod 755 "$image"
         (cd "$stage" && "$image" --appimage-extract)

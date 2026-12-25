@@ -41,8 +41,8 @@ $license = $license.Replace('\','\\').Replace('{','\{').Replace('}','\}') -repla
 [IO.File]::WriteAllText("$stage/LICENSE.rtf", "{\rtf1\ansi $license}")
 $candle = if ($WixBin) { Join-Path $WixBin 'candle.exe' } else { 'candle.exe' }
 $light = if ($WixBin) { Join-Path $WixBin 'light.exe' } else { 'light.exe' }
-$msi = "$stage/Runepad_$($version)_x64_en-US.msi"
-$setup = "$stage/Runepad_$($version)_x64-setup.exe"
+$msi = "$stage/Runepad-$version-windows-x64.msi"
+$setup = "$stage/Runepad-$version-windows-x64-setup.exe"
 & $candle -nologo -arch x64 "-dVersion=$version" "-dExe=$Exe" "-dIcon=$root/packaging/icons/icon.ico" `
     "-dLicense=$root/LICENSE" "-dLicenseRtf=$stage/LICENSE.rtf" "-dExtensions=$($extensions -join ';')" `
     -out "$stage/installer.wixobj" "$windows/installer.wxs"

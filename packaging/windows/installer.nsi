@@ -10,12 +10,12 @@ AllowSkipFiles off
 !ifndef RUNEPAD_EXE
   !define RUNEPAD_EXE "..\..\target\release\runepad.exe"
 !endif
-!ifndef RUNEPAD_OUT
-  !define RUNEPAD_OUT "..\..\dist\Runepad-Setup-x64.exe"
-!endif
 !ifndef RUNEPAD_VERSION
   !getdllversion "${RUNEPAD_EXE}" VER_
   !define RUNEPAD_VERSION "${VER_1}.${VER_2}.${VER_3}"
+!endif
+!ifndef RUNEPAD_OUT
+  !define RUNEPAD_OUT "..\..\dist\Runepad-${RUNEPAD_VERSION}-windows-x64-setup.exe"
 !endif
 Name "Runepad"
 OutFile "${RUNEPAD_OUT}"

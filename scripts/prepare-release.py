@@ -48,15 +48,15 @@ def check_metadata(tag: str | None) -> tuple[str, str]:
 def prepare(tag: str) -> None:
     version, notes = check_metadata(tag)
     files = [
-        f"Runepad_{version}_x64-setup.exe",
-        f"Runepad_{version}_x64_en-US.msi",
-        f"Runepad_{version}_amd64.deb",
-        f"Runepad-{version}-1.x86_64.rpm",
-        f"Runepad_{version}_amd64.AppImage",
-        f"Runepad_{version}_aarch64.dmg",
-        f"Runepad_{version}_x64.dmg",
-        "Runepad_aarch64.app.tar.gz",
-        "Runepad_x64.app.tar.gz",
+        f"Runepad-{version}-windows-x64-setup.exe",
+        f"Runepad-{version}-windows-x64.msi",
+        f"Runepad-{version}-linux-x64.deb",
+        f"Runepad-{version}-linux-x64.rpm",
+        f"Runepad-{version}-linux-x64.AppImage",
+        f"Runepad-{version}-macos-arm64.dmg",
+        f"Runepad-{version}-macos-x64.dmg",
+        f"Runepad-{version}-macos-arm64.app.tar.gz",
+        f"Runepad-{version}-macos-x64.app.tar.gz",
     ]
     for name in files:
         check_package(Path("dist") / name)

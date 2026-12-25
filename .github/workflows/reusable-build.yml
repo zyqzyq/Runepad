@@ -91,8 +91,9 @@ jobs:
         if: inputs.artifact_prefix != '' && runner.os == 'Windows'
         shell: pwsh
         run: |
+          $version = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('Cargo.toml').read_text(encoding='utf-8'))['package']['version'])"
           ./scripts/windows/pack-msix.ps1 -Exe target/release/runepad.exe -SkipSigning -OutputDir dist
-          Compress-Archive -LiteralPath target/release/runepad.exe,LICENSE -DestinationPath dist/Runepad-windows-x64.zip
+          Compress-Archive -LiteralPath target/release/runepad.exe,LICENSE -DestinationPath "dist/Runepad-$version-windows-x64.zip"
           choco install nsis --yes --no-progress
           if ($LASTEXITCODE) { throw "NSIS installation failed." }
           $zip = "$env:RUNNER_TEMP/wix314-binaries.zip"

@@ -14,6 +14,8 @@
 
 发布中断后，若只需重试原配置，可重跑失败任务。若需用更新后的工作流补发，在 **Actions → Release → Run workflow** 选择默认分支，填写尚未发布的原标签。两种入口都锁定标签指向的提交，使用该提交的源码和更新日志，发布前复核标签。手动入口会正式发布，无需移动原标签。
 
+**发布资产命名。** 从下一个版本起，九个 GitHub Release 附件与 Windows 便携 ZIP 统一为 `Runepad-<版本>-<系统>-<架构>[-<类型>].<扩展名>`：系统用 `windows`、`macos`、`linux`，架构统一用 `x64`、`arm64`，Windows NSIS 安装包的类型为 `setup`；macOS 审核 ZIP 为 `Runepad-<版本>-macos-<架构>.zip`，MSIX 沿用 `Runepad-<MSIX 版本>-<架构>-<store|signed|unsigned>.msix`。已发布的 `v0.7.0` 及更早附件名保持不变，包内身份与元数据仍遵循各平台规范。
+
 [手动工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)需先存在于默认分支。在 **Actions → Release Candidate → Run workflow** 选择待测分支，完成后从本次运行的 **Artifacts** 下载，核对提交 SHA。Windows 工件含便携 ZIP、NSIS、MSI 和未签名的开发 MSIX。试用首选[隔离便携版](../README.md#试用-v070-rc)。RC 与正式构建采用同一个三段版本号，不要用 RC 安装包覆盖生产环境。
 
 **正式版本标签会触发发布。** RC 与正式包都会先用 [Python 3.11+ 脚本](../scripts/prepare-release.py) 核对主程序、Explorer 版本和非空 CHANGELOG 段落。可在本地运行 `python scripts/prepare-release.py --check-metadata`，追加 `v0.7.0` 可校验目标标签字符串，不创建标签。正式发布任务单独取得内容写权限，合并本次工件，校验标签与版本、[九个附件](https://github.com/zyqzyq/Runepad/releases/tag/v0.6.4)的文件名、大小下限和格式标识，确认远端标签仍指向构建提交，再由 [GitHub CLI](https://cli.github.com/manual/gh_release_create) 创建 Release。附件为 Windows 两个安装包、Linux 三个包以及两种架构各自的 DMG 和 App TAR.GZ。开发 MSIX 和额外 ZIP 仅作审核。工作流不使用生产签名凭据，不提交商店。
