@@ -1,0 +1,9 @@
+v0.7.0
+• A new Rust-based native desktop interface, with refreshed light and dark themes, tabs, file tree and status bar.
+• Ctrl+P now switches between open tabs by name or path; F11 hides tools and navigation for focused writing.
+• A unified find-and-replace panel with whole-word matching, regex capture groups, replace all and undo.
+• More encoding choices for reopening and converting files: Big5, Shift_JIS, EUC-KR and Windows-1252.
+• Updated local draft checkpoints and migration from the previous version. If the main session is missing or damaged, you can try restoring the previous valid checkpoint.
+• Improvements to Chinese text input, external-change handling and save-error prompts. If a file is read-only or not writable, choose Save As, retry or keep editing.
+
+Before upgrading, close the old version, save important drafts to files and back them up. On first launch, Runepad backs up and imports recognizable older sessions, drafts and settings. Check the recovered content; local checkpoints are not a substitute for backups.

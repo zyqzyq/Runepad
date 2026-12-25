@@ -22,3 +22,4 @@ dist/
 /node_modules/
 /test-results/
 __pycache__/
+.workbuddy/

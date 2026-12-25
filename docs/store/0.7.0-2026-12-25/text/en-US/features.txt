@@ -1,0 +1,8 @@
+Tabs and a file tree: open a folder, reorder tabs and organize the documents at hand.
+Ctrl+P tab switcher: filter tabs that are already open by file name or path.
+F11 focus mode: hide tools and navigation while keeping find, tab-switching and save shortcuts.
+Find and replace: case-sensitive, whole-word and regex matching, plus replace all with undo.
+Code snippet editing: syntax highlighting and folding for small files in supported languages, plus multi-cursor editing.
+Encodings and line endings: reopen or convert text encodings and choose LF, CRLF or CR.
+Local session recovery: restore tabs and drafts from written checkpoints; save and back up important work.
+Make it yours: light, dark or system theme, with adjustable font, text size and word wrap.

@@ -52,7 +52,7 @@ function Assert-UpgradeRejected([string]$Reason, [switch]$Development) {
 }
 
 Assert-DesktopManifest $baseline
-$product = [version]$baseline.Package.Identity.Version
+$packageVersion = $baseline.Package.Identity.Version
 $baseline.Save($old)
 Assert-UpgradeRejected 'higher package version' -Development
 $baseline.Package.Identity.Version = '0.6.4.0'
@@ -61,10 +61,8 @@ $baseline.Save($old)
 & $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old
 [xml]$candidate = Get-Content -LiteralPath $new -Raw
 Assert-DesktopManifest $candidate
-$storeVersion = [version]$candidate.Package.Identity.Version
-if ($storeVersion.Major -ne ($product.Major + 1) -or $storeVersion.Minor -ne $product.Minor -or
-    $storeVersion.Build -ne $product.Build -or $storeVersion.Revision -ne 0) {
-    throw 'Invalid Store version mapping.'
+if ($candidate.Package.Identity.Version -cne $packageVersion) {
+    throw "Expected Store version $packageVersion, got $($candidate.Package.Identity.Version)."
 }
 $candidate.Save($old)
 Assert-UpgradeRejected 'higher package version'

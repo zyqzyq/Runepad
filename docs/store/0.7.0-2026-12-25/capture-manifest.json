@@ -1,0 +1,99 @@
+{
+  "product": "Runepad",
+  "applicationVersion": "0.7.0",
+  "msixVersion": "0.7.0.0",
+  "executableSha256": "6b350322ef1e1ced223586538abf4506e4709d018c790f48d33909aebfb56a6a",
+  "content": "Fictional demonstration files in isolated per-language sessions",
+  "screenshots": [
+    {
+      "file": "screenshots/zh-CN/01-workspace.png",
+      "locale": "zh-CN",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 221865,
+      "sha256": "c54886b19f6384eff1dbcd26d51ace57fc9a2b0786b894e80abc5c03ae132e9e",
+      "capturedAt": "2026-12-25T05:38:54.118Z"
+    },
+    {
+      "file": "screenshots/zh-CN/02-focus.png",
+      "locale": "zh-CN",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 138462,
+      "sha256": "fd822aca9c1c732cb5a67d3d3bff53c0b37db71ce97b823cfab48391a3ff8244",
+      "capturedAt": "2026-12-25T05:55:02.723Z"
+    },
+    {
+      "file": "screenshots/zh-CN/03-find-replace.png",
+      "locale": "zh-CN",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 222081,
+      "sha256": "257e4a217fdd5726a4c4cf94bbd0c19a750a47f4a2f6ea6fb0b9a8dde732ad3a",
+      "capturedAt": "2026-12-25T05:56:45.839Z"
+    },
+    {
+      "file": "screenshots/zh-CN/04-encoding.png",
+      "locale": "zh-CN",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 153101,
+      "sha256": "f221875ccf4eddb67a738c213d0cba1a7c1304a16818bf1cd80ea63e5890e41e",
+      "capturedAt": "2026-12-25T05:58:36.868Z"
+    },
+    {
+      "file": "screenshots/zh-CN/05-tab-switcher.png",
+      "locale": "zh-CN",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 143434,
+      "sha256": "c2d0c9d7c8b238f050d5feb2386239b58492ecb0d284c29baba9218aaf101b94",
+      "capturedAt": "2026-12-25T06:00:45.470Z"
+    },
+    {
+      "file": "screenshots/en-US/01-workspace.png",
+      "locale": "en-US",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 212627,
+      "sha256": "e27044570784a763deea5096699d6a939689b9ab54a249ea85e25e489b9b19db",
+      "capturedAt": "2026-12-25T06:04:33.029Z"
+    },
+    {
+      "file": "screenshots/en-US/02-focus.png",
+      "locale": "en-US",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 132764,
+      "sha256": "bd2f1b5d5fe7cd26f46d662ee4db62fce5fd150a126d6a6d1acd9a63782c67c6",
+      "capturedAt": "2026-12-25T06:05:59.550Z"
+    },
+    {
+      "file": "screenshots/en-US/03-find-replace.png",
+      "locale": "en-US",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 212152,
+      "sha256": "cec41d21a1f68ebe11b6da9bcd9e5c36bcff6fa462d04de0dc1e64389ed75e0f",
+      "capturedAt": "2026-12-25T06:07:58.542Z"
+    },
+    {
+      "file": "screenshots/en-US/04-encoding.png",
+      "locale": "en-US",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 151960,
+      "sha256": "de6312a90fa316fb5f98a65a6266d65259ca1aaea86685e502b199c4ec626425",
+      "capturedAt": "2026-12-25T06:09:18.540Z"
+    },
+    {
+      "file": "screenshots/en-US/05-tab-switcher.png",
+      "locale": "en-US",
+      "width": 1920,
+      "height": 1080,
+      "bytes": 143056,
+      "sha256": "bc8434455ee1da14dad31e8236a26b9f8d6efae8c9e80650a1a9e88a074a2df1",
+      "capturedAt": "2026-12-25T06:11:04.262Z"
+    }
+  ]
+}

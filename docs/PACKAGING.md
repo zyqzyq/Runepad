@@ -45,7 +45,7 @@ cargo rustc --locked --manifest-path packaging/windows/shell-ext/Cargo.toml --ta
 
 [应用清单](../packaging/windows/Package.appxmanifest) 保留 `zyqzyq.Runepad`、PublisherDisplayName `zyqzyq`、应用 ID `Runepad`、可执行文件 `Runepad.exe`、34 个文件关联、Windows 11 [右键菜单](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer) 和最低系统版本 10.0.22000.0。仅声明桌面入口所需的 `runFullTrust`，移除 `allowElevation`。Microsoft Store、GitHub 安装包和便携版使用相同的保存流程。安装器本身的权限策略不变。
 
-**产品版本与 Store 包版本。** 应用与 Explorer 扩展均为 `0.7.0`，模板和开发 MSIX 为 `0.7.0.0`。微软列出的 [Windows 10/11 商店编号规则](https://learn.microsoft.com/windows/apps/publish/publish-your-app/msix/app-package-requirements#package-version-numbering)要求首段非零，第四段留给商店。为兼容这条规则，只有 `-Store` 模式使用 `(主版本 + 1).次版本.补丁.0`，本次是 `1.7.0.0`。这个偏移是 Runepad 的打包约定，可保持产品跨越 1.0 时的升级顺序。切勿将它作为应用版本或 Git 标签。升级前须比对实际在售版本。
+**MSIX 包版本。** 开发包和 Store 包都在应用的三段版本号后追加 `.0`。应用与 Explorer 扩展为 `0.7.0`，对应的 MSIX 版本为 `0.7.0.0`，高于上一版 `0.6.4.0`。默认 x64 商店包输出到 `target/msix/Runepad-0.7.0.0-x64-store.msix`。
 
 - 开发机可用 winapp CLI 执行 `./scripts/windows/create-msix-dev-cert.ps1` 创建测试证书，已有证书不会被覆盖。使用 `-CertificatePath target/msix/certs/devcert.pfx` 打本地测试包，签名使用 Windows SDK SignTool。证书信任由测试机单独管理。禁止提交证书。
 - `./scripts/windows/pack-msix.ps1 -Store` 只生成待审核的未签名文件。使用 `-Publisher`、环境变量或根目录私有 `.env` 的 `RUNEPAD_MSIX_PUBLISHER`，按此顺序取值。兼容旧版 `.env` 的 `MSIX_PUBLISHER` 和 `PUBLISHER`。商店模式拒绝缺失值和默认开发值。须与 Partner Center 的原应用 Publisher 精确匹配，开发包默认不会读取这些值。

@@ -1,0 +1,11 @@
+﻿locale,file,caption
+zh-CN,screenshots/zh-CN/01-workspace.png,日常编辑，一个工作区：用多标签与文件树整理草稿、配置文件和代码片段，在状态栏查看行列、字数与编码。
+zh-CN,screenshots/zh-CN/02-focus.png,专注眼前的文字：按 F11 收起工具与导航区域，把空间留给正文；查找、标签切换和保存快捷键仍可使用。
+zh-CN,screenshots/zh-CN/03-find-replace.png,查找与替换，一处完成：在同一面板查找、定位和替换文本，可选大小写、全词或正则匹配。
+zh-CN,screenshots/zh-CN/04-encoding.png,按需要选择文件编码：按指定编码重新打开，或选择下次保存的编码；重新打开前先另存要保留的改动。
+zh-CN,screenshots/zh-CN/05-tab-switcher.png,Ctrl+P，切换已开标签：输入文件名或路径片段，筛选当前已打开的标签；不搜索尚未打开的文件。
+en-US,screenshots/en-US/01-workspace.png,"Your everyday editing workspace: Organize drafts, config files and code snippets in tabs and a file tree. Check line, word-count and encoding information in the status bar."
+en-US,screenshots/en-US/02-focus.png,"Make room for your writing: Press F11 to hide tools and navigation. Shortcuts for finding text, switching tabs and saving remain available."
+en-US,screenshots/en-US/03-find-replace.png,"Find and replace in one place: Locate and replace text from one panel, with case-sensitive, whole-word and regular-expression options."
+en-US,screenshots/en-US/04-encoding.png,Choose the right text encoding: Reopen with a chosen encoding or set the encoding for the next save. Save edits to a separate file before reopening.
+en-US,screenshots/en-US/05-tab-switcher.png,Switch open tabs with Ctrl+P: Filter your open tabs by file name or path. This switcher does not search unopened files.

@@ -37,17 +37,12 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "A numeric Runepad version is 
 if ($manifest.Package.Identity.Version -cne "$version.0") {
     throw 'Update the MSIX template to match the Cargo product version.'
 }
+$product = [version]$version
+if ($product.Major -gt 65535 -or $product.Minor -gt 65535 -or $product.Build -gt 65535) {
+    throw 'Product version exceeds the MSIX package version range.'
+}
 $manifest.Package.Identity.Publisher = $Publisher
 $manifest.Package.Identity.ProcessorArchitecture = $Architecture
-if ($Store) {
-    # Store reserves revision and requires a nonzero major. Offset every
-    # major so that 1.0.0 remains a valid upgrade from a 0.x product.
-    $product = [version]$version
-    if ($product.Major -ge 65535 -or $product.Minor -gt 65535 -or $product.Build -gt 65535) {
-        throw 'Product version exceeds the Store package version range.'
-    }
-    $manifest.Package.Identity.Version = "$($product.Major + 1).$($product.Minor).$($product.Build).0"
-}
 if ($PreviousManifest) {
     # Check the actual installed identity, without storing or logging its CN.
     [xml]$prior = Get-Content -LiteralPath $PreviousManifest -Raw

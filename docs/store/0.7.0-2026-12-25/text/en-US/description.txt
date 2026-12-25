@@ -1,0 +1,14 @@
+Write a quick note, update a config file, or tidy up Markdown source and code snippets. Runepad puts everyday text tools in a lightweight native desktop window. Open a file or folder, then edit and save locally.
+
+Keep documents organized with tabs and a file tree. Drag tabs to reorder them, or press Ctrl+P to filter open tabs by name or path. Each tab keeps its own undo history during the current editing session. Press F11 to hide tools and navigation when you want more room to write.
+
+Find and replace supports case-sensitive, whole-word and regular-expression matching. Syntax highlighting, folding and indentation tools help with supported code languages, alongside multi-cursor editing. Markdown is edited as source text, without a rendered preview. Choose a light, dark or system theme, then adjust the font, text size and word wrap to suit your workspace.
+
+Reopen text with a chosen encoding, or select the encoding and line endings for the next save. Supported encodings include UTF-8, UTF-16, GBK, GB18030, Big5, Shift_JIS, EUC-KR and Windows-1252. When external changes conflict with your edits, you can keep the local draft and save it elsewhere.
+
+Scope and recovery
+- Open or reload files up to 10 MiB on disk. When the file on disk or its UTF-8 text reaches 1 MiB, plain-text mode disables syntax highlighting, folding and indentation guides. Files that grow beyond the limit can still be saved, but may not reopen after closing; save a copy within the limit if needed.
+- Restore tabs and unsaved drafts from locally written checkpoints, subject to separate session recovery limits. Input since the latest checkpoint may be lost after an unexpected exit, and undo history does not survive a restart. Save important work manually and keep separate backups. Drafts and backups are stored as plain text.
+
+Open source and the Store version
+Runepad is open source under the MIT license, with installers on GitHub. Core editing features are also available in the open-source release. Buying through Microsoft Store provides convenient installation and updates while supporting ongoing maintenance.

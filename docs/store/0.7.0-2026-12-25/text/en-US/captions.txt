@@ -1,0 +1,5 @@
+Your everyday editing workspace: Organize drafts, config files and code snippets in tabs and a file tree. Check line, word-count and encoding information in the status bar.
+Make room for your writing: Press F11 to hide tools and navigation. Shortcuts for finding text, switching tabs and saving remain available.
+Find and replace in one place: Locate and replace text from one panel, with case-sensitive, whole-word and regular-expression options.
+Choose the right text encoding: Reopen with a chosen encoding or set the encoding for the next save. Save edits to a separate file before reopening.
+Switch open tabs with Ctrl+P: Filter your open tabs by file name or path. This switcher does not search unopened files.

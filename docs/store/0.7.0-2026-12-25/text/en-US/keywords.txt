@@ -1,0 +1,7 @@
+text editor
+notepad
+Markdown
+config files
+code snippets
+find and replace
+text encoding

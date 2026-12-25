@@ -1,0 +1,1 @@
+A lightweight native text editor for everyday writing, config files and code snippets. Work locally with tabs, focus mode, find and replace, and encoding tools.
