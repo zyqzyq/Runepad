@@ -254,6 +254,7 @@ impl Workspace {
     fn save_folders(&mut self, cx: &mut Cx) {
         self.layout
             .set_folder_roots(self.tree.roots.iter().map(Root::saved).collect());
+        self.explore_roots_changed(cx);
         self.schedule(cx);
     }
 

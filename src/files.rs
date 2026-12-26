@@ -143,6 +143,9 @@ impl Loaded {
 struct Opened {
     path: PathBuf,
     result: Result<Loaded, String>,
+    // Only ordinary opens can fall back to the UTF-8 browser. An explicit
+    // encoding request must never silently switch to a different decoder.
+    read_only: bool,
 }
 
 impl Opened {
@@ -158,7 +161,11 @@ impl Opened {
         } else {
             path
         };
-        Self { path, result }
+        Self {
+            path,
+            result,
+            read_only: false,
+        }
     }
 
     fn read(path: PathBuf, reserved: &[PathBuf]) -> Self {
@@ -167,7 +174,13 @@ impl Opened {
                 .iter()
                 .try_fold(t, |file, path| file.check_pending(Some(path)))
         });
-        Self::new(path, result)
+        let mut opened = Self::new(path, result);
+        opened.read_only = opened.result.is_err()
+            && exceeds_open_limit(&opened.path)
+            && !reserved.iter().any(|p| {
+                storage::same_entry(p, &opened.path) || storage::same_file(p, &opened.path)
+            });
+        opened
     }
 
     fn batch(mut paths: Vec<PathBuf>, reserved: &[PathBuf]) -> Vec<Self> {
@@ -392,7 +405,14 @@ impl Workspace {
     fn accept_files(&mut self, batch: Vec<Opened>, w: &mut Window, cx: &mut Cx) {
         let mut active = None;
         let mut recent = Vec::with_capacity(batch.len());
-        for Opened { path, result } in batch {
+        let mut preview = None;
+        let mut skipped = 0;
+        for Opened {
+            path,
+            result,
+            read_only,
+        } in batch
+        {
             match result.and_then(|t| t.check_pending(self.pending_save.as_deref())) {
                 Ok(t) => {
                     if t.doc
@@ -446,6 +466,18 @@ impl Workspace {
                         self.read_again(i, false, None, w, cx);
                     }
                 }
+                Err(_)
+                    if read_only
+                        && !self.pending_save.as_ref().is_some_and(|p| {
+                            storage::same_entry(p, &path) || storage::same_file(p, &path)
+                        }) =>
+                {
+                    if preview.is_none() {
+                        preview = Some(path);
+                    } else {
+                        skipped += 1;
+                    }
+                }
                 Err(e) => self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx),
             }
         }
@@ -453,6 +485,25 @@ impl Workspace {
             self.remember_batch(recent, cx);
             self.activate(i, w, cx);
             self.sync_watch();
+        }
+        if let Some(path) = preview {
+            if self.tabs.is_empty() {
+                self.new_tab(w, cx);
+            }
+            self.open_read_only(path, false, w, cx);
+            if skipped != 0 {
+                self.warn(
+                    format!(
+                        "{} · {skipped} {}",
+                        self.tr(
+                            "一次只能只读预览一个大文件",
+                            "Only one large file can be previewed at a time"
+                        ),
+                        self.tr("个文件未打开", "files skipped")
+                    ),
+                    cx,
+                );
+            }
         }
     }
 
@@ -486,7 +537,10 @@ impl Workspace {
                     return this
                         .when_ui_ready(w, cx, move |s, w, cx| s.open_recent(requested, w, cx));
                 }
-                if opened.result.is_err() && this.open_tab(&opened.path).is_none() {
+                if opened.result.is_err()
+                    && !opened.read_only
+                    && this.open_tab(&opened.path).is_none()
+                {
                     this.layout.recent.retain(|p| p != &requested);
                     menus::native(&this.layout, cx);
                     this.schedule(cx);

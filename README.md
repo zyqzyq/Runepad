@@ -58,11 +58,11 @@ cargo run --release --locked -- README.md CHANGELOG.md
 
 ## 常用操作
 
-**源码新增功能，尚未发布。** 用 Ctrl+Shift+F 在目录、文件名和已打开的草稿中[跨文件查找](docs/SEARCH-TOOLS.md)，Ctrl+Shift+T 重开刚关闭的文件。右键标签可固定，右键文件树可新建或重命名。更多操作见[书签和语言模式](docs/UI.md#标签与文件工具)。
+**源码新增功能，尚未发布。** 选中文字后按 Ctrl+F 或 Ctrl+R，点「选区内」即可限定[查找替换范围](docs/UI.md#查找与替换)。Ctrl+Shift+F 打开[跨文件查找](docs/SEARCH-TOOLS.md)，可用「全部目录」统一搜索多个文件夹中的内容或文件名。Ctrl+Shift+T 重开刚关闭的文件。右键标签可固定，右键文件树可新建或重命名。更多操作见[书签和语言模式](docs/UI.md#标签与文件工具)。
 
 - Ctrl+Shift+O 选择一个或多个目录替换当前目录列表。用「文件 → 添加文件夹」或拖入目录追加。拖动根目录可排序，Ctrl+Shift+E 定位当前文件。
 - 「格式」提供 [JSON、行操作、编码转换和列编辑](docs/TEXT-TOOLS.md)。
-- 「视图 → 比较与预览」可[比较两个版本、预览 Markdown、追踪日志、只读浏览大文件](docs/PREVIEWS.md)。
+- 「视图 → 比较与预览」可[比较两个版本、预览 Markdown、追踪日志、只读浏览大文件](docs/PREVIEWS.md)。直接打开超过 10 MiB 的 UTF-8 文件时会转到只读预览，在右侧按 Ctrl+F 可[查找整个文件](docs/PREVIEWS.md#在只读文件中查找)。
 - 「文件 → 本地历史」可为当前路径开启[本地明文版本](docs/MIGRATION.md#本地文本历史)，默认关闭。
 
 以下操作适用于 v0.7.0 和当前源码。

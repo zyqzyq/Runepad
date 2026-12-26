@@ -16,6 +16,7 @@ enum Action {
     Case,
     Mode(Mode),
     Context,
+    AllFolders,
     ResetFolder,
 }
 
@@ -50,7 +51,10 @@ fn chip(
                         panel.options.mode = if selected { Mode::Literal } else { mode }
                     }
                     Action::Context => panel.options.context = !selected,
-                    Action::ResetFolder => panel.options.folder = None,
+                    Action::AllFolders if !selected => panel.choice = FolderChoice::All,
+                    Action::AllFolders | Action::ResetFolder => {
+                        panel.choice = FolderChoice::Current
+                    }
                 }
                 panel.query.focus_handle(cx).focus(w, cx);
                 s.run_explore(cx);
@@ -93,10 +97,72 @@ fn excerpt(row: &engine::Hit, p: Palette) -> StyledText {
 impl Workspace {
     fn result_row(&self, index: usize, p: Palette, cx: &mut Cx) -> Option<AnyElement> {
         let panel = self.explore.panel.as_ref()?;
-        let row = panel.report.rows.get(index)?;
         let selected = index == panel.selected;
+        let height = px(if matches!(panel.scope, Scope::Open | Scope::Folders) {
+            46.
+        } else {
+            28.
+        });
+        let item = *panel.rows.get(index)?;
+        let hit_index = match item {
+            ResultRow::Folder(group_index) => {
+                let group = panel.report.groups.get(group_index)?;
+                let expanded = !panel.collapsed.contains(&group_index);
+                let mut count = group.matches.to_string();
+                if group.skipped > 0 {
+                    count.push_str(&format!(
+                        " · {} {}",
+                        group.skipped,
+                        self.tr("项跳过", "skipped")
+                    ));
+                }
+                let hint = menus::display_path(&group.root);
+                let request = panel.cancelled.clone();
+                let row = h_flex()
+                    .id(("explore-root", group_index))
+                    .test_support()
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!("{hint} · {count}"))
+                    .aria_selected(selected)
+                    .aria_expanded(expanded)
+                    .h(height)
+                    .w_full()
+                    .px_2()
+                    .gap_1p5()
+                    .rounded_md()
+                    .bg(if selected { p.selected } else { p.chrome })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    .child(ui::icon(if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(group.label.clone()),
+                    )
+                    .child(div().text_size(px(12.)).text_color(p.sub).child(count))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.explore.panel.as_ref().is_some_and(|p| {
+                            Arc::ptr_eq(&p.cancelled, &request) && p.rows.get(index) == Some(&item)
+                        }) {
+                            s.choose_result(index, w, cx);
+                        }
+                    }));
+                return Some(row.into_any_element());
+            }
+            ResultRow::Hit(hit_index) => hit_index,
+        };
+        let row = panel.report.rows.get(hit_index)?;
         let path = row.source.title.clone();
-        let first = index == 0 || !Arc::ptr_eq(&row.source, &panel.report.rows[index - 1].source);
+        let first =
+            hit_index == 0 || !Arc::ptr_eq(&row.source, &panel.report.rows[hit_index - 1].source);
         let file_label = if row.number == 0 {
             path.clone()
         } else {
@@ -109,13 +175,7 @@ impl Workspace {
             .role(Role::ListBoxOption)
             .aria_label(file_label)
             .aria_selected(selected)
-            .h(px(
-                if panel.scope == Scope::Open || panel.scope == Scope::Folders {
-                    46.
-                } else {
-                    28.
-                },
-            ))
+            .h(height)
             .w_full()
             .justify_center()
             .px_2()
@@ -126,6 +186,12 @@ impl Workspace {
             .when(!selected, |el| el.hover(move |s| s.bg(p.hover)))
             .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
             .when(matches!(panel.scope, Scope::Open | Scope::Folders), |el| {
+                let groups = &panel.report.groups;
+                let path = groups
+                    .get(groups.partition_point(|g| g.rows.end <= hit_index))
+                    .and_then(|g| row.source.path.as_deref()?.strip_prefix(&g.root).ok())
+                    .map(menus::display_path)
+                    .unwrap_or(path);
                 el.child(
                     div()
                         .truncate()
@@ -165,7 +231,8 @@ impl Workspace {
                 if s.explore
                     .panel
                     .as_ref()
-                    .and_then(|p| p.report.rows.get(index))
+                    .filter(|p| p.rows.get(index) == Some(&ResultRow::Hit(hit_index)))
+                    .and_then(|p| p.report.rows.get(hit_index))
                     .is_some_and(|h| Arc::ptr_eq(&h.source, &source))
                 {
                     s.choose_result(index, w, cx);
@@ -277,7 +344,7 @@ impl Workspace {
             }
             s
         };
-        let summary = if report.rows.is_empty() {
+        let summary = if panel.rows.is_empty() {
             self.tr("Esc 关闭", "Esc to close").to_owned()
         } else if report.limited {
             format!("{} · {}", self.tr("部分结果", "Partial"), report.matches)
@@ -285,7 +352,7 @@ impl Workspace {
             note.clone()
         };
         let weak = cx.weak_entity();
-        let list = uniform_list("explore-results", report.rows.len(), move |range, _, cx| {
+        let list = uniform_list("explore-results", panel.rows.len(), move |range, _, cx| {
             weak.update(cx, |s, cx| {
                 range
                     .filter_map(|i| s.result_row(i, p, cx))
@@ -469,11 +536,34 @@ impl Workspace {
                         .pb_1()
                         .gap_1()
                         .when(folders, |row| {
-                            let folder = panel
-                                .folder()
-                                .map(menus::display_path)
-                                .unwrap_or_else(|| self.tr("未指定目录", "No folder").to_owned());
-                            row.child(
+                            let all = matches!(panel.choice, FolderChoice::All);
+                            let folder =
+                                panel.folder().map(menus::display_path).unwrap_or_else(|| {
+                                    if all {
+                                        format!(
+                                            "{} {}",
+                                            panel.roots.len(),
+                                            self.tr("个目录", "folders")
+                                        )
+                                    } else {
+                                        self.tr("未指定目录", "No folder").to_owned()
+                                    }
+                                });
+                            row.when(panel.roots.len() > 1, |row| {
+                                row.child(chip(
+                                    "all-folders",
+                                    self.tr("全部目录", "All folders"),
+                                    self.tr(
+                                        "在所有已打开的文件夹中查找",
+                                        "Search all open folders",
+                                    ),
+                                    all,
+                                    p,
+                                    Action::AllFolders,
+                                    cx,
+                                ))
+                            })
+                            .child(
                                 tool(
                                     "explore-folder",
                                     "folder-open",
@@ -493,17 +583,20 @@ impl Workspace {
                                         Tooltip::new(folder.clone()).build(w, cx)
                                     }),
                             )
-                            .when(options.folder.is_some(), |row| {
-                                row.child(chip(
-                                    "all-folders",
-                                    "×",
-                                    self.tr("重置目录", "Reset folder"),
-                                    false,
-                                    p,
-                                    Action::ResetFolder,
-                                    cx,
-                                ))
-                            })
+                            .when(
+                                matches!(panel.choice, FolderChoice::Custom(_)),
+                                |row| {
+                                    row.child(chip(
+                                        "reset-folder",
+                                        "×",
+                                        self.tr("重置目录", "Reset folder"),
+                                        false,
+                                        p,
+                                        Action::ResetFolder,
+                                        cx,
+                                    ))
+                                },
+                            )
                         })
                         .child(
                             div().flex_1().min_w_0().child(
@@ -525,8 +618,8 @@ impl Workspace {
                     .id("explore-list")
                     .role(Role::ListBox)
                     .aria_label(title)
-                    .when(!report.rows.is_empty(), |el| el.child(list))
-                    .when(report.rows.is_empty(), |el| {
+                    .when(!panel.rows.is_empty(), |el| el.child(list))
+                    .when(panel.rows.is_empty(), |el| {
                         el.flex()
                             .items_center()
                             .justify_center()

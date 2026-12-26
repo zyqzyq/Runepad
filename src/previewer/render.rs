@@ -1,5 +1,5 @@
 use super::*;
-use component::{Disableable, h_flex, text::TextView, tooltip::Tooltip, v_flex};
+use component::{Disableable, h_flex, input, text::TextView, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use ui::{Palette, icon, tool};
 
@@ -138,6 +138,34 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
+            .when_some(
+                match content {
+                    Content::Browser(b) => Some(b),
+                    _ => None,
+                },
+                |el, b| {
+                    let open = b.find.is_some();
+                    el.child(
+                        tool(
+                            "file-find",
+                            "search",
+                            if open {
+                                self.tr("关闭全文查找", "Close file search")
+                            } else {
+                                self.tr("查找整个文件", "Search entire file")
+                            },
+                        )
+                        .when(open, |button| button.bg(p.selected).text_color(p.accent))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if open {
+                                s.hide_file_find(w, cx);
+                            } else {
+                                s.show_file_find(w, cx);
+                            }
+                        })),
+                    )
+                },
+            )
             .child(
                 tool("preview-close", "x", self.tr("关闭预览", "Close preview")).on_click(
                     cx.listener(|s, _, w, cx| {
@@ -260,7 +288,7 @@ impl Workspace {
                     .into_any_element()
             }
             Content::Markdown { .. } => busy(),
-            Content::Browser(browser) => self.file_view(browser, width, p, cx),
+            Content::Browser(browser) => self.file_view(browser, width, viewport.height, p, cx),
         };
         panel.child(body).into_any_element()
     }
@@ -383,19 +411,49 @@ impl Workspace {
         panel.into_any_element()
     }
 
-    fn file_view(&self, browser: &Browser, width: Pixels, p: Palette, cx: &mut Cx) -> AnyElement {
+    fn file_view(
+        &self,
+        browser: &Browser,
+        width: Pixels,
+        height: Pixels,
+        p: Palette,
+        cx: &mut Cx,
+    ) -> AnyElement {
         let path = browser.path.clone();
-        let mut panel = v_flex().flex_1().min_h_0().child(
-            h_flex()
-                .px_2()
-                .h(px(28.))
-                .gap_2()
-                .flex_shrink_0()
-                .bg(p.strip)
-                .text_size(px(12.))
-                .text_color(p.sub)
-                .child(label("preview-path", &menus::display_path(&path), None)),
-        );
+        let mut panel = v_flex()
+            .flex_1()
+            .min_h_0()
+            .id("file-browser")
+            .track_focus(&browser.focus)
+            .key_context("ReadOnlyBrowser")
+            .capture_action(cx.listener(|s, _: &input::Search, w, cx| {
+                cx.stop_propagation();
+                s.show_file_find(w, cx);
+            }))
+            .capture_action(cx.listener(|s, _: &input::Escape, w, cx| {
+                cx.stop_propagation();
+                if s.composing(cx) {
+                    return;
+                }
+                if matches!(&s.previewer.content, Some(Content::Browser(b)) if b.find.is_some()) {
+                    s.hide_file_find(w, cx);
+                } else {
+                    s.focus_before_open(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|s, _: &ui::FindNext, w, cx| s.step_file_hit(true, w, cx)))
+            .on_action(cx.listener(|s, _: &ui::FindPrevious, w, cx| s.step_file_hit(false, w, cx)))
+            .child(
+                h_flex()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .bg(p.strip)
+                    .text_size(px(12.))
+                    .text_color(p.sub)
+                    .child(label("preview-path", &menus::display_path(&path), None)),
+            );
         if let Some(error) = &browser.error {
             let retry = path.clone();
             let following = browser.following;
@@ -418,6 +476,9 @@ impl Workspace {
                     ),
             );
         }
+        if let Some(f) = &browser.find {
+            panel = panel.child(self.file_find_view(f, width, height, p, cx));
+        }
         let Some(page) = &browser.page else {
             if browser.error.is_none() {
                 panel = panel.child(div().p_2().child(self.tr("正在读取…", "Loading…")));
@@ -426,7 +487,7 @@ impl Workspace {
         };
         // Seeking by size keeps multi-gigabyte logs practical without
         // building a line index or reading the skipped pages.
-        if page.stamp.len > pages::BLOCK {
+        if browser.find.is_none() && page.stamp.len > pages::BLOCK {
             let track = std::rc::Rc::new(std::cell::Cell::new(None));
             let measured = track.clone();
             let len = page.stamp.len;
@@ -567,14 +628,16 @@ impl Workspace {
         } else {
             format!("{}–{} / {total} B", page.start, page.end)
         };
-        panel = panel.child(nav).child(
-            h_flex()
-                .h(px(24.))
-                .px_2()
-                .text_size(px(11.))
-                .text_color(p.sub)
-                .child(label("file-offset", &status, None)),
-        );
+        if browser.find.is_none() {
+            panel = panel.child(nav).child(
+                h_flex()
+                    .h(px(24.))
+                    .px_2()
+                    .text_size(px(11.))
+                    .text_color(p.sub)
+                    .child(label("file-offset", &status, None)),
+            );
+        }
         if page.rows.is_empty() {
             return panel
                 .child(div().p_2().child(self.tr("文件为空", "Empty file")))
@@ -582,12 +645,21 @@ impl Workspace {
         }
         let font = self.editor_font.clone();
         let chunk = page.clone();
+        let active = browser.find.as_ref().and_then(|f| f.highlight.clone());
+        let focus = browser.focus.clone();
         panel
             .child(
                 uniform_list("page-rows", chunk.rows.len(), move |range, _, _| {
                     range
                         .filter_map(|i| {
-                            let line = &chunk.text[chunk.rows.get(i)?.clone()];
+                            let row = chunk.rows.get(i)?;
+                            let line = &chunk.text[row.clone()];
+                            let offset = chunk.start + row.start as u64;
+                            let span = active.as_ref().and_then(|hit| {
+                                let start = hit.start.saturating_sub(offset);
+                                let end = hit.end.saturating_sub(offset).min(line.len() as u64);
+                                (start < end).then_some(start as usize..end as usize)
+                            });
                             let color = if line.contains("ERROR") {
                                 Hsla::from(rgb(0xdc5361))
                             } else if line.contains("WARN") {
@@ -606,12 +678,21 @@ impl Workspace {
                                     .text_color(color)
                                     .whitespace_nowrap()
                                     .overflow_x_scroll()
-                                    .child(line.to_owned()),
+                                    .when(span.is_some(), |el| el.bg(p.selected))
+                                    .child(super::find::marked(line, span, p)),
                             )
                         })
                         .collect::<Vec<_>>()
                 })
                 .track_scroll(&self.previewer.scroll)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, w, cx| {
+                        if !s.composing(cx) {
+                            focus.focus(w, cx);
+                        }
+                    }),
+                )
                 .on_scroll(cx.listener(|s, event: &ScrollEvent, _, cx| {
                     if event.delta.pixel_delta(px(23.)).y > px(0.) {
                         s.previewer.pause(true);

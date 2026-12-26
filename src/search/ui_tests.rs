@@ -112,7 +112,14 @@ fn keyboard_finds_whole_js_identifiers_and_replaces_them_once(cx: &mut TestAppCo
     cx.update_window(app.window.into(), |_, w, cx| w.press("enter", cx))
         .unwrap();
     assert_eq!(preview(&app, cx), vec![13..16]);
-    for id in ["rx-select", "rx-prev", "rx-next", "rx-replace", "rx-all"] {
+    for id in [
+        "rx-scope",
+        "rx-select",
+        "rx-prev",
+        "rx-next",
+        "rx-replace",
+        "rx-all",
+    ] {
         app.key(cx, "tab");
         focused(cx, id);
     }
@@ -123,6 +130,127 @@ fn keyboard_finds_whole_js_identifiers_and_replaces_them_once(cx: &mut TestAppCo
     app.key(cx, "escape");
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), original);
+}
+
+fn select_body(app: &Fixture, cx: &mut TestAppContext, span: Range<usize>) {
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        let editor = s.tabs[s.layout.active].editor.clone();
+        editor.update(cx, |e, cx| e.set_selected_range(span, cx));
+    });
+}
+
+fn click(app: &Fixture, cx: &mut TestAppContext, id: &'static str) {
+    cx.update_window(app.window.into(), |_, w, cx| w.click(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+}
+
+#[gpui_kit::test]
+fn scoped_seed_preserves_tabs_and_literal_backslashes(cx: &mut TestAppContext) {
+    for shortcut in ["f", "alt-f"] {
+        let app = Fixture::new(cx, "a\tb\\t a\tb\\t");
+        select_body(&app, cx, 0..5);
+        app.shortcut(cx, shortcut);
+        app.key(cx, "tab");
+        app.input(cx, "X");
+        click(&app, cx, "rx-scope");
+        assert_eq!(preview(&app, cx), vec![0..5]);
+        click(&app, cx, "rx-all");
+        assert_eq!(app.text(cx), "X a\tb\\t");
+    }
+}
+
+#[gpui_kit::test]
+fn scoped_regex_keeps_original_bounds_during_navigation_and_growing_replacements(
+    cx: &mut TestAppContext,
+) {
+    let original = "a0\na1\na2\na3";
+    let app = Fixture::new(cx, original);
+    select_body(&app, cx, 3..8);
+    app.shortcut(cx, "alt-f");
+    app.input(cx, r"a(\d)");
+    app.key(cx, "tab");
+    app.input(cx, "值$1");
+    click(&app, cx, "rx-scope");
+    assert_eq!(preview(&app, cx), vec![3..5, 6..8]);
+    click(&app, cx, "rx-next");
+    assert_eq!(app.selections(cx), vec![3..5]);
+    click(&app, cx, "rx-prev");
+    assert_eq!(app.selections(cx), vec![6..8]);
+    click(&app, cx, "rx-next");
+    click(&app, cx, "rx-replace");
+    assert_eq!(app.text(cx), "a0\n值1\na2\na3");
+    assert_eq!(preview(&app, cx), vec![8..10]);
+    click(&app, cx, "rx-all");
+    assert_eq!(app.text(cx), "a0\n值1\n值2\na3");
+    assert!(preview(&app, cx).is_empty());
+
+    app.key(cx, "escape");
+    app.shortcut(cx, "n");
+    app.input(cx, "other");
+    app.key(cx, "ctrl-tab");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "a0\n值1\na2\na3");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), original);
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "other");
+}
+
+#[gpui_kit::test]
+fn scoped_find_all_resets_when_closed_and_cancels_outstanding_whole_file_changes(
+    cx: &mut TestAppContext,
+) {
+    let app = Fixture::new(cx, "a a a a");
+    select_body(&app, cx, 2..5);
+    app.shortcut(cx, "f");
+    app.input(cx, "a");
+    app.key(cx, "tab");
+    app.input(cx, "x");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("rx-all", cx);
+        w.click("rx-scope", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "a a a a");
+    assert_eq!(preview(&app, cx), vec![2..3, 4..5]);
+    click(&app, cx, "rx-select");
+    let mut ranges = app.selections(cx);
+    ranges.sort_by_key(|r| r.start);
+    assert_eq!(ranges, vec![2..3, 4..5]);
+    app.key(cx, "escape");
+    select_body(&app, cx, 0..0);
+    app.shortcut(cx, "f");
+    assert_eq!(preview(&app, cx), vec![0..1, 2..3, 4..5, 6..7]);
+}
+
+#[gpui_kit::test]
+fn empty_or_stale_scope_never_falls_back_to_full_document_replace(cx: &mut TestAppContext) {
+    for remove_by_search in [true, false] {
+        let app = Fixture::new(cx, "a a a");
+        select_body(&app, cx, 2..3);
+        app.shortcut(cx, "r");
+        click(&app, cx, "rx-scope");
+        if remove_by_search {
+            click(&app, cx, "rx-all");
+        } else {
+            cx.update_window(app.window.into(), |_, w, cx| {
+                let editor = app.view.read(cx).tabs[0].editor.clone();
+                editor.update(cx, |e, cx| e.replace("", w, cx));
+            })
+            .unwrap();
+            app.render(cx);
+        }
+        assert_eq!(app.text(cx), "a  a");
+        assert!(preview(&app, cx).is_empty());
+        click(&app, cx, "rx-all");
+        assert_eq!(app.text(cx), "a  a");
+        click(&app, cx, "rx-scope");
+        assert_eq!(preview(&app, cx), vec![0..1, 3..4]);
+    }
 }
 
 #[gpui_kit::test]

@@ -100,6 +100,7 @@ pub(super) fn bind(cx: &mut App) {
         primary!("q", &Quit),
         KeyBinding::new("f3", FindNext, scope),
         KeyBinding::new("shift-f3", FindPrevious, scope),
+        KeyBinding::new("escape", component::input::Escape, Some("ReadOnlyBrowser")),
         KeyBinding::new("ctrl-tab", NextTab, scope),
         KeyBinding::new("ctrl-shift-tab", PrevTab, scope),
         KeyBinding::new("alt-z", Wrap, scope),
@@ -386,7 +387,13 @@ impl Workspace {
                         .gap_1p5()
                         .child(div().text_size(px(13.)).child(label))
                 })
-                .on_click(cx.listener(move |s, _, w, cx| s.find(replace, false, true, w, cx)))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if !replace && s.previewer.browser_focused(w, cx) {
+                        s.show_file_find(w, cx);
+                    } else {
+                        s.find(replace, false, true, w, cx);
+                    }
+                }))
         };
 
         // Keep GPUI's platform controls and the uninterrupted drag area between
@@ -1086,6 +1093,7 @@ impl Render for Workspace {
             );
         // Kit blocks native input in read-only mode. Workspace commands can
         // also edit programmatically (line operations, comments and replace).
+        let browser_focus = preview_width > px(0.) && self.previewer.browser_focused(w, cx);
         let root = root
             .key_context(if self.explore.visible() {
                 "RunepadExplore"
@@ -1094,8 +1102,12 @@ impl Render for Workspace {
             } else {
                 "Runepad"
             })
+            .when(browser_focus, |root| search::guard_preedit(root, cx))
             .when(
-                !tab.placeholder() && self.navigator.is_none() && !self.explore.visible(),
+                !tab.placeholder()
+                    && self.navigator.is_none()
+                    && !self.explore.visible()
+                    && !browser_focus,
                 |root| {
                     self.search_keys(root, cx)
                         .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))

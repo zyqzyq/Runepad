@@ -4,8 +4,10 @@ use super::*;
 use component::WindowExt;
 
 mod compare;
+mod find;
 mod pages;
 mod render;
+mod search;
 
 const MAX_DIFF_BYTES: usize = storage::OPEN_LIMIT as usize;
 
@@ -67,6 +69,8 @@ struct SideBySide {
 
 struct Browser {
     path: PathBuf,
+    focus: FocusHandle,
+    find: Option<Box<find::FileFind>>,
     following: bool,
     paused: bool,
     page: Option<Arc<pages::Page>>,
@@ -188,7 +192,7 @@ impl Workspace {
         if matches!(kind, Kind::LargeFile | Kind::Tail) {
             let following = kind == Kind::Tail;
             if following && let Some(path) = active.doc.path.clone() {
-                self.browse_file(path, pages::Location::End, true, cx);
+                self.open_read_only(path, true, w, cx);
                 return;
             }
             let dialog = rfd::AsyncFileDialog::new()
@@ -198,14 +202,9 @@ impl Workspace {
                 w,
                 cx,
                 async move { dialog.pick_file().await },
-                move |s, file, _, cx| {
+                move |s, file, w, cx| {
                     if let Some(file) = file {
-                        let location = if following {
-                            pages::Location::End
-                        } else {
-                            pages::Location::Offset(0)
-                        };
-                        s.browse_file(file.path().to_owned(), location, following, cx);
+                        s.open_read_only(file.path().to_owned(), following, w, cx);
                     }
                 },
             );
@@ -392,6 +391,30 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn open_read_only(
+        &mut self,
+        path: PathBuf,
+        following: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.composing(cx) {
+            return;
+        }
+        let location = if following {
+            pages::Location::End
+        } else {
+            pages::Location::Offset(0)
+        };
+        self.browse_file(path, location, following, cx);
+        if !self.explore.visible()
+            && self.navigator.is_none()
+            && let Some(Content::Browser(b)) = &self.previewer.content
+        {
+            b.focus.focus(w, cx);
+        }
+    }
+
     fn browse_file(
         &mut self,
         path: PathBuf,
@@ -399,8 +422,17 @@ impl Workspace {
         following: bool,
         cx: &mut Cx,
     ) {
+        if self.composing(cx) {
+            return;
+        }
+        let focus = match &self.previewer.content {
+            Some(Content::Browser(b)) if b.path == path => b.focus.clone(),
+            _ => cx.focus_handle(),
+        };
         let serial = self.previewer.reset(Some(Content::Browser(Browser {
             path: path.clone(),
+            focus,
+            find: None,
             following,
             paused: false,
             page: None,
@@ -408,14 +440,20 @@ impl Workspace {
             additions: None,
             error: None,
         })));
+        let store = self.store.clone();
+        let reserved = self.tr("会话保留路径", "Reserved session path");
         // Polling is independent of document watch registrations. Cancelling
         // this task cannot stop monitoring an editable tab for the same path.
         self.previewer.task = Some(cx.spawn(async move |weak, cx| {
             let mut previous = None;
             loop {
                 let input = path.clone();
+                let store = store.clone();
                 let result = cx
                     .background_spawn(async move {
+                        if store.is_internal(&input) {
+                            return Err(reserved.to_owned());
+                        }
                         pages::read(&input, location, previous).map_err(|error| error.to_string())
                     })
                     .await;

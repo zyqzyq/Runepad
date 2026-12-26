@@ -23,6 +23,18 @@ pub(super) enum Scope {
     Lines,
 }
 
+enum FolderChoice {
+    Current,
+    All,
+    Custom(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultRow {
+    Folder(usize),
+    Hit(usize),
+}
+
 #[derive(Default)]
 pub(super) struct Explore {
     panel: Option<Panel>,
@@ -37,6 +49,8 @@ struct Panel {
     _events: [Subscription; 2],
     scope: Scope,
     options: Options,
+    choice: FolderChoice,
+    roots: Vec<PathBuf>,
     default_folder: Option<PathBuf>,
     previous: Option<FocusHandle>,
     scroll: UniformListScrollHandle,
@@ -44,6 +58,10 @@ struct Panel {
     job: Option<Task<()>>,
     cancelled: Arc<AtomicBool>,
     report: Report,
+    // Collapsing a group changes only the visible list. Copy and export
+    // still use all matching lines, excluding headers and context.
+    rows: Vec<ResultRow>,
+    collapsed: std::collections::HashSet<usize>,
     note: Option<&'static str>,
     // When a source path is ambiguous the user must explicitly choose.
     location: Option<jump::Location>,
@@ -51,10 +69,36 @@ struct Panel {
 
 impl Panel {
     fn folder(&self) -> Option<&Path> {
-        self.options
-            .folder
-            .as_deref()
-            .or(self.default_folder.as_deref())
+        match &self.choice {
+            FolderChoice::Current => self.default_folder.as_deref(),
+            FolderChoice::Custom(path) => Some(path),
+            FolderChoice::All => None,
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        if self.report.groups.is_empty() {
+            self.rows
+                .extend((0..self.report.rows.len()).map(ResultRow::Hit));
+        } else {
+            for (i, group) in self.report.groups.iter().enumerate() {
+                self.rows.push(ResultRow::Folder(i));
+                if !self.collapsed.contains(&i) {
+                    self.rows.extend(group.rows.clone().map(ResultRow::Hit));
+                }
+            }
+        }
+    }
+
+    fn clear_results(&mut self) {
+        self.cancel();
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.report = Report::default();
+        self.rows.clear();
+        self.collapsed.clear();
+        self.note = None;
     }
 
     fn cancel(&mut self) {
@@ -121,15 +165,8 @@ impl Workspace {
         }
         self.explore.location_request += 1;
         self.explore.jump = None;
-        // Keep a single directory scope for this panel, even if the active
-        // document changes while an asynchronous search is running.
-        let default_folder = self.tabs[self.layout.active]
-            .doc
-            .path
-            .as_deref()
-            .and_then(|path| self.tree.root_for_file(path))
-            .or_else(|| self.layout.root_paths().next())
-            .map(Path::to_owned);
+        // Changing the active document alone must not redirect the search.
+        let default_folder = self.default_search_folder();
         if scope == Scope::Folders && default_folder.is_none() {
             scope = Scope::Open;
         }
@@ -197,6 +234,8 @@ impl Workspace {
             _events: events,
             previous,
             scope,
+            choice: FolderChoice::Current,
+            roots: self.root_paths(),
             default_folder,
             options: Options {
                 query: seed,
@@ -208,10 +247,64 @@ impl Workspace {
             job: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             report: Report::default(),
+            rows: Vec::new(),
+            collapsed: Default::default(),
             note: None,
             location: None,
         });
         self.run_explore(cx);
+    }
+
+    fn default_search_folder(&self) -> Option<PathBuf> {
+        self.tabs
+            .get(self.layout.active)
+            .and_then(|tab| tab.doc.path.as_deref())
+            .and_then(|path| self.tree.root_for_file(path))
+            .or_else(|| self.layout.root_paths().next())
+            .map(Path::to_owned)
+    }
+
+    // A delayed drop or folder picker can commit after the overlay opens.
+    // A mere expansion or collapse must not restart a running search.
+    pub(crate) fn explore_roots_changed(&mut self, cx: &mut Cx) {
+        let Some(panel) = &self.explore.panel else {
+            return;
+        };
+        if panel.location.is_some()
+            || panel
+                .roots
+                .iter()
+                .map(PathBuf::as_path)
+                .eq(self.layout.root_paths())
+        {
+            return;
+        }
+        let roots = self.root_paths();
+        let default_folder = self.default_search_folder();
+        let changed = self.tr(
+            "目录列表已更改，请刷新查找。",
+            "Folders changed. Refresh the search.",
+        );
+        let Some(panel) = &mut self.explore.panel else {
+            return;
+        };
+        let affected = match panel.choice {
+            FolderChoice::Current => panel.default_folder != default_folder,
+            FolderChoice::Custom(_) => false,
+            FolderChoice::All => true,
+        };
+        panel.roots = roots;
+        panel.default_folder = default_folder;
+        if panel.roots.len() < 2 && matches!(panel.choice, FolderChoice::All) {
+            panel.choice = FolderChoice::Current;
+        }
+        if affected && matches!(panel.scope, Scope::Folders | Scope::Names) {
+            panel.clear_results();
+            if !panel.options.query.is_empty() {
+                panel.note = Some(changed);
+            }
+        }
+        cx.notify();
     }
 
     fn run_explore(&mut self, cx: &mut Cx) {
@@ -221,11 +314,7 @@ impl Workspace {
         let Some(panel) = self.explore.panel.as_mut() else {
             return;
         };
-        panel.cancel();
-        panel.selected = 0;
-        panel.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        panel.report = Report::default();
-        panel.note = None;
+        panel.clear_results();
         cx.notify();
         let scope = panel.scope;
         let mut options = panel.options.clone();
@@ -238,7 +327,11 @@ impl Workspace {
         if scope == Scope::Lines {
             options.globs.clear();
         }
-        let roots: Vec<_> = panel.folder().map(Path::to_owned).into_iter().collect();
+        let roots = if matches!(panel.choice, FolderChoice::All) {
+            panel.roots.clone()
+        } else {
+            panel.folder().map(Path::to_owned).into_iter().collect()
+        };
         if matches!(scope, Scope::Folders | Scope::Names) && roots.is_empty() {
             let note = self.tr("请先选择目录", "Choose a folder first");
             if let Some(panel) = &mut self.explore.panel {
@@ -298,6 +391,13 @@ impl Workspace {
                 {
                     p.note = note;
                     p.report = result.unwrap_or_default();
+                    p.rebuild_rows();
+                    p.selected = p
+                        .rows
+                        .iter()
+                        .position(|row| matches!(row, ResultRow::Hit(_)))
+                        .unwrap_or(0);
+                    p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
                     p.job = None;
                     cx.notify();
                 }
@@ -324,7 +424,7 @@ impl Workspace {
             return;
         }
         if let Some(p) = &mut self.explore.panel {
-            let n = p.report.rows.len();
+            let n = p.rows.len();
             if n > 0 {
                 p.selected = (p.selected + if next { 1 } else { n - 1 }) % n;
                 p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
@@ -348,7 +448,7 @@ impl Workspace {
                 if let Some(p) = &mut s.explore.panel {
                     p.query.focus_handle(cx).focus(w, cx);
                     if let Some(folder) = choice {
-                        p.options.folder = Some(folder.path().to_owned());
+                        p.choice = FolderChoice::Custom(folder.path().to_owned());
                         s.run_explore(cx);
                     }
                 }

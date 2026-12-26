@@ -817,6 +817,7 @@ impl Workspace {
     fn composing(&self, cx: &App) -> bool {
         self.navigator.as_ref().is_some_and(|n| n.composing(cx))
             || self.explore.composing(cx)
+            || self.previewer.composing(cx)
             || self.tabs_composing(cx)
     }
 

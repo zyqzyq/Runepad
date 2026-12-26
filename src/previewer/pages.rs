@@ -104,6 +104,40 @@ fn stamp(handle: &same_file::Handle) -> io::Result<Stamp> {
     })
 }
 
+pub(super) fn open(path: &Path) -> io::Result<(same_file::Handle, Stamp)> {
+    regular(fs::symlink_metadata(path)?)?;
+    let handle = same_file::Handle::from_file(File::open(path)?)?;
+    #[cfg(not(windows))]
+    let stamp = stamp(&regular(handle.as_file().metadata()?)?);
+    #[cfg(windows)]
+    let stamp = stamp(&handle)?;
+    Ok((handle, stamp))
+}
+
+pub(super) fn current_stamp(path: &Path) -> io::Result<Stamp> {
+    #[cfg(not(windows))]
+    {
+        Ok(stamp(&regular(fs::symlink_metadata(path)?)?))
+    }
+    #[cfg(windows)]
+    Ok(open(path)?.1)
+}
+
+// Incomplete scalars can be held for the next search block or log poll.
+pub(super) fn decode(raw: &[u8], allow_partial: bool) -> io::Result<&str> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(error) if error.error_len().is_none() && allow_partial => {
+            std::str::from_utf8(&raw[..error.valid_up_to()]).map_err(io::Error::other)?
+        }
+        _ => return Err(io::Error::other("仅支持 UTF-8 文本 / Expected UTF-8 text")),
+    };
+    if text.bytes().any(|b| matches!(b, 0..=6 | 14..=26 | 28..=31)) {
+        return Err(io::Error::other("检测到二进制数据 / Binary data detected"));
+    }
+    Ok(text)
+}
+
 // Both sides of a page boundary round forward together. Keep CRLF on the
 // same page, and take the entire UTF-8 scalar that straddles the boundary.
 fn boundary(bytes: &[u8], mut index: usize) -> usize {
@@ -122,28 +156,18 @@ pub(super) fn read(
     previous: Option<Stamp>,
 ) -> io::Result<Option<Page>> {
     #[cfg(not(windows))]
-    let (mut file, stamp) = {
-        let initial = stamp(&regular(fs::symlink_metadata(path)?)?);
-        if Some(initial) == previous && initial.modified.is_some() {
-            return Ok(None);
-        }
-        let file = File::open(path)?;
-        let stamp = stamp(&regular(file.metadata()?)?);
-        (file, stamp)
-    };
+    if let Some(previous) = previous
+        && previous.modified.is_some()
+        && current_stamp(path)? == previous
+    {
+        return Ok(None);
+    }
+    let (handle, stamp) = open(path)?;
     #[cfg(windows)]
-    let handle = {
-        regular(fs::symlink_metadata(path)?)?;
-        same_file::Handle::from_file(File::open(path)?)?
-    };
-    #[cfg(windows)]
-    let (mut file, stamp) = {
-        let stamp = stamp(&handle)?;
-        if Some(stamp) == previous && stamp.modified.is_some() {
-            return Ok(None);
-        }
-        (handle.as_file(), stamp)
-    };
+    if Some(stamp) == previous && stamp.modified.is_some() {
+        return Ok(None);
+    }
+    let mut file = handle.as_file();
     let mut nominal = match location {
         Location::Offset(offset) => offset.min(stamp.len.saturating_sub(1)) / BLOCK * BLOCK,
         Location::End => stamp.len.saturating_sub(BLOCK),
@@ -181,18 +205,7 @@ pub(super) fn read(
     if end.saturating_sub(start) > BLOCK as usize + 3 {
         return Err(io::Error::other("仅支持 UTF-8 文本 / Expected UTF-8 text"));
     }
-    let raw = &bytes[start..end];
-    let text = match std::str::from_utf8(raw) {
-        Ok(s) => s,
-        Err(error) if error.error_len().is_none() && matches!(location, Location::End) => {
-            // A log writer may still be completing the final scalar.
-            std::str::from_utf8(&raw[..error.valid_up_to()]).map_err(io::Error::other)?
-        }
-        _ => return Err(io::Error::other("仅支持 UTF-8 文本 / Expected UTF-8 text")),
-    };
-    if text.bytes().any(|b| matches!(b, 0..=6 | 14..=26 | 28..=31)) {
-        return Err(io::Error::other("检测到二进制数据 / Binary data detected"));
-    }
+    let text = decode(&bytes[start..end], matches!(location, Location::End))?;
     let end = base + start as u64 + text.len() as u64;
     let mut start = base + start as u64;
     let text = if start == 0 && text.starts_with('\u{feff}') {

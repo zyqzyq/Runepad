@@ -2,12 +2,12 @@
 //! and every returned range still refer to the original UTF-8, never a
 //! normalized copy. Require both ends to fall on source character boundaries
 //! so every previewed or selected match can also be replaced safely.
-use super::{Capture, Error, Operation, Options};
+use super::{Capture, Error, Operation, Options, Source};
 use std::collections::VecDeque;
 use unicode_normalization::UnicodeNormalization;
 
 pub(super) fn matches<'a>(
-    text: &'a str,
+    source: &'a Source,
     needle: &str,
     options: Options,
     op: Operation,
@@ -32,7 +32,7 @@ pub(super) fn matches<'a>(
     let mut offsets = VecDeque::with_capacity(pattern.len());
     let mut n = 0;
     let mut units = Vec::new();
-    text.char_indices().filter_map(move |(start, ch)| {
+    source.text.char_indices().filter_map(move |(start, ch)| {
         units.clear();
         normalize(ch, options.case, &mut units);
         for (ix, &unit) in units.iter().enumerate() {
@@ -55,7 +55,7 @@ pub(super) fn matches<'a>(
                 continue;
             }
             let range = from..start + ch.len_utf8();
-            if options.word && !options.words.whole_word(text, &range) {
+            if options.word && !source.whole_word(options.words, &range) {
                 continue;
             }
             if !overlap {

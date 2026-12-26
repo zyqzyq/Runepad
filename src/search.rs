@@ -15,7 +15,8 @@ use component::{
 };
 use engine::{Error, MAX_PATTERN, Operation, Options, Outcome, WordRules};
 use gpui_kit::prelude::FluentBuilder;
-pub(crate) use keys::Commands;
+pub(crate) use keys::{Commands, guard_preedit};
+use std::ops::Range;
 
 gpui_kit::actions!(runepad, [RegexFind, SelectMatches, GoToLine]);
 
@@ -52,12 +53,20 @@ pub(super) struct Panel {
     replacement: Entity<InputState>,
     line: Option<Entity<InputState>>,
     options: Options,
+    // Keep the original bounds separate from the editor selection: navigating
+    // a result replaces the latter. An expired scope must never mean "all".
+    scope: Option<Scope>,
     open: bool,
     replace_open: bool,
     request: u64,
     running: Option<SharedString>,
     preview: preview::Preview,
     _events: [Subscription; 3],
+}
+
+struct Scope {
+    span: Range<usize>,
+    revision: u64,
 }
 
 impl Panel {
@@ -96,6 +105,28 @@ impl Panel {
     fn cancel(&mut self) {
         self.request += 1;
         self.running = None;
+    }
+
+    fn set_scope(&mut self, scope: Option<Scope>, cx: &mut Cx) {
+        self.cancel();
+        self.preview
+            .frame(scope.as_ref().map(|s| s.span.clone()), cx);
+        self.scope = scope;
+    }
+
+    fn expired(&self, revision: u64, text: &Rope) -> bool {
+        // The editor can notify before the tab receives its Change event.
+        self.scope.as_ref().is_some_and(|s| {
+            s.revision != revision
+                || s.span.is_empty()
+                || s.span.end > text.len()
+                || !text.is_char_boundary(s.span.start)
+                || !text.is_char_boundary(s.span.end)
+        })
+    }
+
+    fn span(&self, len: usize) -> Range<usize> {
+        self.scope.as_ref().map_or(0..len, |s| s.span.clone())
     }
 
     fn sync_words(&mut self, words: WordRules, cx: &mut Cx) {
@@ -157,6 +188,7 @@ impl Workspace {
                 query,
                 replacement,
                 options: Options::default(),
+                scope: None,
                 line: None,
                 open: false,
                 replace_open: false,
@@ -165,6 +197,38 @@ impl Workspace {
                 _events: events,
             }
         })
+    }
+
+    fn toggle_search_scope(&mut self, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        let tab = &mut self.tabs[self.layout.active];
+        let Some(panel) = tab.search.as_mut().filter(|p| p.open && p.line.is_none()) else {
+            return;
+        };
+        let scope = if panel.scope.is_some() {
+            None
+        } else {
+            let state = tab.editor.read(cx);
+            let span = state.selected_range();
+            if span.is_empty() || state.selections().len() != 1 {
+                return self.warn(
+                    self.tr(
+                        "请先在正文中选中一段连续文字。",
+                        "Select one continuous range in the editor first.",
+                    )
+                    .into(),
+                    cx,
+                );
+            }
+            Some(Scope {
+                span,
+                revision: tab.revision,
+            })
+        };
+        panel.set_scope(scope, cx);
+        self.highlight(cx);
     }
 
     fn highlight(&mut self, cx: &mut Cx) {
@@ -227,8 +291,10 @@ impl Workspace {
             } else {
                 seed.replace('\\', "\\\\")
             };
-            p.query
-                .update(cx, |s, cx| s.set_value(value.replace('\n', "\\n"), w, cx));
+            // Single-line inputs discard raw line breaks and tabs. Escape them
+            // after escaping the selection's own backslashes.
+            let value = value.replace('\n', "\\n").replace('\t', "\\t");
+            p.query.update(cx, |s, cx| s.set_value(value, w, cx));
         }
         let field = if replace { &p.replacement } else { &p.query };
         field.update(cx, |s, cx| {
@@ -254,7 +320,7 @@ impl Workspace {
             s.select_all(w, cx);
         });
         let panel = self.panel(w, cx);
-        panel.cancel();
+        panel.set_scope(None, cx);
         panel.line = Some(input);
         panel.open = true;
         self.highlight(cx);
@@ -295,7 +361,7 @@ impl Workspace {
             p.open = false;
             p.preview.reset(cx);
             p.line = None;
-            p.cancel();
+            p.set_scope(None, cx);
         }
         tab.editor.update(cx, |s, cx| {
             s.set_selection_focus(None, cx);
@@ -332,6 +398,16 @@ impl Workspace {
         if panel.running.is_some() || panel.line.is_some() {
             return;
         }
+        if panel.expired(tab.revision, tab.editor.read(cx).text()) {
+            return self.warn(
+                self.tr(
+                    "查找范围已失效。请关闭「选区内」或重新选中文字后再次启用。",
+                    "Search range expired. Turn off Selection, or select text and enable it again.",
+                )
+                .into(),
+                cx,
+            );
+        }
         let query = panel.query.read(cx).value();
         let replacement = panel.replacement.read(cx).value();
         let options = panel.options;
@@ -339,6 +415,9 @@ impl Workspace {
         let (id, rev) = (tab.id, tab.revision);
         let editor = tab.editor.read(cx);
         let rope = editor.text().clone();
+        let old_len = rope.len();
+        let span = panel.span(old_len);
+        let work_span = span.clone();
         let selections = editor.selections();
         let mut mapped = selections.clone();
         let marks = if op == Operation::ReplaceAll {
@@ -361,7 +440,7 @@ impl Workspace {
                 })
                 .collect::<Vec<_>>();
             let result = engine::run_mapped(
-                &rope.to_string(),
+                &engine::Source::slice(&rope, work_span),
                 &work_query,
                 &work_replacement,
                 &mut mapped,
@@ -388,6 +467,7 @@ impl Workspace {
                     || panel.options != options
                     || (options.word && options.words != words)
                     || tab.revision != rev
+                    || tab.editor.read(cx).text().len() != old_len
                     || tab.editor.read(cx).selections() != selections
                 {
                     return;
@@ -397,6 +477,10 @@ impl Workspace {
                     return;
                 }
                 s.notice = None;
+                let replacing = matches!(
+                    &result,
+                    Ok(Some(Outcome::Replace(..) | Outcome::ReplaceAll(..)))
+                );
                 match result {
                     Err(e) => {
                         let msg = match e {
@@ -444,8 +528,13 @@ impl Workspace {
                         editor.update(cx, |state, cx| {
                             let offset = state.scroll_offset();
                             let y = state.scroll_y_f64();
-                            let old_len = state.text().len();
-                            state.replace_all(text, w, cx);
+                            let len = text.len();
+                            if span.len() == old_len {
+                                state.replace_all(text, w, cx);
+                            } else {
+                                state.set_selected_range(span.clone(), cx);
+                                state.replace(text, w, cx);
+                            }
                             let rope = state.text();
                             let rows = marks
                                 .into_iter()
@@ -454,11 +543,9 @@ impl Workspace {
                                     (row, rope.offset_to_point(range.start.min(rope.len())).row)
                                 })
                                 .collect();
-                            s.tabs[s.layout.active].tools.map_bookmarks(
-                                0..old_len,
-                                rope.len(),
-                                rows,
-                            );
+                            s.tabs[s.layout.active]
+                                .tools
+                                .map_bookmarks(span.clone(), len, rows);
                             state.set_selections(mapped, cx);
                             state.set_scroll_offset(offset, cx);
                             state.set_scroll_y_f64(y, cx);
@@ -475,6 +562,21 @@ impl Workspace {
                             }
                         });
                     }
+                }
+                // The edit's Change notification advances the tab revision
+                // once. Keep both the unchanged prefix and suffix outside.
+                if replacing
+                    && let Some(panel) = s.tabs[s.layout.active].search.as_mut()
+                    && panel.scope.is_some()
+                {
+                    let end = editor.read(cx).text().len() - (old_len - span.end);
+                    panel.set_scope(
+                        Some(Scope {
+                            span: span.start..end,
+                            revision: rev + 1,
+                        }),
+                        cx,
+                    );
                 }
             });
         })
@@ -567,7 +669,7 @@ impl Workspace {
 
     pub(super) fn search_bar(&self, panel: &Panel, width: Pixels, cx: &mut Cx) -> impl IntoElement {
         let palette = ui::Palette::new(cx);
-        let compact = width < px(540.);
+        let compact = width < px(610.);
         let close = ui::tool("rx-close", "x", self.tr("关闭  Esc", "Close  Esc"))
             .tab_index(3)
             .on_click(cx.listener(|s, _, w, cx| s.hide_search(w, cx)));
@@ -662,38 +764,41 @@ impl Workspace {
                 .tab_index(2)
                 .on_click(cx.listener(move |s, _, w, cx| s.search_action(op, w, cx)))
         };
-        let toggle = |id: &'static str,
-                      label: &'static str,
-                      hint: &'static str,
-                      option: fn(&mut Options) -> &mut bool| {
+        let option_button =
+            |id: &'static str, label: &'static str, hint: &'static str, selected| {
+                Button::new(id)
+                    .tab_index(1)
+                    .small()
+                    .compact()
+                    .ghost()
+                    .label(label)
+                    .accessibility_label(hint)
+                    .selected(selected)
+                    .toggled(selected)
+                    .when(selected, |el| {
+                        el.bg(palette.selected).text_color(palette.accent)
+                    })
+                    .tooltip(hint)
+            };
+        let toggle = |id, label, hint, option: fn(&mut Options) -> &mut bool| {
             let mut options = panel.options;
             let selected = *option(&mut options);
-            Button::new(id)
-                .tab_index(1)
-                .small()
-                .compact()
-                .ghost()
-                .label(label)
-                .accessibility_label(hint)
-                .selected(selected)
-                .toggled(selected)
-                .when(selected, |el| {
-                    el.bg(palette.selected).text_color(palette.accent)
-                })
-                .tooltip(hint)
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.composing(cx) {
-                        return;
-                    }
-                    if let Some(p) = &mut s.tabs[s.layout.active].search {
-                        p.cancel();
-                        *option(&mut p.options) = !selected;
-                        s.highlight(cx);
-                    }
-                }))
+            option_button(id, label, hint, selected).on_click(cx.listener(move |s, _, _, cx| {
+                if s.composing(cx) {
+                    return;
+                }
+                if let Some(p) = &mut s.tabs[s.layout.active].search {
+                    p.cancel();
+                    *option(&mut p.options) = !selected;
+                    s.highlight(cx);
+                }
+            }))
         };
-        let state = self.tabs[self.layout.active].editor.read(cx);
-        let label = if panel.running.is_some() {
+        let tab = &self.tabs[self.layout.active];
+        let state = tab.editor.read(cx);
+        let label = if panel.expired(tab.revision, state.text()) {
+            self.tr("范围失效", "Range expired").to_owned()
+        } else if panel.running.is_some() {
             "…".to_owned()
         } else {
             panel.preview.label(state.selected_range(), self)
@@ -741,6 +846,15 @@ impl Workspace {
                     |o| &mut o.regex,
                 ))
                 .child(
+                    option_button(
+                        "rx-scope",
+                        self.tr("选区内", "Selection"),
+                        self.tr("仅在选区内查找和替换", "Find and Replace in Selection"),
+                        panel.scope.is_some(),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_search_scope(cx))),
+                )
+                .child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -762,7 +876,7 @@ impl Workspace {
             h_flex()
                 .gap_1()
                 .flex_shrink_0()
-                .when(!compact, |el| el.w(px(316.)))
+                .when(!compact, |el| el.w(px(386.)))
         };
         let find = self.tr("查找", "Find");
         let replace = self.tr("替换", "Replace");

@@ -3,8 +3,39 @@
 mod literal;
 mod pattern;
 mod positions;
+use super::Rope;
 pub(super) use positions::Map;
 use std::ops::Range;
+
+// Only materialize the requested part of the snapshot. Matchers use local
+// offsets, but selections, bookmarks and returned ranges are document-relative.
+#[derive(Default)]
+pub(super) struct Source {
+    text: String,
+    base: usize,
+    left: Option<char>,
+    right: Option<char>,
+}
+
+impl Source {
+    pub(super) fn slice(rope: &Rope, span: Range<usize>) -> Self {
+        Self {
+            text: rope.slice(span.clone()).to_string(),
+            base: span.start,
+            left: rope.chars_at(span.start).prev(),
+            right: rope.chars_at(span.end).next(),
+        }
+    }
+
+    // A selection or dense preview can start or end in the middle of a word.
+    fn whole_word(&self, words: WordRules, range: &Range<usize>) -> bool {
+        range.is_empty()
+            || (words.whole_word(&self.text, range)
+                && (range.start != 0 || words.boundary(self.left, self.text.chars().next()))
+                && (range.end != self.text.len()
+                    || words.boundary(self.text.chars().next_back(), self.right)))
+    }
+}
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(super) struct Options {
@@ -278,7 +309,8 @@ fn navigation<'a>(
     })
 }
 
-pub(super) fn run(
+#[cfg(test)]
+fn run(
     text: &str,
     query: &str,
     replacement: &str,
@@ -287,7 +319,10 @@ pub(super) fn run(
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
     run_mapped(
-        text,
+        &Source {
+            text: text.into(),
+            ..Default::default()
+        },
         query,
         replacement,
         &mut [(cursor, false)],
@@ -298,7 +333,7 @@ pub(super) fn run(
 }
 
 pub(super) fn run_mapped(
-    text: &str,
+    source: &Source,
     query: &str,
     replacement: &str,
     selections: &mut [(Range<usize>, bool)],
@@ -306,6 +341,8 @@ pub(super) fn run_mapped(
     op: Operation,
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
+    let text = source.text.as_str();
+    let base = source.base;
     let cursor = selections.first().map_or(0..0, |(r, _)| r.clone());
     if query.is_empty() {
         return Ok(None);
@@ -319,7 +356,7 @@ pub(super) fn run_mapped(
     let matches: Box<dyn Iterator<Item = Result<Capture<'_>, Error>> + '_>;
     if !options.regex {
         names = Vec::new();
-        matches = Box::new(literal::matches(text, &unquote(query), options, op));
+        matches = Box::new(literal::matches(source, &unquote(query), options, op));
     } else {
         let separators = text.contains(['\r', '\u{2028}', '\u{2029}']);
         // A scoped (?i:...) can enable case folding even with Match Case on.
@@ -328,7 +365,17 @@ pub(super) fn run_mapped(
             Operation::Prev | Operation::Replace => Some(cursor.start),
             Operation::Next => Some(cursor.end),
             _ => None,
-        };
+        }
+        .map(|at| {
+            // Past the scope, wrap forward to its start. Clamping to its end
+            // would try a zero-width match there before the first real hit.
+            let offset = at.saturating_sub(base);
+            if offset > text.len() && op != Operation::Prev {
+                0
+            } else {
+                offset.min(text.len())
+            }
+        });
         let mut groups = pattern::GroupNames::default();
         let pattern = pattern::translate(query, false, separators, folded, &mut groups);
         match regex::RegexBuilder::new(&pattern)
@@ -418,10 +465,11 @@ pub(super) fn run_mapped(
 
     for cap in matches {
         let cap = cap?;
-        let Some(range) = cap.range(0) else { continue };
-        if options.regex && options.word && !options.words.whole_word(text, &range) {
+        let Some(local) = cap.range(0) else { continue };
+        if options.regex && options.word && !source.whole_word(options.words, &local) {
             continue;
         }
+        let range = base + local.start..base + local.end;
         total += 1;
         if total > 200_000 && (options.regex || op == Operation::Preview) {
             return Err(Error::Matches);
@@ -435,16 +483,16 @@ pub(super) fn run_mapped(
                 selected.push(range);
             }
             Operation::ReplaceAll => {
-                append(&mut output, &text[last..range.start])?;
-                let start = output.len();
+                append(&mut output, &text[last..local.start])?;
+                let start = base + output.len();
                 expand(&mut output, text, &cap, &template)?;
                 if let Some(map) = &mut positions {
-                    map.track(range.clone(), start..output.len());
+                    map.track(range.clone(), start..base + output.len());
                 }
                 if let Some(map) = &mut bookmarks {
-                    map.track(range.clone(), start..output.len());
+                    map.track(range, start..base + output.len());
                 }
-                last = range.end;
+                last = local.end;
             }
             Operation::Prev => {
                 if candidate.is_some() && range.end > cursor.start {
@@ -501,6 +549,91 @@ mod tests {
         word: false,
         words: WordRules::Standard,
     };
+
+    #[test]
+    fn scoped_matches_use_document_offsets_and_never_replace_an_outside_selection() {
+        let rope = Rope::from("🙂ab ab ab ab");
+        let source = Source::slice(&rope, 7..12);
+        for opts in [Options::default(), RX] {
+            let search = |op, cursor| {
+                run_mapped(
+                    &source,
+                    "ab",
+                    "X",
+                    &mut [(cursor, false)],
+                    &mut [],
+                    op,
+                    opts,
+                )
+                .unwrap()
+            };
+            let both = Some(Outcome::Select(vec![7..9, 10..12]));
+            assert_eq!(search(Select, 7..12), both);
+            assert_eq!(search(Preview, 7..12), both);
+            for (op, cursor, expected) in [
+                (Next, 10..12, 7..9),
+                (Prev, 7..9, 10..12),
+                (Replace, 4..6, 7..9),
+                (Replace, 13..15, 7..9),
+            ] {
+                assert_eq!(search(op, cursor), Some(Outcome::Select(vec![expected])));
+            }
+            assert_eq!(
+                search(Replace, 10..12),
+                Some(Outcome::Replace(10..12, "X".into()))
+            );
+            assert_eq!(
+                search(ReplaceAll, 13..15),
+                Some(Outcome::ReplaceAll("X X".into(), 2))
+            );
+            assert_eq!(
+                run_mapped(&source, "ab ab ab", "X", &mut [], &mut [], ReplaceAll, opts).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_regex_wraps_from_outside_but_keeps_the_exact_end_searchable() {
+        let source = Source::slice(&Rope::from("XaY"), 1..2);
+        let search = |op, cursor| {
+            run_mapped(&source, "a|$", "!", &mut [(cursor, false)], &mut [], op, RX).unwrap()
+        };
+        for (op, cursor, expected) in [
+            (Next, 3..3, 1..2),
+            (Replace, 3..3, 1..2),
+            (Prev, 3..3, 2..2),
+            (Next, 1..2, 2..2),
+        ] {
+            assert_eq!(search(op, cursor), Some(Outcome::Select(vec![expected])));
+        }
+        assert_eq!(
+            search(Replace, 2..2),
+            Some(Outcome::Replace(2..2, "!".into()))
+        );
+    }
+
+    #[test]
+    fn scoped_captures_map_bookmarks_and_reversed_selections_across_the_edit() {
+        let source = Source::slice(&Rope::from("前a1\na2后"), 3..8);
+        let mut selections = [(3..8, true), (8..11, false)];
+        let mut anchors = [(0..0, false), (6..6, false), (8..8, false)];
+        assert_eq!(
+            run_mapped(
+                &source,
+                r"a(\d)",
+                "第$1",
+                &mut selections,
+                &mut anchors,
+                ReplaceAll,
+                RX,
+            )
+            .unwrap(),
+            Some(Outcome::ReplaceAll("第1\n第2".into(), 2))
+        );
+        assert_eq!(selections, [(3..12, true), (12..15, false)]);
+        assert_eq!(anchors, [(0..0, false), (8..8, false), (12..12, false)]);
+    }
 
     #[test]
     fn unicode_selection_and_wrap() {

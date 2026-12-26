@@ -169,7 +169,7 @@ pub(super) fn bind(cx: &mut App) {
     ]);
 }
 
-pub(super) fn actions(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
+pub(crate) fn guard_preedit(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
     // An IME owns its marked range until the platform commits or cancels it.
     // Kit dispatches bound actions before KeyDown listeners. Returning from a
     // Markdown/search shortcut alone would let Enter overwrite the mark with a
@@ -199,18 +199,13 @@ pub(super) fn actions(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
         IndentInline,
         OutdentInline,
     );
-    macro_rules! line {
-        ($action:ty, $command:ident) => {
-            cx.listener(|s, _: &$action, w, cx| s.lines(Line::$command, w, cx))
-        };
-    }
     root.capture_any_mouse_down(cx.listener(|s, _, w, cx| {
         // Avoid transferring an outstanding composition to another text field.
         if s.composing(cx) {
             w.prevent_default();
         }
     }))
-    .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+    .capture_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
         let key = &event.keystroke;
         // A raw candidate key may reach the editor in addition to the
         // platform's composition callbacks. Do not insert it as fallback
@@ -221,49 +216,65 @@ pub(super) fn actions(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
             && s.composing(cx)
         {
             cx.stop_propagation();
-            return;
-        }
-        s.jsx_typed(event, w, cx)
-    }))
-    .on_action(cx.listener(|s, _: &SelectNext, _, cx| s.occurrences(false, cx)))
-    .on_action(cx.listener(|s, _: &SelectOccurrences, _, cx| s.occurrences(true, cx)))
-    .on_action(cx.listener(|s, _: &Fold, _, cx| s.fold(true, false, cx)))
-    .on_action(cx.listener(|s, _: &Unfold, _, cx| s.fold(false, false, cx)))
-    .on_action(cx.listener(|s, _: &FoldAll, _, cx| s.fold(true, true, cx)))
-    .on_action(cx.listener(|s, _: &UnfoldAll, _, cx| s.fold(false, true, cx)))
-    .on_action(line!(MoveLineUp, Up))
-    .on_action(line!(MoveLineDown, Down))
-    .on_action(line!(CopyLineUp, CopyUp))
-    .on_action(line!(CopyLineDown, CopyDown))
-    .on_action(line!(SelectLine, Select))
-    .on_action(line!(DeleteLine, Delete))
-    .on_action(line!(BlankLine, Blank))
-    .on_action(cx.listener(|s, _: &SelectPageUp, _, cx| s.extend_page(false, cx)))
-    .on_action(cx.listener(|s, _: &SelectPageDown, _, cx| s.extend_page(true, cx)))
-    .on_action(cx.listener(|s, _: &SplitLine, w, cx| s.split_or_transpose(false, w, cx)))
-    .on_action(cx.listener(|s, _: &Transpose, w, cx| s.split_or_transpose(true, w, cx)))
-    .on_action(cx.listener(|s, _: &BlockComment, w, cx| s.block_comment(w, cx)))
-    .on_action(cx.listener(|s, _: &MatchingBracket, _, cx| s.navigate(Navigation::Pair, false, cx)))
-    .on_action(cx.listener(|s, _: &ParentSyntax, _, cx| s.navigate(Navigation::Parent, false, cx)))
-    .on_action(cx.listener(|s, _: &SyntaxLeft, _, cx| s.navigate(Navigation::Left, false, cx)))
-    .on_action(cx.listener(|s, _: &SyntaxRight, _, cx| s.navigate(Navigation::Right, false, cx)))
-    .on_action(cx.listener(|s, _: &ExtendLeft, _, cx| s.navigate(Navigation::Left, true, cx)))
-    .on_action(cx.listener(|s, _: &ExtendRight, _, cx| s.navigate(Navigation::Right, true, cx)))
-    .on_action(cx.listener(|s, _: &UndoSelection, w, cx| s.selection_history(false, w, cx)))
-    .on_action(cx.listener(|s, _: &RedoSelection, w, cx| s.selection_history(true, w, cx)))
-    .on_action(cx.listener(|s, _: &Reindent, w, cx| s.reindent(w, cx)))
-    .on_action(cx.listener(|s, _: &ToggleTabFocus, _, cx| s.toggle_tab_focus(cx)))
-    .capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| s.tab_focus(false, w, cx)))
-    .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| s.tab_focus(true, w, cx)))
-    .capture_action(cx.listener(|s, _: &input::Copy, w, cx| s.copy_line(false, w, cx)))
-    .capture_action(cx.listener(|s, _: &input::Cut, w, cx| s.copy_line(true, w, cx)))
-    .capture_action(cx.listener(|s, _: &input::Paste, w, cx| s.paste_line(w, cx)))
-    .capture_action(cx.listener(|s, action: &input::Enter, w, cx| {
-        if !action.secondary && !action.shift {
-            s.markdown_marker(false, w, cx);
         }
     }))
-    .capture_action(cx.listener(|s, _: &input::Backspace, w, cx| s.markdown_marker(true, w, cx)))
+}
+
+pub(super) fn actions(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
+    macro_rules! line {
+        ($action:ty, $command:ident) => {
+            cx.listener(|s, _: &$action, w, cx| s.lines(Line::$command, w, cx))
+        };
+    }
+    guard_preedit(root, cx)
+        .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| s.jsx_typed(event, w, cx)))
+        .on_action(cx.listener(|s, _: &SelectNext, _, cx| s.occurrences(false, cx)))
+        .on_action(cx.listener(|s, _: &SelectOccurrences, _, cx| s.occurrences(true, cx)))
+        .on_action(cx.listener(|s, _: &Fold, _, cx| s.fold(true, false, cx)))
+        .on_action(cx.listener(|s, _: &Unfold, _, cx| s.fold(false, false, cx)))
+        .on_action(cx.listener(|s, _: &FoldAll, _, cx| s.fold(true, true, cx)))
+        .on_action(cx.listener(|s, _: &UnfoldAll, _, cx| s.fold(false, true, cx)))
+        .on_action(line!(MoveLineUp, Up))
+        .on_action(line!(MoveLineDown, Down))
+        .on_action(line!(CopyLineUp, CopyUp))
+        .on_action(line!(CopyLineDown, CopyDown))
+        .on_action(line!(SelectLine, Select))
+        .on_action(line!(DeleteLine, Delete))
+        .on_action(line!(BlankLine, Blank))
+        .on_action(cx.listener(|s, _: &SelectPageUp, _, cx| s.extend_page(false, cx)))
+        .on_action(cx.listener(|s, _: &SelectPageDown, _, cx| s.extend_page(true, cx)))
+        .on_action(cx.listener(|s, _: &SplitLine, w, cx| s.split_or_transpose(false, w, cx)))
+        .on_action(cx.listener(|s, _: &Transpose, w, cx| s.split_or_transpose(true, w, cx)))
+        .on_action(cx.listener(|s, _: &BlockComment, w, cx| s.block_comment(w, cx)))
+        .on_action(
+            cx.listener(|s, _: &MatchingBracket, _, cx| s.navigate(Navigation::Pair, false, cx)),
+        )
+        .on_action(
+            cx.listener(|s, _: &ParentSyntax, _, cx| s.navigate(Navigation::Parent, false, cx)),
+        )
+        .on_action(cx.listener(|s, _: &SyntaxLeft, _, cx| s.navigate(Navigation::Left, false, cx)))
+        .on_action(
+            cx.listener(|s, _: &SyntaxRight, _, cx| s.navigate(Navigation::Right, false, cx)),
+        )
+        .on_action(cx.listener(|s, _: &ExtendLeft, _, cx| s.navigate(Navigation::Left, true, cx)))
+        .on_action(cx.listener(|s, _: &ExtendRight, _, cx| s.navigate(Navigation::Right, true, cx)))
+        .on_action(cx.listener(|s, _: &UndoSelection, w, cx| s.selection_history(false, w, cx)))
+        .on_action(cx.listener(|s, _: &RedoSelection, w, cx| s.selection_history(true, w, cx)))
+        .on_action(cx.listener(|s, _: &Reindent, w, cx| s.reindent(w, cx)))
+        .on_action(cx.listener(|s, _: &ToggleTabFocus, _, cx| s.toggle_tab_focus(cx)))
+        .capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| s.tab_focus(false, w, cx)))
+        .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| s.tab_focus(true, w, cx)))
+        .capture_action(cx.listener(|s, _: &input::Copy, w, cx| s.copy_line(false, w, cx)))
+        .capture_action(cx.listener(|s, _: &input::Cut, w, cx| s.copy_line(true, w, cx)))
+        .capture_action(cx.listener(|s, _: &input::Paste, w, cx| s.paste_line(w, cx)))
+        .capture_action(cx.listener(|s, action: &input::Enter, w, cx| {
+            if !action.secondary && !action.shift {
+                s.markdown_marker(false, w, cx);
+            }
+        }))
+        .capture_action(
+            cx.listener(|s, _: &input::Backspace, w, cx| s.markdown_marker(true, w, cx)),
+        )
 }
 
 type Selections = Vec<(Range<usize>, bool)>;

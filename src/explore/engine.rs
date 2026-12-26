@@ -28,7 +28,6 @@ pub(super) struct Options {
     pub mode: Mode,
     pub sensitive: bool,
     pub context: bool,
-    pub folder: Option<PathBuf>,
 }
 
 pub(super) struct Buffer {
@@ -70,9 +69,20 @@ pub(super) struct Hit {
     pub spans: Vec<(Range<usize>, usize)>,
 }
 
+/// Rows from each root stay contiguous. Context lines belong to the same
+/// group but do not contribute to its match count.
+pub(super) struct Group {
+    pub root: PathBuf,
+    pub label: String,
+    pub rows: Range<usize>,
+    pub matches: usize,
+    pub skipped: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Report {
     pub rows: Vec<Hit>,
+    pub groups: Vec<Group>,
     pub matches: usize,
     pub skipped: usize,
     pub limited: bool,
@@ -82,13 +92,25 @@ pub(super) struct Report {
 }
 
 impl Report {
+    fn skip(&mut self) {
+        self.skipped += 1;
+        if let Some(group) = self.groups.last_mut() {
+            group.skipped += 1;
+        }
+    }
+
     fn push(&mut self, hit: Hit) -> bool {
         self.bytes += hit.line.len();
         if self.rows.len() >= MAX_ROWS || self.bytes > MAX_BYTES {
             self.limited = true;
             return false;
         }
-        self.matches += usize::from(!hit.spans.is_empty());
+        let matched = usize::from(!hit.spans.is_empty());
+        self.matches += matched;
+        if let Some(group) = self.groups.last_mut() {
+            group.rows.end += 1;
+            group.matches += matched;
+        }
         self.rows.push(hit);
         true
     }
@@ -188,19 +210,30 @@ impl Matcher {
 
     fn matches(&self, text: &str, report: &mut Report) -> Vec<(Range<usize>, usize)> {
         let mut ranges = vec![];
-        for hit in self.expression.captures_iter(text) {
+        let mut record = |range, color| {
             if ranges.len() >= 128 || (report.marks >= MAX_MARKS && !ranges.is_empty()) {
                 report.marks_limited = true;
-                break;
+                return false;
             }
-            let Some(found) = hit.get(0) else { continue };
-            let color = if self.keywords {
-                hit.iter().skip(1).position(|m| m.is_some()).unwrap_or(0)
-            } else {
-                0
-            };
             report.marks += 1;
-            ranges.push((found.range(), color));
+            ranges.push((range, color));
+            true
+        };
+        // Only keyword coloring needs the individual capture groups.
+        if self.keywords {
+            for hit in self.expression.captures_iter(text) {
+                let Some(found) = hit.get(0) else { continue };
+                let color = hit.iter().skip(1).position(|m| m.is_some()).unwrap_or(0);
+                if !record(found.range(), color) {
+                    break;
+                }
+            }
+        } else {
+            for found in self.expression.find_iter(text) {
+                if !record(found.range(), 0) {
+                    break;
+                }
+            }
         }
         ranges
     }
@@ -214,7 +247,8 @@ impl Matcher {
         report: &mut Report,
     ) {
         let context = if options.context { 2 } else { 0 };
-        let mut before = VecDeque::new();
+        // Borrow preceding lines until a nearby hit actually needs them.
+        let mut before = VecDeque::<(usize, usize, &str)>::new();
         let mut after = 0;
         let mut start = 0;
         for (i, line) in text.split_terminator('\n').enumerate() {
@@ -231,8 +265,14 @@ impl Matcher {
                     spans,
                 };
                 if !hit.spans.is_empty() {
-                    while let Some(h) = before.pop_front() {
-                        if !report.push(h) {
+                    while let Some((number, start, line)) = before.pop_front() {
+                        if !report.push(Hit {
+                            source: source.clone(),
+                            number,
+                            start,
+                            line: line.to_owned(),
+                            spans: vec![],
+                        }) {
                             return;
                         }
                     }
@@ -247,13 +287,7 @@ impl Matcher {
                 if before.len() == context {
                     before.pop_front();
                 }
-                before.push_back(Hit {
-                    source: source.clone(),
-                    number: i + 1,
-                    start,
-                    line: line.to_owned(),
-                    spans,
-                });
+                before.push_back((i + 1, start, line));
             }
             start += line.len() + 1;
         }
@@ -292,7 +326,7 @@ impl Request {
         let scan = |buffer: &Buffer, report: &mut Report| {
             let input = if let Some(rope) = &buffer.body {
                 if rope.len() > MAX_BYTES {
-                    report.skipped += 1;
+                    report.skip();
                     return;
                 }
                 let source = Arc::new(Source {
@@ -311,7 +345,7 @@ impl Request {
             if let Some((source, text)) = input {
                 matcher.scan(&text, source, &self.options, &self.cancelled, report);
             } else {
-                report.skipped += 1;
+                report.skip();
             }
         };
         if matches!(self.scope, Scope::Lines | Scope::Open) {
@@ -331,33 +365,60 @@ impl Request {
             .iter()
             .filter_map(|buf| Some((storage::path_key(buf.doc.path.as_deref()?), buf)))
             .collect::<HashMap<_, _>>();
-        let mut pending = self
+        let mut roots = self.roots.iter();
+        let hints = ui::path_hints(self.roots.iter().map(PathBuf::as_path));
+        // Restored roots may use directory aliases or trailing separators.
+        // Resolve ownership before scanning a parent, but keep the original
+        // labels and resolve each root again when it is actually visited.
+        let explicit_roots = self
             .roots
-            .into_iter()
-            .rev()
-            .map(|path| (path, true))
-            .collect::<Vec<_>>();
+            .iter()
+            .take_while(|_| self.roots.len() > 1 && !stopped())
+            .filter_map(|root| storage::canonical(root).ok())
+            .map(|dir| storage::path_key(&dir))
+            .collect::<HashSet<_>>();
+        let mut pending = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = MAX_ENTRIES;
-        while let Some((folder, explicit)) = pending.pop() {
-            if stopped() || report.limited {
-                break;
-            }
+        while !stopped() && !report.limited {
+            let (folder, explicit) = if let Some(path) = pending.pop() {
+                (path, false)
+            } else {
+                let Some(root) = roots.next() else { break };
+                if self.roots.len() > 1 {
+                    let mut label = root
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| menus::display_path(root));
+                    if let Some(hint) = hints.get(root.as_path()) {
+                        label = format!("{hint} · {label}");
+                    }
+                    let start = report.rows.len();
+                    report.groups.push(Group {
+                        root: root.clone(),
+                        label,
+                        rows: start..start,
+                        matches: 0,
+                        skipped: 0,
+                    });
+                }
+                (root.clone(), true)
+            };
             let Ok(dir) = storage::canonical(&folder) else {
-                report.skipped += 1;
+                report.skip();
                 continue;
             };
             // An explicitly selected root may be a link. An enumerated child
             // must still resolve to itself when we reach it in the traversal.
             if !explicit && dir != folder {
-                report.skipped += 1;
+                report.skip();
                 continue;
             }
             if !seen.insert(dir.clone()) {
                 continue;
             }
             let Ok(entries) = fs::read_dir(&dir) else {
-                report.skipped += 1;
+                report.skip();
                 continue;
             };
             let child_start = pending.len();
@@ -372,11 +433,11 @@ impl Request {
                 }
                 budget -= 1;
                 let Ok(entry) = entry else {
-                    report.skipped += 1;
+                    report.skip();
                     continue;
                 };
                 let Ok(kind) = entry.file_type() else {
-                    report.skipped += 1;
+                    report.skip();
                     continue;
                 };
                 if kind.is_symlink() || !(kind.is_file() || kind.is_dir()) {
@@ -390,7 +451,7 @@ impl Request {
                         .metadata()
                         .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
                     {
-                        report.skipped += 1;
+                        report.skip();
                         continue;
                     }
                 }
@@ -403,12 +464,17 @@ impl Request {
                     continue;
                 }
                 if kind.is_dir() {
-                    pending.push((path, false));
+                    // Search nested roots in their own turn, irrespective of
+                    // the order of the parent and child in the sidebar.
+                    if self.roots.len() == 1 || !explicit_roots.contains(&storage::path_key(&path))
+                    {
+                        pending.push(path);
+                    }
                 } else {
                     files.push(path);
                 }
             }
-            pending[child_start..].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            pending[child_start..].sort_unstable_by(|a, b| b.cmp(a));
             files.sort_unstable();
             for path in files {
                 if stopped() || report.rows.len() >= MAX_ROWS || report.bytes > MAX_BYTES {
@@ -441,12 +507,14 @@ impl Request {
                     }) {
                         break;
                     }
-                } else if let Some(buf) = live.get(&storage::path_key(&path)) {
+                } else if !live.is_empty()
+                    && let Some(buf) = live.get(&storage::path_key(&path))
+                {
                     scan(buf, &mut report);
                 } else if let Some((source, text)) = read_disk(&self.store, &path, None) {
                     matcher.scan(&text, source, &self.options, &self.cancelled, &mut report);
                 } else {
-                    report.skipped += 1;
+                    report.skip();
                 }
             }
         }

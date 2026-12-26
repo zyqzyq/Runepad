@@ -8,6 +8,8 @@ const BLOCK: usize = 4096;
 const MAX_MARKS: usize = 16_384;
 pub(super) struct Preview {
     marks: RangeDecorationCollection,
+    frame: RangeDecorationCollection,
+    framed: bool,
     revision: Option<u64>,
     serial: u64,
     job: Option<Task<()>>,
@@ -22,6 +24,10 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn new(editor: &Entity<EditorState>, cx: &mut Cx) -> Self {
         Self {
+            frame: editor.update(cx, |s, cx| {
+                s.create_range_decorations_collection(vec![], cx)
+            }),
+            framed: false,
             marks: editor.update(cx, |s, cx| {
                 s.create_range_decorations_collection(vec![], cx)
             }),
@@ -32,6 +38,20 @@ impl Preview {
             painted: None,
             error: None,
             dense: false,
+        }
+    }
+
+    pub(super) fn frame(&mut self, span: Option<Range<usize>>, cx: &mut Cx) {
+        if let Some(range) = span.filter(|r| !r.is_empty()) {
+            let color = Hsla::from(rgb(0x1dbaca)).opacity(0.7);
+            self.framed = true;
+            self.frame
+                .set(vec![RangeDecoration::new(range).with_color(color)], cx);
+        } else if self.framed {
+            // Clearing a decoration notifies the editor, whose observer can
+            // immediately re-enter refresh_preview for the expired range.
+            self.framed = false;
+            self.frame.clear(cx);
         }
     }
 
@@ -117,6 +137,16 @@ impl Workspace {
         }
         let query = p.query.read(cx).value();
         let state = tab.editor.read(cx);
+        if !state.is_composing() && p.expired(tab.revision, state.text()) {
+            // A scoped edit can notify observers before its Change event.
+            if p.scope.as_ref().is_some_and(|s| s.revision <= tab.revision) {
+                p.preview.frame(None, cx);
+            }
+            if p.preview.revision.is_some() {
+                p.preview.reset(cx);
+            }
+            return;
+        }
         if query.is_empty() || query.len() > MAX_PATTERN || state.is_composing() || p.composing(cx)
         {
             if p.preview.revision.is_some() {
@@ -128,6 +158,7 @@ impl Workspace {
             state.index_for_mouse_position(b.origin).0
         }) / BLOCK;
         let (id, revision) = (tab.id, tab.revision);
+        let scope = p.span(state.text().len());
         let preview = &mut p.preview;
         if preview.revision == Some(revision) {
             if preview.job.is_some() || preview.painted == Some(block) {
@@ -154,9 +185,13 @@ impl Workspace {
                         let start =
                             rope.floor_char_boundary((block * BLOCK).saturating_sub(32 * 1024));
                         let end = rope.ceil_char_boundary((start + 128 * 1024).min(rope.len()));
-                        start..end
+                        let clipped = start.max(scope.start)..end.min(scope.end);
+                        if clipped.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        clipped
                     } else {
-                        0..rope.len()
+                        scope
                     };
                     match_ranges(&rope, span, &query, options)
                 })
@@ -201,30 +236,18 @@ fn match_ranges(
     query: &str,
     options: Options,
 ) -> Result<Vec<Range<usize>>, Error> {
-    let text = rope.slice(span.clone()).to_string();
-    let Some(Outcome::Select(mut ranges)) =
-        engine::run(&text, query, "", 0..0, Operation::Preview, options)?
-    else {
-        return Ok(Vec::new());
-    };
-    if span.start != 0 || span.end != rope.len() {
-        // A dense literal preview may start or end inside an identifier.
-        // Check both edges against the original snapshot, not the cut string.
-        let boundary = |at| {
-            !options.word
-                || options
-                    .words
-                    .boundary(rope.chars_at(at).prev(), rope.chars_at(at).next())
-        };
-        let left = boundary(span.start);
-        let right = boundary(span.end);
-        ranges.retain_mut(|r| {
-            r.start += span.start;
-            r.end += span.start;
-            (left || r.start != span.start) && (right || r.end != span.end)
-        });
+    match engine::run_mapped(
+        &engine::Source::slice(rope, span),
+        query,
+        "",
+        &mut [],
+        &mut [],
+        Operation::Preview,
+        options,
+    )? {
+        Some(Outcome::Select(ranges)) => Ok(ranges),
+        _ => Ok(Vec::new()),
     }
-    Ok(ranges)
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
@@ -261,6 +284,18 @@ mod tests {
         assert_eq!(
             match_ranges(&text, 1..12, "foo", Options::default()).unwrap(),
             vec![1..4, 5..8, 9..12]
+        );
+        let regex = Options {
+            regex: true,
+            ..options
+        };
+        assert_eq!(
+            match_ranges(&text, 1..12, "(foo)", regex).unwrap(),
+            vec![5..8]
+        );
+        assert_eq!(
+            match_ranges(&text, 1..12, "^|$", regex).unwrap(),
+            vec![1..1, 12..12]
         );
     }
 }

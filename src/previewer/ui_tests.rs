@@ -1,7 +1,322 @@
 use super::{Content, Kind, pages};
 use crate::ui_tests::Fixture;
-use gpui_kit::{AppContext, TestAppContext, px, size, test::TestWindowExt};
+use gpui_kit::{
+    AppContext, EntityInputHandler, Focusable, TestAppContext, px, size, test::TestWindowExt,
+};
 use std::{fs, time::Duration};
+
+fn browser(cx: &mut TestAppContext, app: &Fixture, check: impl FnOnce(&super::Browser)) {
+    cx.update(|cx| {
+        let Some(Content::Browser(b)) = &app.view.read(cx).previewer.content else {
+            panic!("missing browser")
+        };
+        check(b);
+    })
+}
+
+#[gpui_kit::test]
+fn oversized_open_search_and_navigation_never_edit_the_draft(cx: &mut TestAppContext) {
+    use std::io::Write;
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("只读.log");
+    let mut log = fs::File::create(&path).unwrap();
+    let block = "x".repeat(pages::BLOCK as usize - 2) + "\r\n";
+    log.write_all("开始 Error 42\n".as_bytes()).unwrap();
+    for _ in 0..crate::storage::OPEN_LIMIT / pages::BLOCK {
+        log.write_all(block.as_bytes()).unwrap();
+    }
+    log.write_all(b"error 42\n").unwrap();
+    drop(log);
+    let digest = || {
+        blake3::Hasher::new()
+            .update_reader(fs::File::open(&path).unwrap())
+            .unwrap()
+            .finalize()
+    };
+    let before = digest();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open(vec![path.clone()], w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.page.as_ref().unwrap().nominal, 0)
+    });
+    app.shortcut(cx, "f");
+    browser(cx, &app, |b| assert!(b.find.is_some()));
+    app.input(cx, "error 42");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        let f = b.find.as_ref().unwrap();
+        assert_eq!(f.results.as_ref().unwrap().1.hits.len(), 2);
+        assert_eq!(f.selected, Some(0));
+        assert!(f.highlight.is_some());
+    });
+    app.key(cx, "f3");
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(1));
+        assert_eq!(b.page.as_ref().unwrap().nominal, crate::storage::OPEN_LIMIT);
+    });
+    app.key(cx, "shift-enter");
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(0))
+    });
+    cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-case", cx))
+        .unwrap();
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        let f = b.find.as_ref().unwrap();
+        assert_eq!(f.results.as_ref().unwrap().1.hits.len(), 1);
+        assert_eq!(b.page.as_ref().unwrap().nominal, crate::storage::OPEN_LIMIT);
+    });
+    for width in [400., 640., 1100.] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(360.)));
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, _| {
+            let pane = w.find("preview-pane").bounds();
+            for control in [
+                "file-find",
+                "file-find-case",
+                "file-find-run",
+                "file-find-status",
+            ] {
+                assert!(
+                    pane.contains(&w.find(control).bounds().center()),
+                    "{width}: {control}"
+                );
+            }
+        })
+        .unwrap();
+    }
+    app.key(cx, "escape");
+    browser(cx, &app, |b| assert!(b.find.is_none()));
+    app.key(cx, "escape");
+    app.shortcut(cx, "f");
+    cx.update(|cx| {
+        let state = app.view.read(cx);
+        assert!(state.tabs[0].search.as_ref().unwrap().visible());
+        assert_eq!(state.snapshot(cx).tabs.len(), 1);
+        assert!(state.layout.recent.is_empty());
+    });
+    assert_eq!(app.text(cx), "draft");
+    assert_eq!(before, digest());
+}
+
+#[gpui_kit::test]
+fn file_find_continues_after_dense_hits_and_extracts_whole_lines(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("dense.log");
+    let long = "开头".repeat(300) + "WARN 1 WARN";
+    let text = "WARN\n".repeat(super::search::MAX_HITS) + &long + "\r\nother\r\nWARN 2\n";
+    fs::write(&path, &text).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open_read_only(path.clone(), false, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(app.window.into(), |_, w, cx| w.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+    };
+    click(cx, "file-find");
+    app.input(cx, "WARN");
+    click(cx, "file-find-run");
+    browser(cx, &app, |b| {
+        let report = &b.find.as_ref().unwrap().results.as_ref().unwrap().1;
+        assert_eq!(report.hits.len(), super::search::MAX_HITS);
+        assert!(report.next.is_some());
+    });
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            s.scan_file(true, cx);
+            s.scan_file(false, cx);
+        })
+    });
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        let f = b.find.as_ref().unwrap();
+        assert!(f.message.is_some() && !f.scanning());
+        assert_eq!(f.selected, Some(0));
+        assert!(f.highlight.is_some());
+        assert!(f.results.as_ref().unwrap().1.next.is_some());
+    });
+    click(cx, "file-find-more");
+    browser(cx, &app, |b| {
+        let report = &b.find.as_ref().unwrap().results.as_ref().unwrap().1;
+        assert_eq!(report.hits.len(), 3);
+        assert_eq!(report.hits[0].line, 5001);
+        assert!(report.next.is_none());
+    });
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click(("file-find-hit", 2usize), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(2))
+    });
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("file-find-new", cx);
+        app.view.update(cx, |s, cx| s.scan_file(false, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        let f = b.find.as_ref().unwrap();
+        assert!(f.message.is_some() && f.results.is_some());
+        assert_eq!(f.selected, Some(2));
+    });
+    assert_eq!(app.text(cx), "draft");
+    click(cx, "file-find-new");
+    assert_eq!(app.text(cx), format!("{long}\nWARN 2"));
+    cx.update(|cx| {
+        let state = app.view.read(cx);
+        assert!(state.tabs[1].dirty && state.tabs[1].doc.path.is_none());
+    });
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "draft");
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
+#[gpui_kit::test]
+fn empty_file_find_refreshes_changed_page_and_navigation_never_rescans(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("rotated.log");
+    fs::write(&path, "old").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), false, w, cx);
+            s.show_file_find(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "old");
+    app.key(cx, "down");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert!(b.find.as_ref().unwrap().results.is_none())
+    });
+    fs::write(&path, "rotated").unwrap();
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.page.as_ref().unwrap().text, "rotated");
+        assert!(
+            b.find
+                .as_ref()
+                .unwrap()
+                .results
+                .as_ref()
+                .unwrap()
+                .1
+                .hits
+                .is_empty()
+        );
+    });
+    fs::write(&path, "old again").unwrap();
+    for key in ["f3", "shift-f3", "up", "down"] {
+        app.key(cx, key);
+        cx.run_until_parked();
+        browser(cx, &app, |b| {
+            let f = b.find.as_ref().unwrap();
+            assert!(!f.scanning() && f.results.as_ref().unwrap().1.hits.is_empty());
+        });
+    }
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert_eq!(b.page.as_ref().unwrap().text, "old again");
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(0));
+    });
+}
+
+#[gpui_kit::test]
+fn read_only_find_guards_composition_and_invalidates_stale_results(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("query.txt");
+    fs::write(&path, "原文\n文").unwrap();
+    let field = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.open_read_only(path.clone(), true, w, cx);
+                s.show_file_find(w, cx);
+                let Some(Content::Browser(b)) = &s.previewer.content else {
+                    unreachable!()
+                };
+                b.find.as_ref().unwrap().input.clone()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        field.update(cx, |q, cx| {
+            q.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx)
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    for key in ["tab", "enter", "escape", "backspace", "space", "2"] {
+        app.key(cx, key);
+    }
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(app.view.read(cx).composing(cx));
+        assert!(field.focus_handle(cx).is_focused(w));
+        assert_eq!(field.read(cx).value().as_ref(), "wen");
+        field.update(cx, |q, cx| q.replace_text_in_range(None, "文", w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            s.scan_file(false, cx);
+            s.scan_file(false, cx);
+        })
+    });
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert!(!b.following);
+        let f = b.find.as_ref().unwrap();
+        assert!(f.results.is_none() && f.message.is_some() && !f.scanning());
+    });
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    browser(cx, &app, |b| {
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(0))
+    });
+    fs::write(&path, "replacement").unwrap();
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        let f = b.find.as_ref().unwrap();
+        assert!(f.results.is_none() && f.message.is_some() && f.highlight.is_none());
+    });
+    app.input(cx, "本");
+    browser(cx, &app, |b| {
+        assert!(b.find.as_ref().unwrap().message.is_none())
+    });
+    assert_eq!(app.text(cx), "draft");
+}
 
 #[gpui_kit::test]
 fn reveal_and_toggle_share_narrow_windows_with_the_preview(cx: &mut TestAppContext) {

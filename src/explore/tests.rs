@@ -61,6 +61,138 @@ fn overlapping_roots_prefer_unsaved_editor_and_ignore_reserved_files() {
 }
 
 #[test]
+fn folder_groups_distinguish_names_and_keep_nested_hits_in_the_deepest_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("甲").join("src");
+    let nested = a.join("nested");
+    let b = root.join("乙").join("src");
+    let offline = root.join("offline");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let draft = nested.join("config.log");
+    fs::write(a.join("config.log"), "前\n命中 1\n后").unwrap();
+    fs::write(&draft, "disk").unwrap();
+    fs::write(b.join("config.log"), "命中 2").unwrap();
+    fs::write(b.join("ignored.txt"), "命中").unwrap();
+    let mut req = request(&root, Scope::Folders, "命中");
+    req.roots = vec![a.clone(), offline, b.clone(), nested.clone()];
+    req.buffers.push(buffer(9, Some(draft), "命中 3"));
+    req.options.globs = "*.log".into();
+    req.options.context = true;
+    let report = req.run().unwrap();
+    assert_eq!(report.extract(), "命中 1\n命中 2\n命中 3");
+    assert_eq!(report.skipped, 1);
+    let groups = report.groups;
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0].label, "甲 · src");
+    assert_eq!(groups[0].matches, 1);
+    assert_eq!(groups[0].rows, 0..3);
+    assert_eq!(groups[1].skipped, 1);
+    assert_eq!(groups[1].rows, 3..3);
+    assert_eq!(groups[2].label, "乙 · src");
+    assert_eq!(groups[2].rows, 3..4);
+    assert_eq!(groups[3].rows, 4..5);
+
+    let mut names = request(&root, Scope::Names, "config");
+    names.roots = vec![nested, b, a];
+    let report = names.run().unwrap();
+    assert_eq!(report.matches, 3);
+    assert!(report.groups.iter().all(|g| g.matches == 1));
+    for group in &report.groups {
+        let row = &report.rows[group.rows.start];
+        assert_eq!(
+            row.source.path.as_ref(),
+            Some(&group.root.join("config.log"))
+        );
+    }
+}
+
+fn check_nested_root_spelling(parent: &Path, nested: &Path, restored: &Path) {
+    let draft = nested.join("hit.log");
+    fs::write(&draft, "disk").unwrap();
+    for scope in [Scope::Folders, Scope::Names] {
+        let mut req = request(parent, scope, "hit");
+        req.roots.push(restored.to_owned());
+        req.buffers
+            .push(buffer(7, Some(draft.clone()), "hit draft"));
+        let report = req.run().unwrap();
+        assert_eq!(report.matches, 1);
+        assert_eq!(report.groups[0].rows, 0..0);
+        assert_eq!(report.groups[1].rows, 0..1);
+        assert_eq!(report.groups[1].root, restored);
+        assert_eq!(report.rows[0].source.path.as_deref(), Some(draft.as_path()));
+        if scope == Scope::Folders {
+            assert_eq!(report.extract(), "hit draft");
+        }
+    }
+}
+
+#[test]
+fn trailing_separator_does_not_give_nested_hits_to_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let nested = parent.join("nested");
+    fs::create_dir(&nested).unwrap();
+    check_nested_root_spelling(&parent, &nested, &nested.join(""));
+}
+
+#[cfg(any(unix, windows))]
+#[cfg_attr(
+    windows,
+    ignore = "requires Windows Developer Mode or symlink creation privileges"
+)]
+#[test]
+fn restored_directory_alias_owns_nested_hits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let nested = parent.join("nested");
+    let alias = parent.join("alias");
+    fs::create_dir(&nested).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&nested, &alias).unwrap();
+    check_nested_root_spelling(&parent, &nested, &alias);
+}
+
+#[test]
+fn sparse_context_keeps_only_neighbors_and_whole_regex_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = request(tmp.path(), Scope::Open, r"(a)(b)");
+    let body = format!("{}前\n末\n中ab ab\n后\n尾\nomit", "未命中\n".repeat(4096));
+    req.buffers.push(buffer(3, None, &body));
+    req.options.mode = Mode::Regex;
+    req.options.context = true;
+    let report = req.run().unwrap();
+    assert_eq!(report.extract(), "中ab ab");
+    assert_eq!(report.rows.len(), 5);
+    for (i, line) in ["前", "末", "中ab ab", "后", "尾"].iter().enumerate() {
+        let row = &report.rows[i];
+        assert_eq!(row.line, *line);
+        assert_eq!(row.number, 4097 + i);
+        assert_eq!(row.start, body.find(*line).unwrap());
+    }
+    assert_eq!(report.rows[2].spans, vec![(3..5, 0), (6..8, 0)]);
+}
+
+#[test]
+fn folder_result_limit_is_shared_across_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = request(tmp.path(), Scope::Folders, "hit");
+    req.roots = ["a", "b"].map(|name| tmp.path().join(name)).into();
+    for path in &req.roots {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join("file.txt"), "hit\n".repeat(3000)).unwrap();
+    }
+    let report = req.run().unwrap();
+    assert!(report.limited);
+    assert_eq!(report.matches, 5000);
+    assert_eq!(report.groups[0].matches, 3000);
+    assert_eq!(report.groups[1].matches, 2000);
+}
+
+#[test]
 fn names_search_uses_path_filters_and_skips_excluded_subtrees() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -243,6 +375,144 @@ mod overlay {
     use super::*;
     use crate::ui_tests::Fixture;
     use gpui_kit::test::TestWindowExt;
+
+    fn multi_folder_search(cx: &mut TestAppContext) -> (tempfile::TempDir, Fixture) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dirs = ["a", "b"].map(|name| root.join(name));
+        for (i, path) in dirs.iter().enumerate() {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("entry.txt"), format!("{i} entry")).unwrap();
+        }
+        let mut layout = Layout::default();
+        layout.set_folder_roots(
+            dirs.map(|path| session::FolderRoot {
+                path,
+                ..Default::default()
+            })
+            .into(),
+        );
+        let app = Fixture::restore(cx, layout, Document::default(), Some("draft".into()));
+        cx.simulate_window_resize(app.window.into(), size(px(400.), px(370.)));
+        app.render(cx);
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "entry");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("all-folders", cx))
+            .unwrap();
+        (temp, app)
+    }
+
+    fn wait_for_results(app: &Fixture, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_millis(280));
+        cx.run_until_parked();
+        app.render(cx);
+    }
+
+    #[gpui_kit::test]
+    fn all_folders_switches_modes_and_jumps_past_collapsed_matches(cx: &mut TestAppContext) {
+        let (_temp, app) = multi_folder_search(cx);
+        wait_for_results(&app, cx);
+        for scope in ["scope-names", "scope-folders"] {
+            cx.update_window(app.window.into(), |_, w, cx| w.click(scope, cx))
+                .unwrap();
+            wait_for_results(&app, cx);
+            cx.update(|cx| {
+                let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+                assert_eq!(panel.report.matches, 2);
+                assert_eq!(panel.selected, 1);
+                assert_eq!(
+                    panel.rows,
+                    [
+                        ResultRow::Folder(0),
+                        ResultRow::Hit(0),
+                        ResultRow::Folder(1),
+                        ResultRow::Hit(1),
+                    ]
+                );
+            });
+        }
+        app.key(cx, "up");
+        app.key(cx, "enter");
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(
+                panel.rows,
+                [
+                    ResultRow::Folder(0),
+                    ResultRow::Folder(1),
+                    ResultRow::Hit(1)
+                ]
+            );
+            assert_eq!(panel.report.extract(), "0 entry\n1 entry");
+        });
+        app.key(cx, "down");
+        app.key(cx, "down");
+        app.key(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "1 entry");
+        assert_eq!(app.selections(cx), vec![2..7]);
+    }
+
+    #[gpui_kit::test]
+    fn all_folders_can_return_to_default_or_use_a_temporary_folder(cx: &mut TestAppContext) {
+        let (temp, app) = multi_folder_search(cx);
+        wait_for_results(&app, cx);
+        let root = temp.path().canonicalize().unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("entry.txt"), "temporary entry").unwrap();
+        for action in ["all-folders", "reset-folder"] {
+            if action == "reset-folder" {
+                cx.update(|cx| {
+                    app.view.update(cx, |s, cx| {
+                        s.explore.panel.as_mut().unwrap().choice =
+                            FolderChoice::Custom(other.clone());
+                        s.run_explore(cx);
+                    })
+                });
+                wait_for_results(&app, cx);
+                cx.update(|cx| {
+                    let s = app.view.read(cx);
+                    assert_eq!(
+                        s.explore.panel.as_ref().unwrap().report.extract(),
+                        "temporary entry"
+                    );
+                    assert_eq!(s.root_paths(), [root.join("a"), root.join("b")]);
+                });
+            }
+            cx.update_window(app.window.into(), |_, w, cx| w.click(action, cx))
+                .unwrap();
+            wait_for_results(&app, cx);
+            cx.update(|cx| {
+                let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+                assert_eq!(panel.report.extract(), "0 entry");
+                assert_eq!(panel.rows, [ResultRow::Hit(0)]);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn folder_changes_revoke_pending_search_but_tree_expansions_do_not(cx: &mut TestAppContext) {
+        let (_temp, app) = multi_folder_search(cx);
+        cx.update(|cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_ref().unwrap();
+                assert!(matches!(panel.choice, FolderChoice::All));
+                let token = panel.cancelled.clone();
+                s.explore_roots_changed(cx);
+                assert!(!token.load(Ordering::Relaxed));
+                s.close_folder(cx);
+                assert!(token.load(Ordering::Relaxed));
+            });
+        });
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(panel.report.groups.is_empty() && panel.rows.is_empty());
+            assert!(panel.note.is_some() && panel.job.is_none());
+            assert!(panel.folder().is_none());
+        });
+    }
 
     #[gpui_kit::test]
     fn directory_query_uses_only_the_nearest_root_or_first_fallback(cx: &mut TestAppContext) {

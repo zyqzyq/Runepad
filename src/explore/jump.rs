@@ -210,6 +210,7 @@ impl Workspace {
                             }
                         })
                         .collect();
+                    p.rebuild_rows();
                 }
             });
         })
@@ -220,8 +221,27 @@ impl Workspace {
         if !self.can_explore(w, cx) {
             return;
         }
-        let Some(p) = &self.explore.panel else { return };
-        let Some(hit) = p.report.rows.get(index) else {
+        let Some(p) = &mut self.explore.panel else {
+            return;
+        };
+        let Some(&row) = p.rows.get(index) else {
+            return;
+        };
+        let hit_index = match row {
+            ResultRow::Folder(group) => {
+                if !p.collapsed.remove(&group) {
+                    p.collapsed.insert(group);
+                }
+                p.rebuild_rows();
+                p.selected = index;
+                p.query.focus_handle(cx).focus(w, cx);
+                p.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+                cx.notify();
+                return;
+            }
+            ResultRow::Hit(i) => i,
+        };
+        let Some(hit) = p.report.rows.get(hit_index) else {
             return;
         };
         let source = hit.source.clone();
