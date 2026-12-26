@@ -271,7 +271,7 @@ impl Workspace {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |this, cx| {
-                this.record_bounds(w);
+                this.record_bounds(w, cx);
                 this.flush(cx)
             })
             .unwrap_or(false)
@@ -309,7 +309,7 @@ impl Workspace {
                 this.apply_theme(w, cx);
             }
         });
-        let bounds = cx.observe_window_bounds(w, |this, w, _| this.record_bounds(w));
+        let bounds = cx.observe_window_bounds(w, |this, w, cx| this.record_bounds(w, cx));
         let visibility = cx.observe_window_visibility(w, |this, visibility, _, cx| {
             if !visibility.is_visible() && this.checkpoint_due.is_some() {
                 // Bring forward the pending generation. Use the same writer
@@ -362,7 +362,7 @@ impl Workspace {
             loading: true,
             _appearance: appearance,
         };
-        this.record_bounds(w);
+        this.record_bounds(w, cx);
         this.apply_theme(w, cx);
         this
     }

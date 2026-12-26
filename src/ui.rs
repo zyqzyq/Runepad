@@ -357,7 +357,7 @@ impl Workspace {
         // the two groups. Only buttons opt out of the caption hit test.
         let frame = TitleBar::new()
             .on_close_window(cx.listener(|s, _, w, cx| {
-                s.record_bounds(w);
+                s.record_bounds(w, cx);
                 if s.flush(cx) {
                     w.remove_window()
                 }
@@ -1057,7 +1057,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
             })
             .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                s.record_bounds(w);
+                s.record_bounds(w, cx);
                 if s.flush(cx) {
                     w.remove_window()
                 }

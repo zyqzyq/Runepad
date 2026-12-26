@@ -175,13 +175,28 @@ fn client_window(
     state: WindowBounds,
     client: Size<Pixels>,
     previous: Option<WindowState>,
+    primary: bool,
 ) -> Option<WindowState> {
     // On a DPI change, GPUI 0.3 samples the border before SetWindowPos.
     // Its normal placement can therefore use the old border. WM_SIZE has
     // the actual client size, except while maximized or fullscreen.
     match state {
         WindowBounds::Windowed(bounds) => {
-            logical_window(WindowBounds::Windowed(Bounds::new(bounds.origin, client)))
+            // GPUI subtracts half the cached border on each side. Changing
+            // just the size leaves the origin shifted by half the error.
+            // Keep the frame centre when substituting the actual client.
+            // The initial placement uses the default display's border,
+            // even on a secondary screen. Preserve that offset when
+            // saving a secondary placement for the next launch.
+            let origin = if primary {
+                point(
+                    bounds.origin.x + (bounds.size.width - client.width) * 0.5,
+                    bounds.origin.y + (bounds.size.height - client.height) * 0.5,
+                )
+            } else {
+                bounds.origin
+            };
+            logical_window(WindowBounds::Windowed(Bounds::new(origin, client)))
         }
         WindowBounds::Maximized(_) => {
             let mut saved = logical_window(state)?;
@@ -257,10 +272,19 @@ impl Workspace {
             .into()
     }
 
-    pub(super) fn record_bounds(&mut self, w: &Window) {
+    pub(super) fn record_bounds(&mut self, w: &Window, _cx: &App) {
         #[cfg(windows)]
         let state = if w.is_visible() {
-            client_window(w.window_bounds(), w.bounds().size, self.layout.window)
+            let primary = w
+                .display(_cx)
+                .zip(_cx.primary_display())
+                .is_some_and(|(a, b)| a.id() == b.id());
+            client_window(
+                w.window_bounds(),
+                w.bounds().size,
+                self.layout.window,
+                primary,
+            )
         } else {
             None
         };
@@ -520,6 +544,29 @@ mod tests {
     }
 
     #[test]
+    fn mixed_dpi_stale_border_keeps_normal_window_center() {
+        for (scale, dx, dy) in [(2., 10., 5.), (1., -10., -5.), (1.5, 4., 2.)] {
+            let client = size(px(722.), px(499.));
+            let placement = Bounds::new(
+                point(px(600. - dx / (2. * scale)), px(270. - dy / (2. * scale))),
+                size(
+                    client.width + px(dx / scale),
+                    client.height + px(dy / scale),
+                ),
+            );
+            let saved =
+                client_window(WindowBounds::Windowed(placement), client, None, true).unwrap();
+            let secondary =
+                client_window(WindowBounds::Windowed(placement), client, None, false).unwrap();
+            assert_eq!(secondary.x, f32::from(placement.origin.x).round() as i32);
+            assert_eq!(
+                (saved.x, saved.y, saved.width, saved.height),
+                (600, 270, 722, 499)
+            );
+        }
+    }
+
+    #[test]
     fn mixed_dpi_stale_border_preserves_client_size_when_maximized() {
         // WM_DPICHANGED 125% to 150%, and the return trip. GPUI used the
         // source monitor's border when converting the placement to pixels.
@@ -531,11 +578,13 @@ mod tests {
                 Point::default(),
                 size(px((width + dx) / scale), px((height + dy) / scale)),
             );
-            let saved = client_window(WindowBounds::Windowed(placement), client, None).unwrap();
+            let saved =
+                client_window(WindowBounds::Windowed(placement), client, None, true).unwrap();
             let restored = client_window(
                 WindowBounds::Maximized(placement),
                 size(px(1900.), px(1100.)),
                 Some(saved),
+                true,
             )
             .unwrap();
             assert!(restored.maximized && !restored.physical);
