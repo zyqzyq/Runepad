@@ -8,9 +8,9 @@ publish = false
 
 [dependencies]
 gpui-kit = { version = "=1.0.0", default-features = false, features = [
-  "gpui-pre", "component", "assets", "x11", "tree-sitter-tsx",
+  "gpui-pre", "component", "assets", "x11",
   "tree-sitter", "tree-sitter-rust", "tree-sitter-javascript", "tree-sitter-typescript",
-  "tree-sitter-sql", "tree-sitter-go", "tree-sitter-bash", "tree-sitter-java",
+  "tree-sitter-go", "tree-sitter-bash", "tree-sitter-java",
   "tree-sitter-python", "tree-sitter-yaml", "tree-sitter-markdown", "tree-sitter-toml",
   "tree-sitter-html", "tree-sitter-css"
 ] }

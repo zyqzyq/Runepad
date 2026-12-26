@@ -4,6 +4,7 @@
 mod desk;
 mod explore;
 mod files;
+mod icons;
 mod instance;
 mod local_history;
 #[cfg(feature = "bench")]
@@ -444,8 +445,8 @@ impl Workspace {
                 .line_number(self.layout.line_numbers.unwrap_or(true))
                 .tab_size(self.tab_size())
                 .soft_wrap(self.layout.wrap)
-                .indent_guides(lang != "text")
-                .folding(lang != "text")
+                .indent_guides(desk::has_syntax(lang))
+                .folding(desk::has_syntax(lang))
                 .searchable(false)
                 .undo_group_interval(Duration::from_millis(500))
                 .replaceable(true)
@@ -481,11 +482,8 @@ impl Workspace {
                     .tools
                     .language(&tab.doc, tab.scratch.as_ref(), editor.text().len());
                 if editor.language_name().as_ref() != lang && !editor.is_composing() {
-                    tab.editor.update(cx, |s, cx| {
-                        s.set_highlighter(lang, cx);
-                        s.set_folding(lang != "text", w, cx);
-                        s.set_indent_guides(lang != "text", w, cx);
-                    });
+                    tab.editor
+                        .update(cx, |s, cx| desk::apply_language(s, lang, w, cx));
                 }
                 this.notice = None;
                 this.count_words(id, w, cx);
@@ -967,7 +965,7 @@ fn launch() -> Result<(), String> {
         return Ok(());
     };
     let (tx, urls) = async_channel::unbounded();
-    let app = gpui_kit::application().with_assets(assets::AllAssets);
+    let app = gpui_kit::application().with_assets(icons::RunepadAssets);
     let startup = files::Startup::prepare(
         &store,
         saved.tabs,

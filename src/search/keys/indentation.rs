@@ -28,7 +28,7 @@ pub(super) fn checked(
     let mut inserted = 0;
     let python = language == "python";
     let yaml = language == "yaml";
-    let javascript = matches!(language, "javascript" | "typescript" | "tsx");
+    let javascript = matches!(language, "javascript" | "typescript");
     'rows: for row in edits::selected_rows(text, selections) {
         let line = text.slice_line(row).to_string();
         let body = line.trim_start_matches([' ', '\t']);

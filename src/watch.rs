@@ -994,9 +994,7 @@ impl Workspace {
                     };
                     let offset = s.scroll_offset();
                     if s.language_name().as_ref() != lang {
-                        s.set_highlighter(lang, cx);
-                        s.set_folding(lang != "text", w, cx);
-                        s.set_indent_guides(lang != "text", w, cx);
+                        desk::apply_language(s, lang, w, cx);
                     }
                     s.set_value(body, w, cx);
                     // set_cursor_position also steals focus from the current

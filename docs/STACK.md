@@ -4,7 +4,9 @@
 
 ## 渲染和编辑
 
-- 新增的 Tree-sitter 语法使用 Kit 的 SQL、Go、Bash、Java 功能和直接注册的 XML、INI、Properties 解析器。tree-sitter-sequel、go、bash、java、xml、properties 使用 MIT，tree-sitter-ini 使用 Apache-2.0。编译时使用原生 C 工具链，语法表静态链接，预计会增加构建时间和可执行文件体积，尚未做各平台同配置的体积对比。
+- 新增的 Tree-sitter 语法使用 Kit 的 Go、Bash、Java 功能和直接注册的 XML、INI、Properties 解析器。tree-sitter-go、bash、java、xml、properties 使用 MIT，tree-sitter-ini 使用 Apache-2.0。编译时使用原生 C 工具链，语法表静态链接。
+- [体积核对](validation/footprint.md)后关闭了 Kit 的 SQL 和 TSX 语法特性，锁文件移除 tree-sitter-sequel 0.3.13（MIT）。Shell 使用原有的 tree-sitter-bash 0.23.3，`.ts` 使用 tree-sitter-typescript 0.23.2。SQL 和 TSX 通过 `LanguageConfig::plain` 保留扩展名识别、注释和会话中的语言名。工具链、会话版本与旧偏好迁移所需的 SQLite 依赖均不变。
+- [图标清单](../src/icons.rs)在 Kit 默认组件图标上用 `icon_assets!` 补充应用图标，复用原 SVG 和许可，无新增依赖或运行时下载。添加动态路径时同步检查清单和加载测试。
 - renamore 0.3.2（MIT 或 Apache-2.0）用于独占重命名。不支持该操作的平台或文件系统会报告失败。文本对比使用 similar（Apache-2.0），转换和列宽使用 base64、percent-encoding、unicode-width（MIT 或 Apache-2.0）。这些文本工具复用已有锁定依赖。工具链仍为 Rust 1.100.0，没有新增 UI 运行时或常驻服务。
 
 - [GPUI 0.3.0](https://docs.rs/crate/gpui/0.3.0) 通过 [GPUI Kit 1.0.0](https://docs.rs/crate/gpui-kit/1.0.0) 的 gpui-pre 特性启用。Kit 管理 EditorState、文本布局、IME、输入事务和高亮标记。实际锁定 ropey 2.0.0-beta.1 和 tree-sitter 0.27.3。

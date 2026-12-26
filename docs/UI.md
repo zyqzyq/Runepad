@@ -137,11 +137,12 @@ macOS 还支持 Ctrl+P/N 上下移动、Ctrl+B/F 左右移动，配合 Shift 可
 - 没有选区时，主键+C 或主键+X 处理光标所在整行。若目标也没有选区，粘贴会把整行插入目标行的上方。剪贴板工具清除整行标记后，按普通文本在光标处粘贴。
 - 主键+U 和对应的重做键优先回放当前正文版本内的选区历史，每个标签最多保留 200 次选区变化。到达边界时会继续撤销或重做正文修改。只想撤销编辑时用主键+Z。
 - 多光标可移动、复制、删除行、在下方插入空行、切换注释或重排缩进。选中同一行的多个位置不会重复处理整行。一次命令可整体撤销。向多个光标重复粘贴整行时，合计超过 32 MiB 会停止。
-- 语法导航优先使用 Tree-sitter，无法解析时可退回按词或括号移动。按语法重排缩进支持结构完整的 Rust、JavaScript、TypeScript、TSX、CSS、JSON、Python 和 YAML。Python 和 YAML 会先复核调整后的语法树，遇到可能改变结构的操作会保留原文。多行字符串和 YAML 字面块保留内容。节点边界和缩进结果可能与旧版 CodeMirror 不同。
-- JavaScript、TypeScript 和 TSX 中，在常见条件、循环或未完成的赋值表达式后按 Enter 会增加一级缩进。编辑 `.js`、`.jsx`、`.tsx` 时，单光标无选区状态下输入 `<Card>` 可自动补全 `</Card>`，也可在标签内输入 `</` 补全结束标签。普通 `.ts` 文件保留 TypeScript 泛型语法。
+- 语法导航优先使用 Tree-sitter，无法解析时可退回按词或括号移动。按语法重排缩进支持结构完整的 Rust、JavaScript、TypeScript、CSS、JSON、Python 和 YAML。Python 和 YAML 会先复核调整后的语法树，遇到可能改变结构的操作会保留原文。多行字符串和 YAML 字面块保留内容。节点边界和缩进结果可能与旧版 CodeMirror 不同。
+- JavaScript、TypeScript 和 TSX 中，在常见条件、循环或未完成的赋值表达式后按 Enter 会增加一级缩进。编辑 `.js`、`.jsx` 时，单光标无选区状态下输入 `<Card>` 可自动补全 `</Card>`，也可在标签内输入 `</` 补全结束标签。`.tsx` 保留按行判断的回车缩进，不自动补全结束标签。普通 `.ts` 文件保留 TypeScript 泛型语法。
 - Markdown 单光标下可用 Enter 延续嵌套列表、任务框和引用，更新后续连续编号。在空项按 Enter 可分隔或退出列表。Backspace 会按层级处理空白和标记。选中普通文本后粘贴网址可生成链接，已有链接和代码片段受保护。围栏代码内不自动续写列表。Markdown 使用专门的行距和边距，标题、强调、链接和行内代码跟随语法配色。Markdown 的语法重排不改变缩进。
-- 默认根据文件扩展名选择语法高亮。支持 Rust、JavaScript、TypeScript、TSX、Python、Markdown、YAML、JSON、JSONC、TOML、HTML、CSS、SQL、XML、Shell、Java、Go、INI 和 Properties。「视图」提供全部折叠和全部展开。全部折叠只折叠外层，保留已经折叠的内层。折叠以行为单位，点击省略号可展开对应的代码块。UTF-8 正文达到 1 MiB 时切换纯文本，关闭高亮、折叠和缩进引导。
-- 切换注释按文件类型选择标记。Rust、JavaScript、TypeScript、TSX、JSONC 用 `//`，Python、YAML、TOML 用 `#`，HTML 和 Markdown 用 HTML 注释，CSS 用块注释。标准 JSON、未命名和其他无法识别的文件不自动插入注释。
+- 默认根据文件扩展名选择语法高亮。支持 Rust、JavaScript、TypeScript、Python、Markdown、YAML、JSON、JSONC、TOML、HTML、CSS、XML、Shell、Java、Go、INI 和 Properties。`.sh`、`.bash` 和 `.zsh` 使用 Bash 语法。「视图」提供全部折叠和全部展开。全部折叠只折叠外层，保留已经折叠的内层。折叠以行为单位，点击省略号可展开对应的代码块。UTF-8 正文达到 1 MiB 时切换纯文本，关闭高亮、折叠和缩进引导。
+- `.sql`、`.ddl`、`.dml` 识别为 SQL，`.tsx` 识别为 TSX。两种模式按纯文本显示，可手动选择并在重启后恢复。查找、替换、注释和保存照常可用。没有语法高亮、折叠、缩进引导和基于语法树的操作，嵌入其他语言的这些代码片段也不单独高亮。
+- 切换注释按文件类型选择标记。Rust、JavaScript、TypeScript、TSX、JSONC 用 `//`，Python、YAML、TOML、Shell 用 `#`，SQL 用 `--`，HTML 和 Markdown 用 HTML 注释，CSS 用块注释。TSX 和 SQL 还可按 Alt+Shift+A 切换 `/* … */` 块注释。标准 JSON、未命名和其他无法识别的文件不自动插入注释。
 
 ## 编码、换行和外部修改
 

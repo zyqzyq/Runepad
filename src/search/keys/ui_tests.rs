@@ -193,6 +193,28 @@ fn language_doc(cx: &mut TestAppContext, path: &str, text: &str) -> Fixture {
 }
 
 #[gpui_kit::test]
+fn shell_and_tsx_keep_comment_shortcuts(cx: &mut TestAppContext) {
+    for (file, original, marker) in [
+        ("run.sh", "echo hello", "#"),
+        ("run.bash", "echo hello", "#"),
+        ("run.zsh", "echo hello", "#"),
+        ("view.tsx", "const node = <Card />", "//"),
+    ] {
+        let app = language_doc(cx, file, original);
+        app.shortcut(cx, "/");
+        assert_eq!(app.text(cx), format!("{marker} {original}"));
+        app.shortcut(cx, "/");
+        assert_eq!(app.text(cx), original);
+    }
+    let app = language_doc(cx, "view.tsx", "<Card />");
+    app.shortcut(cx, "a");
+    app.key(cx, "alt-shift-a");
+    assert_eq!(app.text(cx), "/* <Card /> */");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "<Card />");
+}
+
+#[gpui_kit::test]
 fn js_enter_indents_control_flow_and_unfinished_expressions(cx: &mut TestAppContext) {
     for (path, initial, spaces) in [
         ("logic.js", "if (ok)", 4),
@@ -223,14 +245,16 @@ fn jsx_closes_elements_fragments_and_partial_closing_tags_atomically(cx: &mut Te
             "const node = <Card>|</Card>",
         ),
         (
-            "view.tsx",
+            "view.jsx",
             "<Panel><UI.Item id={n}",
             ">",
             "<Panel><UI.Item id={n}>|</UI.Item>",
         ),
         ("view.js", "const node = <", ">", "const node = <>|</>"),
         ("view.jsx", "<Card>中文<", "/", "<Card>中文</Card>|"),
-        ("view.tsx", "<><", "/", "<></>|"),
+        ("view.jsx", "<><", "/", "<></>|"),
+        ("view.tsx", "<Card", ">", "<Card>|"),
+        ("view.tsx", "<><", "/", "<></|"),
         ("view.jsx", "<img /", ">", "<img />|"),
         (
             "view.jsx",
@@ -278,7 +302,7 @@ fn jsx_leaves_existing_closers_paste_and_search_input_alone(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 fn jsx_completion_is_separate_from_typing_and_comment_shortcuts(cx: &mut TestAppContext) {
-    let app = language_doc(cx, "view.tsx", "<Card");
+    let app = language_doc(cx, "view.jsx", "<Card");
     app.key(cx, "end");
     app.input(cx, "X");
     app.input(cx, ">");

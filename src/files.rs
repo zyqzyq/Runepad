@@ -682,7 +682,7 @@ impl Workspace {
                 self.tr("文本文件", "Text files"),
                 &[
                     "txt", "md", "json", "js", "ts", "tsx", "jsx", "css", "html", "xml", "yaml",
-                    "yml", "rs", "toml", "log",
+                    "yml", "rs", "toml", "log", "sh", "bash", "zsh",
                 ],
             )
             .add_filter(self.tr("所有文件", "All files"), &["*"])
@@ -796,11 +796,8 @@ impl Workspace {
         let lang = tab.tools.language(&tab.doc, None, state.text().len());
         let composing = state.is_composing();
         if !composing && state.language_name().as_ref() != lang {
-            tab.editor.update(cx, |s, cx| {
-                s.set_highlighter(lang, cx);
-                s.set_folding(lang != "text", w, cx);
-                s.set_indent_guides(lang != "text", w, cx);
-            });
+            tab.editor
+                .update(cx, |s, cx| desk::apply_language(s, lang, w, cx));
         }
         let settled = !tab.dirty && !composing;
         if tab.dirty {

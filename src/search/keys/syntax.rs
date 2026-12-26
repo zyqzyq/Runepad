@@ -72,7 +72,7 @@ pub(super) struct Structure {
 
 pub(super) fn parsed(editor: &EditorState) -> Option<SyntaxHighlighter> {
     let lang = editor.language_name();
-    if lang.as_ref() == "text" || editor.text().len() >= LARGE {
+    if !desk::has_syntax(&lang) || editor.text().len() >= LARGE {
         return None;
     }
     parse(&lang, editor.text(), Duration::from_millis(50))
@@ -487,7 +487,7 @@ impl Workspace {
         }
         if !matches!(
             language.as_ref(),
-            "rust" | "javascript" | "typescript" | "tsx" | "css" | "json" | "python" | "yaml"
+            "rust" | "javascript" | "typescript" | "css" | "json" | "python" | "yaml"
         ) {
             return self.warn(
                 self.tr(

@@ -34,10 +34,16 @@ pub(super) const LANGUAGES: &[(&str, &str)] = &[
     ("yaml", "YAML"),
 ];
 
+// Keep language IDs for file detection, comments and old sessions without a grammar.
+const BASIC_MODES: &[&str] = &["sql", "tsx"];
+
 pub(super) fn register() {
     use component::highlighter::{LanguageConfig, LanguageRegistry};
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
+        for &id in BASIC_MODES {
+            LanguageRegistry::singleton().register(id, &LanguageConfig::plain(id));
+        }
         for (id, grammar, query) in [
             (
                 "xml",
@@ -61,6 +67,26 @@ pub(super) fn register() {
             );
         }
     });
+}
+
+pub(super) fn has_syntax(language: &str) -> bool {
+    language != "text" && !BASIC_MODES.contains(&language)
+}
+
+pub(super) fn apply_language(
+    editor: &mut EditorState,
+    language: &'static str,
+    w: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    let syntax = has_syntax(language);
+    editor.set_highlighter(language, cx);
+    if !syntax {
+        // An editor with no highlighter won't publish new fold candidates.
+        editor.apply_highlighter_fold_candidates(Vec::new(), cx);
+    }
+    editor.set_folding(syntax, w, cx);
+    editor.set_indent_guides(syntax, w, cx);
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -486,11 +512,8 @@ impl Workspace {
         }
         tab.tools.mode = mode;
         let language = tab.syntax();
-        tab.editor.update(cx, |s, cx| {
-            s.set_highlighter(language, cx);
-            s.set_folding(language != "text", w, cx);
-            s.set_indent_guides(language != "text", w, cx);
-        });
+        tab.editor
+            .update(cx, |s, cx| apply_language(s, language, w, cx));
         self.refresh_preview(cx);
         self.schedule(cx);
         cx.notify();
@@ -574,23 +597,71 @@ mod tests {
     fn grammar_registry_supports_each_new_extension() {
         register();
         for (name, lang) in [
-            ("test.SQL", "sql"),
             ("d.xml", "xml"),
-            ("p.sh", "bash"),
+            ("run.sh", "bash"),
+            ("test.BASH", "bash"),
+            ("script.Zsh", "bash"),
+            ("view.jsx", "javascript"),
+            ("logic.ts", "typescript"),
             ("a.go", "go"),
             ("demo.java", "java"),
             ("a.ini", "ini"),
             ("db.properties", "properties"),
         ] {
             assert_eq!(language(Some(Path::new(name))), lang);
+            assert!(has_syntax(lang));
+            assert!(
+                component::highlighter::LanguageRegistry::singleton()
+                    .language(lang)
+                    .unwrap()
+                    .has_grammar()
+            );
             let syntax = component::highlighter::SyntaxHighlighter::new(lang);
             assert_eq!(syntax.language().as_ref(), lang);
         }
-        let tools = TabTools {
-            mode: Some("sql"),
-            ..Default::default()
-        };
+    }
+
+    #[test]
+    fn bash_parses_shell_commands_and_preserves_manual_selection() {
+        register();
+        let text = Rope::from("if test -f file; then\n  echo ok\nfi\n");
+        let mut syntax = component::highlighter::SyntaxHighlighter::new("bash");
+        assert!(syntax.update(None, &text, None));
+        let root = syntax.tree().unwrap().root_node();
+        assert!(!root.has_error());
+        assert_eq!(root.named_child(0).unwrap().kind(), "if_statement");
+
+        let saved = serde_json::from_str(r#"{"language":"bash"}"#).unwrap();
+        let tools = TabTools::from_session(Some(saved));
+        assert_eq!(tools.language(&Document::default(), None, 0), "bash");
+        assert_eq!(tools.snapshot().unwrap().language.as_deref(), Some("bash"));
         assert_eq!(tools.language(&Document::default(), None, LARGE), "text");
+    }
+
+    #[test]
+    fn basic_modes_preserve_extensions_and_session_metadata_without_grammars() {
+        register();
+        let registry = component::highlighter::LanguageRegistry::singleton();
+        for (lang, names) in [
+            ("sql", &["test.SQL", "schema.ddl", "data.DmL"][..]),
+            ("tsx", &["view.TSX"]),
+        ] {
+            for name in names {
+                assert_eq!(language(Some(Path::new(name))), lang);
+            }
+            assert!(!registry.language(lang).unwrap().has_grammar());
+            assert!(!has_syntax(lang));
+            let saved = serde_json::from_value(serde_json::json!({"language": lang})).unwrap();
+            let tools = TabTools::from_session(Some(saved));
+            assert_eq!(tools.language(&Document::default(), None, 0), lang);
+            assert_eq!(tools.snapshot().unwrap().language.as_deref(), Some(lang));
+            assert_eq!(tools.language(&Document::default(), None, LARGE), "text");
+        }
+        let scratch = session::Scratch {
+            name: "view.tsx".into(),
+            language: "javascript".into(),
+        };
+        assert_eq!(syntax_language(None, Some(&scratch)), "tsx");
     }
 
     #[test]
@@ -614,6 +685,41 @@ mod ui_tests {
     use crate::{Document, Layout, ui_tests::Fixture};
     use gpui_kit::{AppContext, EntityInputHandler, TestAppContext, test::TestWindowExt};
     use std::fs;
+
+    #[gpui_kit::test]
+    fn switching_to_sql_clears_previous_folds_and_keeps_comments(cx: &mut TestAppContext) {
+        let original = "SELECT 1\nFROM t\nWHERE id = 1;";
+        let app = Fixture::new(cx, original);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let id = s.tabs[0].id;
+                let editor = s.tabs[0].editor.clone();
+                s.change_language(id, Some("rust"), w, cx);
+                editor.update(cx, |e, cx| {
+                    e.apply_highlighter_fold_candidates(
+                        vec![gpui_kit::component::input::FoldRange::new(0, 2)],
+                        cx,
+                    );
+                    assert!(e.set_folded(0, true, cx));
+                });
+                s.change_language(id, Some("sql"), w, cx);
+                let state = editor.read(cx);
+                assert_eq!(state.language_name().as_ref(), "sql");
+                assert!(state.fold_candidates().is_empty());
+                assert!(state.display_map().folded_ranges().is_empty());
+            });
+        })
+        .unwrap();
+        app.shortcut(cx, "/");
+        assert!(app.text(cx).starts_with("-- SELECT 1"));
+        app.shortcut(cx, "/");
+        assert_eq!(app.text(cx), original);
+        app.shortcut(cx, "a");
+        app.key(cx, "alt-shift-a");
+        assert_eq!(app.text(cx), format!("/* {original} */"));
+        app.key(cx, "alt-shift-a");
+        assert_eq!(app.text(cx), original);
+    }
 
     #[gpui_kit::test]
     fn ime_commit_shifts_bookmarks_after_multiline_selection(cx: &mut TestAppContext) {

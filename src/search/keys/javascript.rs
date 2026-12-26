@@ -45,7 +45,7 @@ impl Workspace {
             return;
         }
         let state = editor.read(cx);
-        if !matches!(state.language_name().as_ref(), "javascript" | "tsx")
+        if state.language_name().as_ref() != "javascript"
             || !state.is_editable()
             || !state.selected_range().is_empty()
             || state.selections().len() != 1
