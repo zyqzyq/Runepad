@@ -220,12 +220,12 @@ enum Action {
 // legacy path whose directory did not yet exist can lack that prefix.
 // Keep the comparison case-sensitive, including on case-sensitive NTFS.
 fn same_reload_path(expected: &Path, canonical: &Path) -> bool {
-    if expected == canonical {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
+        if expected == canonical {
+            return true;
+        }
         let mut left = expected.components();
         let mut right = canonical.components();
         let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) = (left.next(), right.next())
@@ -240,7 +240,9 @@ fn same_reload_path(expected: &Path, canonical: &Path) -> bool {
         same_root && left.eq(right)
     }
     #[cfg(not(windows))]
-    false
+    {
+        expected == canonical
+    }
 }
 
 fn decide(same_bytes: bool, stale: bool, dirty: bool, explicit: bool, emptied: bool) -> Action {
@@ -816,7 +818,7 @@ impl Workspace {
                     Action::Reload => (),
                 }
                 this.watch.conflicts.remove(&id);
-                let lang = document_language(&doc, None, body.len());
+                let lang = tab.tools.language(&doc, None, body.len());
                 let saved = tab
                     .pending_restore
                     .take()
@@ -847,6 +849,7 @@ impl Workspace {
                 tab.baseline = Some(tab.editor.read(cx).text().clone());
                 tab.doc = doc;
                 tab.dirty = false;
+                tab.prune_bookmarks(cx);
                 tab.revision += 1;
                 let name = tab.name();
                 this.count_words(id, w, cx);
@@ -856,6 +859,7 @@ impl Workspace {
                         this.check_conflict(w, cx);
                     }
                     this.refresh_preview(cx);
+                    this.finish_explore_jump(cx);
                 }
                 this.sync_title(w);
                 this.schedule(cx);

@@ -122,6 +122,7 @@ impl Workspace {
             || self.native_dialog
             || self.tabs.is_empty()
             || self.navigator.is_some()
+            || self.explore.visible()
             || w.has_active_dialog(cx)
             || self.composing(cx)
         {

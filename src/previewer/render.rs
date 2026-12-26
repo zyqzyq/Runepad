@@ -1,0 +1,599 @@
+use super::*;
+use component::{Disableable, h_flex, text::TextView, tooltip::Tooltip, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use ui::{Palette, icon, tool};
+
+fn label(id: &'static str, value: &str) -> impl IntoElement {
+    let title = value.to_owned();
+    let display = match id {
+        "preview-path" | "diff-left" | "diff-right" => {
+            let path = Path::new(value);
+            if let (Some(file), Some(parent)) =
+                (path.file_name(), path.parent().and_then(Path::file_name))
+            {
+                format!(
+                    "{}  ·  {}",
+                    file.to_string_lossy(),
+                    parent.to_string_lossy()
+                )
+            } else {
+                value.to_owned()
+            }
+        }
+        _ => value.to_owned(),
+    };
+    div()
+        .id(id)
+        .aria_label(title.clone())
+        .min_w_0()
+        .flex_1()
+        .truncate()
+        .child(display)
+        .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
+}
+
+fn cell(
+    side: &'static str,
+    index: usize,
+    p: Palette,
+    value: &str,
+    cell: Option<&compare::Cell>,
+    tint: Option<Hsla>,
+    numbers: bool,
+) -> AnyElement {
+    let mut el = h_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px_1()
+        .gap_1()
+        .overflow_hidden()
+        .border_r_1()
+        .border_color(p.rule);
+    let Some(cell) = cell else {
+        return el.bg(p.chrome).into_any_element();
+    };
+    if let Some(color) = tint {
+        el = el.bg(color.opacity(0.16));
+    }
+    let span = &value[cell.span.clone()];
+    let mut line = span.trim_end_matches(['\n', '\r']).to_owned();
+    if tint.is_some() && span.ends_with('\n') {
+        line.push('↵');
+    }
+    el.when(numbers, |el| {
+        el.child(
+            div()
+                .w(px(40.))
+                .text_right()
+                .text_size(px(11.))
+                .text_color(p.sub)
+                .child(cell.number.map(|n| n.to_string()).unwrap_or_default()),
+        )
+    })
+    .child(
+        div()
+            .id((side, index))
+            .min_w_0()
+            .flex_1()
+            .overflow_x_scroll()
+            .whitespace_nowrap()
+            .child(line),
+    )
+    .into_any_element()
+}
+
+impl Workspace {
+    pub(crate) fn render_preview(
+        &self,
+        viewport: Size<Pixels>,
+        p: Palette,
+        cx: &mut Cx,
+    ) -> impl IntoElement {
+        let width = self.previewer.width(viewport);
+        let Some(content) = self.previewer.content.as_ref() else {
+            return div().into_any_element();
+        };
+        let (title, glyph) = match content {
+            Content::Choose(_) => (self.tr("选择要对比的标签", "Compare with tab"), "file-diff"),
+            Content::Diff(_) => (self.tr("对比快照", "Compare snapshots"), "file-diff"),
+            Content::Markdown { .. } => (self.tr("Markdown 预览", "Markdown preview"), "book-open"),
+            Content::Browser(b) if b.following => {
+                (self.tr("跟踪日志", "Follow log"), "arrow-down-to-line")
+            }
+            Content::Browser(_) => (self.tr("只读查看", "Read-only file"), "eye"),
+            _ => (self.tr("只读预览", "Preview"), "eye"),
+        };
+        let header = h_flex()
+            .h(px(39.))
+            .px_2()
+            .gap_2()
+            .flex_shrink_0()
+            .bg(p.chrome)
+            .border_b_1()
+            .border_color(p.rule)
+            .child(icon(glyph).text_color(p.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                tool("preview-close", "x", self.tr("关闭预览", "Close preview")).on_click(
+                    cx.listener(|s, _, w, cx| {
+                        if !s.composing(cx) {
+                            s.previewer.reset(None);
+                            s.focus_before_open(w, cx);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        let panel = v_flex()
+            .id("preview-pane")
+            .test_support()
+            .aria_label(title)
+            .w(width)
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(p.paper)
+            .text_color(p.ink)
+            .text_size(px(13.))
+            .border_l_1()
+            .border_color(p.rule)
+            .child(header);
+        let hint = |text: String| div().p_3().text_color(p.sub).child(text).into_any_element();
+        let busy = || hint(self.tr("正在读取…", "Loading…").into());
+        let body = match content {
+            Content::Choose(from) => {
+                let source_id = from.id;
+                if self.tabs.len() < 2 {
+                    hint(
+                        self.tr(
+                            "请再打开一个文件或新建一个草稿",
+                            "Open a second file or draft first",
+                        )
+                        .into(),
+                    )
+                } else {
+                    v_flex()
+                        .id("compare-targets")
+                        .overflow_y_scroll()
+                        .p_1()
+                        .children(self.tabs.iter().filter(|t| t.id != source_id).map(|tab| {
+                            let id = tab.id;
+                            let full = tab.display_location();
+                            let tip = full.clone();
+                            v_flex()
+                                .id(("compare-choice", id))
+                                .role(Role::Button)
+                                .aria_label(full.clone())
+                                .tab_stop(true)
+                                .focusable()
+                                .cursor_pointer()
+                                .p_2()
+                                .rounded_md()
+                                .flex_shrink_0()
+                                .hover(move |e| e.bg(p.hover))
+                                .focus_visible(move |e| e.bg(p.selected))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(div().truncate().child(tab.name()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(p.sub)
+                                        .child(full),
+                                )
+                                .on_click(cx.listener(move |s, _, _, cx| s.compare_tab(id, cx)))
+                        }))
+                        .into_any_element()
+                }
+            }
+            Content::Diff(diff) => self.diff_view(diff, width, p, cx),
+            Content::Loading => busy(),
+            Content::Error(error) => hint(error.clone()),
+            Content::Markdown { limited: true, .. } => hint(
+                self.tr("达到 1 MiB 时暂停预览", "Preview paused at 1 MiB")
+                    .into(),
+            ),
+            Content::Markdown {
+                source: Some(source),
+                text: Some(text),
+                ..
+            } => {
+                // No local paths, data URLs or external resources are opened.
+                // A fixed embedded symbol stands in for every document image.
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        TextView::markdown(("markdown-preview", source.id), text.clone())
+                            .scrollable(true)
+                            .selectable(true)
+                            .min_h_0()
+                            .flex_1()
+                            .w_full()
+                            .image_source(|_| "icons/image.svg".into())
+                            .link(|_, _| None)
+                            .on_link_click(|_, _, _, _| {}),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.sub)
+                            .child(self.tr("未加载图片，链接已停用", "Images and links disabled")),
+                    )
+                    .into_any_element()
+            }
+            Content::Markdown { .. } => busy(),
+            Content::Browser(browser) => self.file_view(browser, width, p, cx),
+        };
+        panel.child(body).into_any_element()
+    }
+
+    fn diff_view(&self, diff: &SideBySide, width: Pixels, p: Palette, cx: &mut Cx) -> AnyElement {
+        let count = diff.model.hunks.len();
+        let changed = diff.sources.iter().any(|k| k.find(&self.tabs).is_none());
+        let indicator = if count == 0 {
+            self.tr("内容相同", "Identical").to_owned()
+        } else {
+            format!("{} / {count}", diff.selected + 1)
+        };
+        let mut panel = v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_1()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.accent)
+                            .child(indicator),
+                    )
+                    .child(
+                        tool(
+                            "prev-hunk",
+                            "chevron-up",
+                            self.tr("上一处差异", "Previous change"),
+                        )
+                        .disabled(count == 0)
+                        .on_click(cx.listener(|s, _, _, cx| s.move_hunk(false, cx))),
+                    )
+                    .child(
+                        tool(
+                            "next-hunk",
+                            "chevron-down",
+                            self.tr("下一处差异", "Next change"),
+                        )
+                        .disabled(count == 0)
+                        .on_click(cx.listener(|s, _, _, cx| s.move_hunk(true, cx))),
+                    ),
+            )
+            .when(changed, |el| {
+                el.child(
+                    div()
+                        .p_1()
+                        .bg(p.selected)
+                        .text_color(p.accent)
+                        .child(self.tr(
+                            "原文已更改，当前显示旧快照",
+                            "Source changed. Showing previous snapshot.",
+                        )),
+                )
+            })
+            .child(
+                h_flex()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(p.sub)
+                    .bg(p.strip)
+                    .child(label("diff-left", &diff.left))
+                    .child(label("diff-right", &diff.right)),
+            );
+        let model = diff.model.clone();
+        let font = self.editor_font.clone();
+        let selected = model.hunks.get(diff.selected).copied();
+        let numbers = width >= px(440.);
+        if !model.rows.is_empty() {
+            panel = panel.child(
+                uniform_list("diff-rows", model.rows.len(), move |range, _, _| {
+                    range
+                        .filter_map(|i| {
+                            let row = model.rows.get(i)?;
+                            Some(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(24.))
+                                    .text_size(px(12.))
+                                    .font(ui_font(font.clone()))
+                                    .when(selected == Some(i), |el| {
+                                        el.border_t_2().border_color(p.accent)
+                                    })
+                                    .child(cell(
+                                        "before",
+                                        i,
+                                        p,
+                                        &model.old,
+                                        row.left.as_ref(),
+                                        row.changed.then(|| rgb(0xde5064).into()),
+                                        numbers,
+                                    ))
+                                    .child(cell(
+                                        "after",
+                                        i,
+                                        p,
+                                        &model.new,
+                                        row.right.as_ref(),
+                                        row.changed.then(|| rgb(0x27ae85).into()),
+                                        numbers,
+                                    )),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.previewer.scroll)
+                .flex_1()
+                .w_full(),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn file_view(&self, browser: &Browser, width: Pixels, p: Palette, cx: &mut Cx) -> AnyElement {
+        let path = browser.path.clone();
+        let mut panel = v_flex().flex_1().min_h_0().child(
+            h_flex()
+                .px_2()
+                .h(px(28.))
+                .gap_2()
+                .flex_shrink_0()
+                .bg(p.strip)
+                .text_size(px(12.))
+                .text_color(p.sub)
+                .child(label("preview-path", &menus::display_path(&path))),
+        );
+        if let Some(error) = &browser.error {
+            let retry = path.clone();
+            let following = browser.following;
+            panel = panel.child(
+                h_flex()
+                    .px_1()
+                    .gap_1()
+                    .child(label("preview-error", error))
+                    .child(
+                        tool("retry-page", "refresh-cw", self.tr("重新读取", "Retry")).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                let location = if following {
+                                    pages::Location::End
+                                } else {
+                                    pages::Location::Offset(0)
+                                };
+                                s.browse_file(retry.clone(), location, following, cx);
+                            }),
+                        ),
+                    ),
+            );
+        }
+        let Some(page) = &browser.page else {
+            if browser.error.is_none() {
+                panel = panel.child(div().p_2().child(self.tr("正在读取…", "Loading…")));
+            }
+            return panel.into_any_element();
+        };
+        // Seeking by size keeps multi-gigabyte logs practical without
+        // building a line index or reading the skipped pages.
+        if page.stamp.len > pages::BLOCK {
+            let track = std::rc::Rc::new(std::cell::Cell::new(None));
+            let measured = track.clone();
+            let len = page.stamp.len;
+            let completed = page.end as f32 / len as f32;
+            let pick = path.clone();
+            let help = self.tr("点击按文件大小跳转", "Click to seek by file position");
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .h(px(16.))
+                    .py_1()
+                    .px_2()
+                    .flex_shrink_0()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        measured.set(bounds.first().copied())
+                    })
+                    .id("page-seek")
+                    .cursor_pointer()
+                    .aria_label(help)
+                    .tooltip(move |w, cx| Tooltip::new(help).build(w, cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .h_full()
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .bg(p.rule)
+                            .child(div().h_full().w(relative(completed)).bg(p.accent)),
+                    )
+                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                        if let Some(bounds) = track.get()
+                            && bounds.size.width > px(0.)
+                        {
+                            let f = f32::from(event.position().x - bounds.origin.x)
+                                / f32::from(bounds.size.width);
+                            let offset = (f.clamp(0., 1.) as f64 * len as f64) as u64;
+                            s.browse_file(pick.clone(), pages::Location::Offset(offset), false, cx);
+                        }
+                    })),
+            );
+        }
+        let prev = page.previous();
+        let next = page.next();
+        let total = page.stamp.len;
+        let narrow = width < px(212.);
+        let playing = browser.following && !browser.paused;
+        let following = browser.following;
+        let mut nav = h_flex().px_1().h(px(33.)).gap_1().flex_shrink_0();
+        for (id, glyph, hint, offset, disabled, optional) in [
+            (
+                "file-start",
+                "chevrons-left",
+                self.tr("首页", "First page"),
+                0,
+                page.nominal == 0,
+                true,
+            ),
+            (
+                "file-prev",
+                "chevron-left",
+                self.tr("上一页", "Previous page"),
+                prev,
+                page.nominal == 0,
+                false,
+            ),
+            (
+                "file-next",
+                "chevron-right",
+                self.tr("下一页", "Next page"),
+                next,
+                next >= total || page.end >= total,
+                false,
+            ),
+            (
+                "file-end",
+                "chevrons-right",
+                self.tr("末页", "Last page"),
+                total.saturating_sub(1),
+                page.end >= total,
+                true,
+            ),
+        ] {
+            if narrow && optional {
+                continue;
+            }
+            let path = path.clone();
+            nav = nav.child(
+                tool(id, glyph, hint)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.browse_file(path.clone(), pages::Location::Offset(offset), false, cx);
+                    })),
+            );
+        }
+        let (glyph, hint) = if playing {
+            ("pause", self.tr("暂停跟踪", "Pause following"))
+        } else {
+            ("play", self.tr("跳到末尾并跟踪", "Follow from end"))
+        };
+        let clip = page.clone();
+        nav = nav
+            .child(
+                tool("follow", glyph, hint).on_click(cx.listener(move |s, _, _, cx| {
+                    if following {
+                        s.previewer.pause(playing);
+                        cx.notify();
+                    } else {
+                        s.browse_file(path.clone(), pages::Location::End, true, cx);
+                    }
+                })),
+            )
+            .child(
+                tool("copy-page", "copy", self.tr("复制当前页", "Copy page")).on_click(
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clip.text.clone()))
+                    },
+                ),
+            );
+        let status = if let Some(latest) = &browser.pending {
+            match browser.additions {
+                Some((lines, lower)) => {
+                    let more = if lower { "+" } else { "" };
+                    format!(
+                        "+{lines}{more} {} · +{} B",
+                        self.tr("行", "lines"),
+                        latest.stamp.len - total
+                    )
+                }
+                None => self
+                    .tr(
+                        "文件已被改写，继续跟踪以更新",
+                        "File changed. Resume to update.",
+                    )
+                    .into(),
+            }
+        } else if browser.paused {
+            self.tr("跟踪已暂停", "Following paused").into()
+        } else {
+            format!("{}–{} / {total} B", page.start, page.end)
+        };
+        panel = panel.child(nav).child(
+            h_flex()
+                .h(px(24.))
+                .px_2()
+                .text_size(px(11.))
+                .text_color(p.sub)
+                .child(label("file-offset", &status)),
+        );
+        if page.rows.is_empty() {
+            return panel
+                .child(div().p_2().child(self.tr("文件为空", "Empty file")))
+                .into_any_element();
+        }
+        let font = self.editor_font.clone();
+        let chunk = page.clone();
+        panel
+            .child(
+                uniform_list("page-rows", chunk.rows.len(), move |range, _, _| {
+                    range
+                        .filter_map(|i| {
+                            let line = &chunk.text[chunk.rows.get(i)?.clone()];
+                            let color = if line.contains("ERROR") {
+                                Hsla::from(rgb(0xdc5361))
+                            } else if line.contains("WARN") {
+                                p.folder
+                            } else {
+                                p.ink
+                            };
+                            Some(
+                                div()
+                                    .id(("page-line", i))
+                                    .h(px(23.))
+                                    .px_2()
+                                    .w_full()
+                                    .font(ui_font(font.clone()))
+                                    .text_size(px(12.))
+                                    .text_color(color)
+                                    .whitespace_nowrap()
+                                    .overflow_x_scroll()
+                                    .child(line.to_owned()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.previewer.scroll)
+                .on_scroll(cx.listener(|s, event: &ScrollEvent, _, cx| {
+                    if event.delta.pixel_delta(px(23.)).y > px(0.) {
+                        s.previewer.pause(true);
+                        cx.notify();
+                    }
+                }))
+                .w_full()
+                .flex_1(),
+            )
+            .into_any_element()
+    }
+}

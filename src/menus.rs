@@ -53,6 +53,7 @@ pub(super) fn native(layout: &Layout, cx: &App) {
             M::action(tr("另存为…", "Save As…"), SaveAs),
             M::action(tr("全部保存", "Save All"), SaveAll),
             M::action(tr("关闭标签", "Close Tab"), Close),
+            M::action(tr("重新打开已关闭文件", "Reopen Closed File"), ReopenClosed),
         ]),
         Menu::new(tr("编辑", "Edit")).items([
             M::action(tr("撤销", "Undo"), input::Undo),
@@ -64,6 +65,7 @@ pub(super) fn native(layout: &Layout, cx: &App) {
             M::action(tr("全选", "Select All"), input::SelectAll),
             M::separator(),
             M::action(tr("查找", "Find"), input::Search),
+            M::action(tr("跨文件查找…", "Find in Files…"), CrossSearch),
             M::action(tr("替换", "Replace"), input::Replace),
             M::action(tr("查找下一个", "Find Next"), FindNext),
             M::action(tr("查找上一个", "Find Previous"), FindPrevious),
@@ -94,7 +96,39 @@ pub(super) enum Panel {
     View,
     Format,
     Endings,
+    Language,
     Tab(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseScope {
+    Current,
+    Left,
+    Right,
+    Others,
+    Saved,
+    All,
+}
+
+impl CloseScope {
+    // Use the same predicate when opening the menu and when the user acts.
+    // Positions, pin state and save status may change between these events.
+    fn targets(self, tabs: &[Tab], at: usize) -> impl Iterator<Item = usize> + '_ {
+        tabs.iter().enumerate().filter_map(move |(i, tab)| {
+            if tab.tools.pinned && self != Self::Current {
+                return None;
+            }
+            let include = match self {
+                Self::Current => i == at,
+                Self::Left => i < at,
+                Self::Right => i > at,
+                Self::Others => i != at,
+                Self::Saved => tab.can_close_saved(),
+                Self::All => true,
+            };
+            include.then_some(tab.id)
+        })
+    }
 }
 
 type Builder = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
@@ -110,7 +144,7 @@ impl Workspace {
                         (
                             (t.id, t.revision),
                             t.editor.clone(),
-                            comment_style(t.doc.path.as_deref(), t.scratch.as_ref()),
+                            comment_for(t),
                             t.doc.eol.clone(),
                             t.doc.encoding.clone(),
                         )
@@ -128,12 +162,14 @@ impl Workspace {
                     .get(s.layout.active)
                     .is_some_and(|t| (t.id, t.revision) == target)
             };
-            let tr =
-                |zh: &'static str, en: &'static str| if layout.locale == "en-US" { en } else { zh };
+            let english = layout.locale == "en-US";
+            let tr = move |zh: &'static str, en: &'static str| if english { en } else { zh };
             let m = m.action_context(editor.focus_handle(cx));
             match panel {
                 Panel::File => {
                     let recents = layout.recent.clone();
+                    let folders = layout.recent_folders.clone();
+                    let folder_owner = weak.clone();
                     let empty = tr("暂无记录", "No recent files");
                     let clear = tr("清空记录", "Clear Recent");
                     let owner = weak.clone();
@@ -163,7 +199,41 @@ impl Workspace {
                                 ))
                             },
                         )
+                        .menu(
+                            tr("重新打开已关闭文件", "Reopen Closed File"),
+                            Box::new(ReopenClosed),
+                        )
                         .menu(tr("打开文件夹…", "Open Folder…"), Box::new(Folder))
+                        .submenu(
+                            tr("最近打开的文件夹", "Recent Folders"),
+                            w,
+                            cx,
+                            move |mut m, _, _| {
+                                if folders.is_empty() {
+                                    return m.item(
+                                        Item::new(tr("暂无记录", "No recent folders"))
+                                            .disabled(true),
+                                    );
+                                }
+                                for root in &folders {
+                                    let path = root.clone();
+                                    m = m.item(item(
+                                        display_path(root),
+                                        &folder_owner,
+                                        move |s, _, cx| s.open_history_root(path.clone(), cx),
+                                    ));
+                                }
+                                m.scrollable(true).separator().item(item(
+                                    tr("清空文件夹记录", "Clear Recent Folders"),
+                                    &folder_owner,
+                                    |s, _, cx| {
+                                        s.layout.recent_folders.clear();
+                                        s.schedule(cx);
+                                        cx.notify();
+                                    },
+                                ))
+                            },
+                        )
                         .item(
                             item(tr("关闭文件夹", "Close Folder"), &weak, |s, _, cx| {
                                 s.close_folder(cx)
@@ -184,9 +254,19 @@ impl Workspace {
                             },
                         ))
                         .separator()
+                        .item(item(
+                            tr("本地历史…", "Local History…"),
+                            &weak,
+                            move |s, w, cx| {
+                                if still_current(s) {
+                                    s.show_history(w, cx)
+                                }
+                            },
+                        ))
                         .menu(tr("关闭标签", "Close Tab"), Box::new(Close))
                         .menu(tr("退出", "Quit"), Box::new(Quit))
                 }
+                Panel::Language => languages(m, &weak, target.0, layout.locale == "en-US", cx),
                 Panel::Edit => m
                     .menu(tr("撤销", "Undo"), Box::new(input::Undo))
                     .menu(tr("重做", "Redo"), Box::new(input::Redo))
@@ -208,14 +288,79 @@ impl Workspace {
                     )
                     .menu(tr("查找下一个", "Find Next"), Box::new(FindNext))
                     .menu(tr("查找上一个", "Find Previous"), Box::new(FindPrevious))
+                    .menu(tr("跨文件查找…", "Find in Files…"), Box::new(CrossSearch))
+                    .item(item(
+                        tr("查找所有已打开文档…", "Find in Open Documents…"),
+                        &weak,
+                        |s, w, cx| s.show_explore(explore::Scope::Open, w, cx),
+                    ))
+                    .item(item(
+                        tr("按文件名查找…", "Find by File Name…"),
+                        &weak,
+                        |s, w, cx| s.show_explore(explore::Scope::Names, w, cx),
+                    ))
+                    .item(item(
+                        tr("筛选行与多色标记…", "Filter Lines and Highlight…"),
+                        &weak,
+                        |s, w, cx| s.show_explore(explore::Scope::Lines, w, cx),
+                    ))
                     .menu(tr("跳转到行", "Go to Line"), Box::new(search::GoToLine))
+                    .item(item(
+                        tr("打开光标处路径", "Open Path at Cursor"),
+                        &weak,
+                        move |s, w, cx| {
+                            if still_current(s) {
+                                s.open_path_at_cursor(w, cx)
+                            }
+                        },
+                    ))
+                    .submenu(tr("行书签", "Bookmarks"), w, cx, move |m, _, _| {
+                        m.menu(tr("切换书签", "Toggle Bookmark"), Box::new(MarkLine))
+                            .menu(tr("下一书签", "Next Bookmark"), Box::new(NextMark))
+                            .menu(tr("上一书签", "Previous Bookmark"), Box::new(PreviousMark))
+                    })
+                    .scrollable(true)
                     .separator()
                     .menu_with_disabled(
                         tr("切换注释", "Toggle Comment"),
                         Box::new(Comment),
                         comment.is_none(),
                     ),
-                Panel::View => m
+                Panel::View => {
+                    let preview_owner = weak.clone();
+
+                    m.submenu(
+                        tr("比较与预览", "Compare and Preview"),
+                        w,
+                        cx,
+                        move |mut m, _, _| {
+                            use previewer::Kind::*;
+                            for (kind, title) in [
+                                (Tabs, tr("与其他标签比较…", "Compare with Another Tab…")),
+                                (Disk, tr("与磁盘版本比较", "Compare with Disk")),
+                                (Clipboard, tr("与剪贴板比较", "Compare with Clipboard")),
+                                (Markdown, tr("预览 Markdown", "Markdown Preview")),
+                                (Tail, tr("实时追踪日志…", "Follow Log…")),
+                                (LargeFile, tr("只读浏览大文件…", "Browse Large File…")),
+                            ] {
+                                m = m.item(item(title, &preview_owner, move |s, w, cx| {
+                                    if still_current(s) {
+                                        s.show_preview(kind, w, cx)
+                                    }
+                                }));
+                            }
+                            m
+                        },
+                    )
+                    .separator()
+                    .item(
+                        item(
+                            tr("显示空白与换行", "Show Whitespace and Line Breaks"),
+                            &weak,
+                            |s, w, cx| s.toggle_whitespace(w, cx),
+                        )
+                        .checked(layout.whitespace),
+                    )
                     .menu(tr("专注模式", "Focus Mode"), Box::new(FocusMode))
                     .menu_with_check(
                         tr("资源管理器", "Explorer"),
@@ -241,10 +386,21 @@ impl Workspace {
                     .menu(tr("放大", "Zoom In"), Box::new(ZoomIn))
                     .menu(tr("缩小", "Zoom Out"), Box::new(ZoomOut))
                     .menu(tr("重置字号", "Reset Zoom"), Box::new(ResetZoom))
-                    .menu(tr("切换主题", "Switch Theme"), Box::new(Appearance)),
+                    .menu(tr("切换主题", "Switch Theme"), Box::new(Appearance))
+                    .scrollable(true)
+                }
                 Panel::Format | Panel::Endings => {
                     let mut m = m;
                     if matches!(panel, Panel::Format) {
+                        let english = layout.locale == "en-US";
+                        let owner = weak.clone();
+                        m = m.submenu(
+                            tr("语言模式", "Language Mode"),
+                            w,
+                            cx,
+                            move |m, _, cx| languages(m, &owner, target.0, english, cx),
+                        );
+                        m = crate::transform::menu(m, w, cx, &weak, target, english).separator();
                         for (mode, title) in [
                             (0, tr("以指定编码打开…", "Open with Encoding…")),
                             (1, tr("以指定编码重新打开", "Reopen with Encoding")),
@@ -287,67 +443,62 @@ impl Workspace {
                     m
                 }
                 Panel::Tab(id) => {
-                    let Ok(Some((at, len, saved, path))) = weak.read_with(cx, |s, _| {
+                    use CloseScope::*;
+                    let choices = [
+                        (Current, tr("关闭当前标签", "Close Tab")),
+                        (Left, tr("关闭左侧", "Close Left")),
+                        (Right, tr("关闭右侧", "Close Right")),
+                        (Others, tr("关闭其他", "Close Others")),
+                        (Saved, tr("关闭已保存", "Close Saved")),
+                        (All, tr("全部关闭", "Close All")),
+                    ];
+                    let Ok(Some((choices, path, pinned))) = weak.read_with(cx, |s, _| {
                         let at = s.tabs.iter().position(|t| t.id == id)?;
                         Some((
-                            at,
-                            s.tabs.len(),
-                            s.tabs.iter().any(Tab::can_close_saved),
+                            choices.map(|(scope, label)| {
+                                (scope, label, scope.targets(&s.tabs, at).next().is_none())
+                            }),
                             s.tabs[at].doc.path.clone(),
+                            s.tabs[at].tools.pinned,
                         ))
                     }) else {
                         return m;
                     };
-                    let mut m = m.when_some(path, |m, path| {
-                        m.item(Item::new(tr("复制文件路径", "Copy File Path")).on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(display_path(
-                                    &path,
-                                )));
+                    let mut m = m
+                        .item(item(
+                            if pinned {
+                                tr("取消固定", "Unpin Tab")
+                            } else {
+                                tr("固定标签", "Pin Tab")
                             },
+                            &weak,
+                            move |s, _, cx| s.pin(id, cx),
                         ))
-                        .separator()
-                    });
-                    for (i, label) in [
-                        tr("关闭当前标签", "Close Tab"),
-                        tr("关闭左侧", "Close Left"),
-                        tr("关闭右侧", "Close Right"),
-                        tr("关闭其他", "Close Others"),
-                        tr("关闭已保存", "Close Saved"),
-                        tr("全部关闭", "Close All"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if i == 1 {
+                        .when_some(path, |m, path| {
+                            let reveal = path.clone();
+                            m.item(
+                                Item::new(tr("在文件管理器中显示", "Show in File Manager"))
+                                    .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
+                            )
+                            .item(Item::new(tr("复制文件路径", "Copy File Path")).on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(display_path(
+                                        &path,
+                                    )));
+                                },
+                            ))
+                            .separator()
+                        });
+                    for (scope, label, disabled) in choices {
+                        if scope == Left {
                             m = m.separator()
                         }
-                        let disabled = match i {
-                            1 => at == 0,
-                            2 => at + 1 == len,
-                            3 => len == 1,
-                            4 => !saved,
-                            _ => false,
-                        };
                         m = m.item(
                             item(label, &weak, move |s, w, cx| {
                                 let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
                                     return;
                                 };
-                                let ids = s
-                                    .tabs
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(j, t)| match i {
-                                        0 => *j == idx,
-                                        1 => *j < idx,
-                                        2 => *j > idx,
-                                        3 => *j != idx,
-                                        4 => t.can_close_saved(),
-                                        _ => true,
-                                    })
-                                    .map(|(_, t)| t.id)
-                                    .collect();
+                                let ids = scope.targets(&s.tabs, idx).collect();
                                 s.close_many(ids, w, cx)
                             })
                             .disabled(disabled),
@@ -364,9 +515,11 @@ impl Workspace {
             return;
         }
         let tab = &self.tabs[self.layout.active];
-        let style = match syntax_language(tab.doc.path.as_deref(), tab.scratch.as_ref()) {
-            "rust" | "javascript" | "typescript" | "tsx" | "css" => CommentStyle::Block("/*", "*/"),
-            "html" | "markdown" => CommentStyle::Block("<!--", "-->"),
+        let style = match tab.syntax() {
+            "rust" | "javascript" | "typescript" | "tsx" | "css" | "java" | "go" | "sql" => {
+                CommentStyle::Block("/*", "*/")
+            }
+            "html" | "xml" | "markdown" => CommentStyle::Block("<!--", "-->"),
             _ => return,
         };
         self.transform_comments(false, style, w, cx);
@@ -377,7 +530,7 @@ impl Workspace {
             return;
         }
         let tab = &self.tabs[self.layout.active];
-        let Some(style) = comment_style(tab.doc.path.as_deref(), tab.scratch.as_ref()) else {
+        let Some(style) = comment_for(tab) else {
             return self.warn(
                 self.tr(
                     "此文件格式不支持注释。",
@@ -403,11 +556,76 @@ impl Tab {
     }
 }
 
+fn languages(
+    mut menu: PopupMenu,
+    weak: &WeakEntity<Workspace>,
+    id: usize,
+    english: bool,
+    cx: &App,
+) -> PopupMenu {
+    let mode = weak
+        .read_with(cx, |s, _| {
+            s.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.tools.mode)
+        })
+        .ok()
+        .flatten();
+    menu = menu
+        .item(
+            item(
+                if english {
+                    "Auto Detect"
+                } else {
+                    "自动识别"
+                },
+                weak,
+                move |s, w, cx| s.change_language(id, None, w, cx),
+            )
+            .checked(mode.is_none()),
+        )
+        .separator();
+    for &(value, title) in desk::LANGUAGES {
+        let label = if !english && value == "text" {
+            "纯文本"
+        } else {
+            title
+        };
+        menu = menu.item(
+            item(label, weak, move |s, w, cx| {
+                s.change_language(id, Some(value), w, cx)
+            })
+            .checked(mode == Some(value)),
+        );
+    }
+    menu.scrollable(true)
+}
+
+fn comment_for(tab: &Tab) -> Option<CommentStyle> {
+    if let Some(mode) = tab.tools.mode {
+        return style(mode, tab.doc.path.as_deref(), tab.scratch.as_ref());
+    }
+    comment_style(tab.doc.path.as_deref(), tab.scratch.as_ref())
+}
+
 fn comment_style(path: Option<&Path>, scratch: Option<&session::Scratch>) -> Option<CommentStyle> {
     // Syntax highlighting can be disabled on large files. The extension
     // remains meaningful even when the editor's active language is text.
+    style(syntax_language(path, scratch), path, scratch)
+}
+fn style(
+    lang: &str,
+    path: Option<&Path>,
+    scratch: Option<&session::Scratch>,
+) -> Option<CommentStyle> {
     use CommentStyle::*;
-    match syntax_language(path, scratch) {
+    match lang {
+        "sql" => Some(Line("--")),
+        "ini" => Some(Line(";")),
+        "properties" | "bash" => Some(Line("#")),
+        "go" | "java" => Some(Line("//")),
+        "xml" => Some(Block("<!--", "-->")),
         "yaml" | "python" | "toml" => Some(Line("#")),
         "javascript" | "typescript" | "tsx" | "rust" => Some(Line("//")),
         "json"
@@ -442,5 +660,38 @@ mod tests {
         }
         assert!(comment_style(Some(Path::new("标准.JSON")), None).is_none());
         assert!(comment_style(None, None).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests {
+    use super::CloseScope::*;
+    use crate::ui_tests::Fixture;
+    use gpui_kit::{AppContext, TestAppContext};
+
+    #[gpui_kit::test]
+    fn close_menu_only_allows_explicit_close_for_pinned_tabs(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "modified");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let first = s.tabs[0].id;
+                s.pin(first, cx);
+                s.new_tab(w, cx);
+                let second = s.tabs[1].id;
+                assert!(Left.targets(&s.tabs, 1).next().is_none());
+                assert!(Others.targets(&s.tabs, 1).next().is_none());
+                assert!(Right.targets(&s.tabs, 0).eq([second]));
+                assert!(All.targets(&s.tabs, 0).eq([second]));
+                s.pin(second, cx);
+                for scope in [Left, Right, Others, Saved, All] {
+                    assert!(scope.targets(&s.tabs, 0).next().is_none());
+                    assert!(scope.targets(&s.tabs, 1).next().is_none());
+                }
+                assert!(Current.targets(&s.tabs, 0).eq([first]));
+                assert!(Current.targets(&s.tabs, 1).eq([second]));
+            })
+        })
+        .unwrap();
+        app.render(cx);
     }
 }

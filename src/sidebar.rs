@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::{icon, tool};
+use component::menu::ContextMenuExt;
 use component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use std::{
@@ -90,6 +91,11 @@ impl Tree {
 }
 
 impl Workspace {
+    pub(super) fn refresh_visible_folder(&mut self, path: PathBuf, cx: &mut Cx) {
+        if self.tree.visible_dirs().any(|p| p == path) {
+            self.load_dir(path, false, cx);
+        }
+    }
     pub(super) fn pick_folder(&mut self, w: &mut Window, cx: &mut Cx) {
         let dialog = rfd::AsyncFileDialog::new()
             .set_parent(w)
@@ -155,6 +161,9 @@ impl Workspace {
                             this.tree.generation += 1;
                             let restore = this.layout.root.as_ref() == Some(&path)
                                 || this.layout.root.as_ref() == Some(&resolved);
+                            if !restore {
+                                this.remember_root(&resolved);
+                            }
                             this.layout.root = Some(resolved.clone());
                             this.tree.root = Some(resolved.clone());
                             this.tree.entries.clear();
@@ -402,7 +411,8 @@ impl Workspace {
                         .flex_1()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
+                        .child(name)
+                        .context_menu(self.file_menu(root.clone(), true, true, cx)),
                 )
                 .child(
                     tool("refresh", "refresh-cw", self.tr("刷新目录", "Refresh")).on_click(
@@ -445,6 +455,7 @@ impl Workspace {
                                 let (entry, depth) = this.tree.rows.get(i)?;
                                 let path = entry.path.clone();
                                 let dir = entry.dir;
+                                let menu = this.file_menu(path.clone(), dir, false, cx);
                                 let is_open = this.tree.open.contains(&path);
                                 let selected = Some(&path) == selected;
                                 let glyph = if dir {
@@ -508,7 +519,8 @@ impl Workspace {
                                             } else {
                                                 this.open(vec![path.clone()], w, cx)
                                             }
-                                        })),
+                                        }))
+                                        .context_menu(menu),
                                 )
                             })
                             .collect::<Vec<_>>()

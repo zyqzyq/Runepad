@@ -1,0 +1,518 @@
+//! Ephemeral read-only tools. No preview creates an editable document,
+//! grants write access, or participates in recovery and recent files.
+use super::*;
+use component::WindowExt;
+
+mod compare;
+mod pages;
+mod render;
+
+const MAX_DIFF_BYTES: usize = storage::OPEN_LIMIT as usize;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Tabs,
+    Disk,
+    Clipboard,
+    LargeFile,
+    Tail,
+    Markdown,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Source {
+    id: usize,
+    revision: u64,
+    path: Option<PathBuf>,
+}
+
+impl Source {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            id: tab.id,
+            revision: tab.revision,
+            path: tab.doc.path.clone(),
+        }
+    }
+
+    fn find<'a>(&self, tabs: &'a [Tab]) -> Option<&'a Tab> {
+        tabs.iter()
+            .find(|t| t.id == self.id && t.revision == self.revision && t.doc.path == self.path)
+    }
+}
+
+enum Before {
+    Text(String),
+    Buffer(Rope),
+    Disk(Document),
+}
+
+impl Before {
+    fn read(self) -> Result<String, String> {
+        match self {
+            Self::Text(value) => Ok(value.replace("\r\n", "\n").replace('\r', "\n")),
+            Self::Buffer(value) => Ok(value.to_string()),
+            Self::Disk(doc) => storage::restore_clean(&doc).map(|(_, text)| text),
+        }
+    }
+}
+
+struct SideBySide {
+    sources: Vec<Source>,
+    left: String,
+    right: String,
+    model: Arc<compare::Comparison>,
+    selected: usize,
+}
+
+struct Browser {
+    path: PathBuf,
+    following: bool,
+    paused: bool,
+    page: Option<Arc<pages::Page>>,
+    pending: Option<Arc<pages::Page>>,
+    additions: Option<(usize, bool)>,
+    error: Option<String>,
+}
+
+enum Content {
+    Choose(Source),
+    Diff(SideBySide),
+    Browser(Browser),
+    Markdown {
+        source: Option<Source>,
+        text: Option<SharedString>,
+        limited: bool,
+    },
+    Loading,
+    Error(String),
+}
+
+#[derive(Default)]
+pub(super) struct Previewer {
+    serial: u64,
+    content: Option<Content>,
+    task: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+}
+
+impl Previewer {
+    pub(super) fn is_open(&self) -> bool {
+        self.content.is_some()
+    }
+
+    pub(super) fn width(&self, viewport: Size<Pixels>) -> Pixels {
+        let ratio = match self.content {
+            None => return px(0.),
+            Some(Content::Diff(_) | Content::Loading) => 0.60,
+            Some(Content::Choose(_)) => 0.36,
+            _ => 0.47,
+        };
+        (viewport.width * ratio)
+            .min(viewport.width - px(260.))
+            .max(px(150.))
+    }
+
+    fn reset(&mut self, content: Option<Content>) -> u64 {
+        self.serial = self.serial.wrapping_add(1);
+        self.task = None;
+        self.content = content;
+        self.scroll = UniformListScrollHandle::new();
+        self.serial
+    }
+
+    fn receive_page(&mut self, result: Result<Option<pages::Page>, String>) -> bool {
+        let Some(Content::Browser(b)) = &mut self.content else {
+            return false;
+        };
+        match result {
+            Ok(Some(page)) => {
+                b.error = None;
+                if b.paused
+                    && let Some(visible) = &b.page
+                {
+                    b.additions = page.additions(visible);
+                    b.pending = Some(Arc::new(page));
+                } else {
+                    b.page = Some(Arc::new(page));
+                    if b.following {
+                        self.scroll.scroll_to_bottom();
+                    }
+                }
+                true
+            }
+            Ok(None) => b.error.take().is_some(),
+            Err(error) => {
+                if b.error.as_ref() == Some(&error) {
+                    return false;
+                }
+                b.error = Some(error);
+                true
+            }
+        }
+    }
+
+    fn pause(&mut self, paused: bool) {
+        if let Some(Content::Browser(b)) = &mut self.content
+            && b.following
+        {
+            b.paused = paused;
+            if !paused {
+                if let Some(latest) = b.pending.take() {
+                    b.page = Some(latest);
+                    b.additions = None;
+                }
+                self.scroll.scroll_to_bottom();
+            }
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn show_preview(&mut self, kind: Kind, w: &mut Window, cx: &mut Cx) {
+        if self.loading
+            || self.native_dialog
+            || self.composing(cx)
+            || w.has_active_dialog(cx)
+            || self.navigator.is_some()
+        {
+            return;
+        }
+        self.title_menu = None;
+        let Some(active) = self.tabs.get(self.layout.active) else {
+            return;
+        };
+        if matches!(kind, Kind::LargeFile | Kind::Tail) {
+            let following = kind == Kind::Tail;
+            if following && let Some(path) = active.doc.path.clone() {
+                self.browse_file(path, pages::Location::End, true, cx);
+                return;
+            }
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_parent(w)
+                .set_title(self.tr("只读查看 UTF-8 文件", "View UTF-8 file read-only"));
+            self.show_dialog(
+                w,
+                cx,
+                async move { dialog.pick_file().await },
+                move |s, file, _, cx| {
+                    if let Some(file) = file {
+                        let location = if following {
+                            pages::Location::End
+                        } else {
+                            pages::Location::Offset(0)
+                        };
+                        s.browse_file(file.path().to_owned(), location, following, cx);
+                    }
+                },
+            );
+            return;
+        }
+        if active.placeholder() {
+            self.warn(
+                self.tr("请先载入当前文件", "Load the current file first")
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        match kind {
+            Kind::Tabs => {
+                self.previewer
+                    .reset(Some(Content::Choose(Source::new(active))));
+            }
+            Kind::Disk => {
+                if active.doc.path.is_none() {
+                    self.warn(
+                        self.tr("当前文档尚未保存到磁盘", "Save this document first")
+                            .into(),
+                        cx,
+                    );
+                    return;
+                }
+                let label = self.tr("磁盘版本", "Disk").to_owned();
+                self.compare_with(label, Before::Disk(active.doc.clone()), None, cx);
+            }
+            Kind::Clipboard => {
+                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                    self.warn(
+                        self.tr("剪贴板没有文本", "No text on the clipboard").into(),
+                        cx,
+                    );
+                    return;
+                };
+                let label = self.tr("剪贴板", "Clipboard").to_owned();
+                self.compare_with(label, Before::Text(text), None, cx);
+            }
+            Kind::Markdown => {
+                if matches!(self.previewer.content, Some(Content::Markdown { .. })) {
+                    self.previewer.reset(None);
+                } else {
+                    self.previewer.reset(Some(Content::Markdown {
+                        source: None,
+                        text: None,
+                        limited: false,
+                    }));
+                    self.preview_edited(cx);
+                }
+            }
+            Kind::LargeFile | Kind::Tail => return,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn compare_history(
+        &mut self,
+        label: String,
+        text: String,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.loading || self.native_dialog || self.composing(cx) || w.has_active_dialog(cx) {
+            return;
+        }
+        self.compare_with(label, Before::Text(text), None, cx);
+    }
+
+    fn compare_tab(&mut self, other: usize, cx: &mut Cx) {
+        if self.composing(cx) || self.native_dialog {
+            return;
+        }
+        let Some(Content::Choose(from)) = &self.previewer.content else {
+            return;
+        };
+        if from.find(&self.tabs).is_none()
+            || !self
+                .tabs
+                .get(self.layout.active)
+                .is_some_and(|t| t.id == from.id)
+        {
+            self.previewer.reset(Some(Content::Error(
+                self.tr(
+                    "当前文档已改变，请重新选择",
+                    "The current document changed. Choose again.",
+                )
+                .into(),
+            )));
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == other && t.id != from.id) else {
+            return;
+        };
+        let before = if tab.placeholder() {
+            Before::Disk(tab.doc.clone())
+        } else {
+            Before::Buffer(tab.editor.read(cx).text().clone())
+        };
+        self.compare_with(tab.display_location(), before, Some(Source::new(tab)), cx);
+    }
+
+    fn compare_with(&mut self, left: String, before: Before, other: Option<Source>, cx: &mut Cx) {
+        let Some(active) = self
+            .tabs
+            .get(self.layout.active)
+            .filter(|t| !t.placeholder())
+        else {
+            return;
+        };
+        let right = active.display_location();
+        let mut sources = vec![Source::new(active)];
+        sources.extend(other);
+        let after = active.editor.read(cx).text().clone();
+        let serial = self.previewer.reset(Some(Content::Loading));
+        let task = cx.background_spawn(async move {
+            let too_long = match &before {
+                Before::Text(text) => text.len() > MAX_DIFF_BYTES,
+                Before::Buffer(rope) => rope.len() > MAX_DIFF_BYTES,
+                Before::Disk(_) => false,
+            };
+            if too_long || after.len() > MAX_DIFF_BYTES {
+                return Err("每侧对比上限为 10 MiB / Compare up to 10 MiB per side".to_string());
+            }
+            compare::Comparison::build(before.read()?, after.to_string())
+        });
+        self.previewer.task = Some(cx.spawn(async move |weak, cx| {
+            let model = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.previewer.serial != serial {
+                    return;
+                }
+                let result = if sources.iter().any(|key| key.find(&s.tabs).is_none()) {
+                    Content::Error(
+                        s.tr("文档已改变，请重新对比", "Document changed. Compare again.")
+                            .into(),
+                    )
+                } else {
+                    match model {
+                        Err(e) => Content::Error(e),
+                        Ok(model) => {
+                            if let Some(&first) = model.hunks.first() {
+                                s.previewer
+                                    .scroll
+                                    .scroll_to_item_strict(first, ScrollStrategy::Center);
+                            }
+                            Content::Diff(SideBySide {
+                                sources,
+                                left,
+                                right,
+                                model: Arc::new(model),
+                                selected: 0,
+                            })
+                        }
+                    }
+                };
+                s.previewer.content = Some(result);
+                s.previewer.task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn move_hunk(&mut self, next: bool, cx: &mut Cx) {
+        let Some(Content::Diff(diff)) = &mut self.previewer.content else {
+            return;
+        };
+        let count = diff.model.hunks.len();
+        if count == 0 {
+            return;
+        }
+        diff.selected = (diff.selected + if next { 1 } else { count - 1 }) % count;
+        self.previewer
+            .scroll
+            .scroll_to_item_strict(diff.model.hunks[diff.selected], ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn browse_file(
+        &mut self,
+        path: PathBuf,
+        location: pages::Location,
+        following: bool,
+        cx: &mut Cx,
+    ) {
+        let serial = self.previewer.reset(Some(Content::Browser(Browser {
+            path: path.clone(),
+            following,
+            paused: false,
+            page: None,
+            pending: None,
+            additions: None,
+            error: None,
+        })));
+        // Polling is independent of document watch registrations. Cancelling
+        // this task cannot stop monitoring an editable tab for the same path.
+        self.previewer.task = Some(cx.spawn(async move |weak, cx| {
+            let mut previous = None;
+            loop {
+                let input = path.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        pages::read(&input, location, previous).map_err(|error| error.to_string())
+                    })
+                    .await;
+                match &result {
+                    Ok(Some(page)) => previous = Some(page.stamp),
+                    Err(_) => previous = None,
+                    Ok(None) => (),
+                }
+                let keep = weak.update(cx, |s, cx| {
+                    if s.previewer.serial != serial {
+                        return false;
+                    }
+                    if s.previewer.receive_page(result) {
+                        cx.notify();
+                    }
+                    following
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Called before painting. A revision check is cheap, including during
+    /// scroll. Only the settled immutable revision is converted to Markdown.
+    pub(super) fn preview_edited(&mut self, cx: &mut Cx) {
+        // A discarded scratch must not survive in a comparison after its
+        // original tab closes. Revisions can change while both sources
+        // remain open, which is surfaced as the snapshot indicator instead.
+        let closed = |src: &Source| !self.tabs.iter().any(|tab| tab.id == src.id);
+        match &self.previewer.content {
+            Some(Content::Diff(diff)) if diff.sources.iter().any(closed) => {
+                self.previewer.reset(None);
+                return;
+            }
+            Some(Content::Choose(source)) if closed(source) => {
+                self.previewer.reset(None);
+                return;
+            }
+            _ => (),
+        }
+        let Some(Content::Markdown {
+            source,
+            text,
+            limited,
+        }) = &mut self.previewer.content
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(self.layout.active) else {
+            self.previewer.reset(None);
+            return;
+        };
+        if tab.placeholder() {
+            *source = None;
+            *text = None;
+            *limited = false;
+            self.previewer.task = None;
+            return;
+        }
+        if source
+            .as_ref()
+            .is_some_and(|s| s.id == tab.id && s.revision == tab.revision && s.path == tab.doc.path)
+            || tab.editor.read(cx).is_composing()
+        {
+            return;
+        }
+        let key = Source::new(tab);
+        if source.as_ref().is_none_or(|s| s.id != tab.id) {
+            *text = None;
+        }
+        *source = Some(key.clone());
+        let rope = tab.editor.read(cx).text().clone();
+        *limited = tab.doc.large_on_disk || rope.len() >= LARGE;
+        if *limited {
+            *text = None;
+            self.previewer.task = None;
+            return;
+        }
+        let serial = self.previewer.serial;
+        let wait = cx.background_executor().timer(Duration::from_millis(160));
+        self.previewer.task = Some(cx.spawn(async move |weak, cx| {
+            wait.await;
+            let next = cx.background_spawn(async move { rope.to_string() }).await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.previewer.serial != serial || key.find(&s.tabs).is_none() {
+                    return;
+                }
+                if let Some(Content::Markdown { source, text, .. }) = &mut s.previewer.content
+                    && source.as_ref() == Some(&key)
+                {
+                    *text = Some(next.into());
+                    s.previewer.task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;

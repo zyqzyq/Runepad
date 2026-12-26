@@ -1,0 +1,413 @@
+//! A read-only search overlay, independent of the per-tab find/replace state.
+//! Queries, excerpts and decorations stay in memory and out of checkpoints.
+mod engine;
+mod jump;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use super::*;
+use component::{
+    WindowExt,
+    input::{self, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle},
+};
+use engine::{Buffer, Invalid, Mode, Options, Report, Request, Version};
+use std::sync::atomic::{AtomicBool, Ordering};
+use ui::Palette;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Scope {
+    Folders,
+    Open,
+    Names,
+    Lines,
+}
+
+#[derive(Default)]
+pub(super) struct Explore {
+    panel: Option<Panel>,
+    jump: Option<jump::Jump>,
+    location_request: u64,
+    marks: Option<(RangeDecorationCollection, Subscription)>,
+}
+
+struct Panel {
+    query: Entity<InputState>,
+    filter: Entity<InputState>,
+    _events: [Subscription; 2],
+    scope: Scope,
+    options: Options,
+    previous: Option<FocusHandle>,
+    scroll: UniformListScrollHandle,
+    selected: usize,
+    job: Option<Task<()>>,
+    cancelled: Arc<AtomicBool>,
+    report: Report,
+    note: Option<&'static str>,
+    // When a source path is ambiguous the user must explicitly choose.
+    location: Option<jump::Location>,
+}
+
+impl Panel {
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.job = None;
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Explore {
+    pub(super) fn visible(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.panel
+            .as_ref()
+            .is_some_and(|p| p.query.read(cx).is_composing() || p.filter.read(cx).is_composing())
+    }
+
+    pub(super) fn refocus(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(panel) = &mut self.panel {
+            panel.previous = None;
+            panel.query.focus_handle(cx).focus(w, cx);
+        }
+    }
+
+    fn clear_marks(&mut self, cx: &mut App) {
+        if let Some((marks, _)) = self.marks.take() {
+            marks.dispose(cx);
+        }
+    }
+}
+
+fn colors(p: Palette) -> [Hsla; 6] {
+    [
+        p.accent,
+        p.folder,
+        p.code,
+        p.markup,
+        rgb(0xcd4567).into(),
+        rgb(0x389745).into(),
+    ]
+}
+
+impl Workspace {
+    fn can_explore(&self, w: &mut Window, cx: &mut Cx) -> bool {
+        !self.loading
+            && !self.tabs.is_empty()
+            && !self.native_dialog
+            && self.navigator.is_none()
+            && !w.has_active_dialog(cx)
+            && !self.composing(cx)
+    }
+
+    pub(super) fn show_explore(&mut self, mut scope: Scope, w: &mut Window, cx: &mut Cx) {
+        if self.explore.visible() || !self.can_explore(w, cx) {
+            return;
+        }
+        self.explore.location_request += 1;
+        self.explore.jump = None;
+        if scope == Scope::Folders && self.root_paths().is_empty() {
+            scope = Scope::Open;
+        }
+        self.title_menu = None;
+        let active = self.tabs[self.layout.active].editor.read(cx);
+        let seed = (scope != Scope::Names
+            && !active.selected_range().is_empty()
+            && active.selected_range().len() <= 400)
+            .then(|| active.selected_text().to_string())
+            .filter(|s| !s.contains(['\n', '\r']))
+            .unwrap_or_default();
+        let placeholder = self.tr(
+            "输入文字、关键词或文件名",
+            "Search text, keywords or file names",
+        );
+        let globs = self.tr(
+            "文件筛选，如 *.rs,*.log,!build/",
+            "Files, e.g. *.rs,*.log,!build/",
+        );
+        let query = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(seed.clone())
+                .placeholder(placeholder)
+                .validate(|s, _| s.len() <= 4096)
+        });
+        let mask = if matches!(scope, Scope::Folders | Scope::Names) {
+            "!.git/,!node_modules/,!target/"
+        } else {
+            ""
+        };
+        let filter = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(mask)
+                .placeholder(globs)
+                .validate(|s, _| s.len() <= 1024)
+        });
+        let mut observe = |field: &Entity<InputState>| {
+            cx.observe(field, |s, _, cx| {
+                if s.explore.composing(cx) {
+                    return;
+                }
+                let Some(panel) = &mut s.explore.panel else {
+                    return;
+                };
+                let q = panel.query.read(cx).value();
+                let f = panel.filter.read(cx).value();
+                if panel.location.is_none()
+                    && (q.as_ref() != panel.options.query || f.as_ref() != panel.options.globs)
+                {
+                    panel.options.query = q.to_string();
+                    panel.options.globs = f.to_string();
+                    s.run_explore(cx);
+                }
+            })
+        };
+        let events = [observe(&query), observe(&filter)];
+        let previous = w.focused(cx);
+        query.update(cx, |s, cx| {
+            s.focus_handle(cx).focus(w, cx);
+            s.select_all(w, cx);
+        });
+        self.explore.panel = Some(Panel {
+            query,
+            filter,
+            _events: events,
+            previous,
+            scope,
+            options: Options {
+                query: seed,
+                globs: mask.to_owned(),
+                ..Default::default()
+            },
+            scroll: UniformListScrollHandle::new(),
+            selected: 0,
+            job: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            report: Report::default(),
+            note: None,
+            location: None,
+        });
+        self.run_explore(cx);
+    }
+
+    fn run_explore(&mut self, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        let Some(panel) = self.explore.panel.as_mut() else {
+            return;
+        };
+        panel.cancel();
+        panel.selected = 0;
+        panel.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        panel.report = Report::default();
+        panel.note = None;
+        cx.notify();
+        let scope = panel.scope;
+        let mut options = panel.options.clone();
+        if options.query.is_empty() {
+            return;
+        }
+        if scope == Scope::Names && options.mode == Mode::Literal {
+            options.query = options.query.replace('\\', "/");
+        }
+        if scope == Scope::Lines {
+            options.globs.clear();
+        }
+        let roots = options
+            .folder
+            .clone()
+            .map(|p| vec![p])
+            .unwrap_or_else(|| self.root_paths());
+        if matches!(scope, Scope::Folders | Scope::Names) && roots.is_empty() {
+            let note = self.tr("请先选择目录", "Choose a folder first");
+            if let Some(panel) = &mut self.explore.panel {
+                panel.note = Some(note);
+            }
+            return;
+        }
+        let buffers = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                scope != Scope::Names && (scope != Scope::Lines || *i == self.layout.active)
+            })
+            .map(|(_, t)| Buffer {
+                id: t.id,
+                revision: t.revision,
+                name: t.display_location(),
+                doc: t.doc.clone(),
+                body: (!t.placeholder()).then(|| t.editor.read(cx).text().clone()),
+            })
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = Request {
+            scope,
+            options,
+            roots,
+            buffers,
+            store: self.store.clone(),
+            cancelled: cancelled.clone(),
+        };
+        let delay = cx.background_executor().timer(Duration::from_millis(220));
+        let Some(panel) = self.explore.panel.as_mut() else {
+            return;
+        };
+        panel.cancelled = cancelled.clone();
+        panel.job = Some(cx.spawn(async move |weak, cx| {
+            delay.await;
+            let result = cx.background_spawn(async move { request.run() }).await;
+            let _ = weak.update(cx, |s, cx| {
+                let note = match &result {
+                    Err(Invalid::Query) => Some(s.tr(
+                        "正则表达式无效或过长",
+                        "Invalid or oversized regular expression",
+                    )),
+                    Err(Invalid::Keywords) => {
+                        Some(s.tr("请用 | 分隔 1–6 个关键词", "Separate 1–6 keywords with |"))
+                    }
+                    Err(Invalid::FileFilter) => {
+                        Some(s.tr("文件筛选无效或过长", "Invalid or oversized file filter"))
+                    }
+                    Ok(_) => None,
+                };
+                if let Some(p) = &mut s.explore.panel
+                    && Arc::ptr_eq(&cancelled, &p.cancelled)
+                    && !cancelled.load(Ordering::Relaxed)
+                {
+                    p.note = note;
+                    p.report = result.unwrap_or_default();
+                    p.job = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn dismiss_explore(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.composing(cx) || self.native_dialog {
+            return;
+        }
+        if let Some(mut panel) = self.explore.panel.take() {
+            if let Some(focus) = panel.previous.take().filter(|f| f.is_rendered(w)) {
+                focus.focus(w, cx);
+            } else {
+                self.focus_before_open(w, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn step_result(&mut self, next: bool, cx: &mut Cx) {
+        if self.composing(cx) {
+            return;
+        }
+        if let Some(p) = &mut self.explore.panel {
+            let n = p.report.rows.len();
+            if n > 0 {
+                p.selected = (p.selected + if next { 1 } else { n - 1 }) % n;
+                p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+        }
+    }
+
+    fn choose_search_folder(&mut self, w: &mut Window, cx: &mut Cx) {
+        if !self.can_explore(w, cx) {
+            return;
+        }
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(w)
+            .set_title(self.tr("在此目录中查找", "Search in Folder"));
+        self.show_dialog(
+            w,
+            cx,
+            async move { dialog.pick_folder().await },
+            |s, choice, w, cx| {
+                if let Some(p) = &mut s.explore.panel {
+                    p.query.focus_handle(cx).focus(w, cx);
+                    if let Some(folder) = choice {
+                        p.options.folder = Some(folder.path().to_owned());
+                        s.run_explore(cx);
+                    }
+                }
+            },
+        );
+    }
+
+    fn collect_lines(&mut self, open: bool, w: &mut Window, cx: &mut Cx) {
+        if !self.can_explore(w, cx) {
+            return;
+        }
+        let copied = self.tr("已复制匹配行", "Matching lines copied");
+        let Some(p) = &mut self.explore.panel else {
+            return;
+        };
+        if p.report.matches == 0 {
+            return;
+        }
+        let text = p.report.extract();
+        if open {
+            self.explore.panel = None;
+            self.append(Document::default(), text, true, None, w, cx);
+            self.activate(self.tabs.len() - 1, w, cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if !p.report.limited {
+                p.note = Some(copied);
+            }
+            cx.notify();
+        }
+    }
+
+    fn pin_highlights(&mut self, w: &mut Window, cx: &mut Cx) {
+        if !self.can_explore(w, cx) {
+            return;
+        }
+        let Some(p) = &self.explore.panel else { return };
+        if p.scope != Scope::Lines {
+            return;
+        }
+        let Some(row) = p.report.rows.first() else {
+            return;
+        };
+        let tab = &self.tabs[self.layout.active];
+        if !matches!(row.source.version, Version::Editor(id,rev) if tab.id==id && tab.revision==rev)
+        {
+            return self.run_explore(cx);
+        }
+        let palette = colors(Palette::new(cx));
+        let decorations = p
+            .report
+            .rows
+            .iter()
+            .flat_map(|r| {
+                r.spans
+                    .iter()
+                    .filter(|(span, _)| !span.is_empty())
+                    .map(|(span, kind)| {
+                        RangeDecoration::new((r.start + span.start)..(r.start + span.end))
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(palette[*kind].opacity(0.32))
+                    })
+            })
+            .take(16_384)
+            .collect();
+        self.explore.clear_marks(cx);
+        let marks = tab.editor.update(cx, |s, cx| {
+            s.create_range_decorations_collection(decorations, cx)
+        });
+        let change = cx.subscribe(&tab.editor, |s, _, _: &input::InputEditsEvent, cx| {
+            s.explore.clear_marks(cx)
+        });
+        self.explore.marks = Some((marks, change));
+        self.dismiss_explore(w, cx);
+    }
+}

@@ -279,7 +279,7 @@ impl Workspace {
                     let view = views.next();
                     match res {
                         Restored::Deferred(doc, position) => {
-                            this.append(doc, String::new(), false, None, w, cx);
+                            this.append(doc, String::new(), false, Some((i, (0, 0))), w, cx);
                             if let Some(tab) = this.tabs.last_mut() {
                                 tab.pending_restore = Some(DeferredView { position, view });
                                 tab.baseline = None;
@@ -296,11 +296,13 @@ impl Workspace {
                                 w,
                                 cx,
                             );
-                            if t.pos.is_some()
-                                && let Some(view) = view
-                                && let Some(tab) = this.tabs.last()
-                            {
-                                tab.restore_view(view, cx);
+                            if let Some(tab) = this.tabs.last() {
+                                tab.prune_bookmarks(cx);
+                                if t.pos.is_some()
+                                    && let Some(view) = view
+                                {
+                                    tab.restore_view(view, cx);
+                                }
                             }
                             if let Some(err) = missing {
                                 this.watch.mark_unavailable(this.next_id);
@@ -319,6 +321,7 @@ impl Workspace {
                     }
                 }
                 this.layout.scratch.clear();
+                this.layout.tab_tools.clear();
                 this.loading = false;
                 if !this.tabs.is_empty() {
                     this.activate(active, w, cx);
@@ -347,7 +350,7 @@ impl Workspace {
         .detach();
     }
 
-    fn open_tab(&self, path: &Path) -> Option<usize> {
+    pub(super) fn open_tab(&self, path: &Path) -> Option<usize> {
         self.tabs.iter().position(|t| {
             t.doc
                 .path
@@ -369,7 +372,9 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                match weak.update(cx, |this, cx| this.native_dialog || this.composing(cx)) {
+                match weak.update(cx, |this, cx| {
+                    this.native_dialog || this.file_action || this.composing(cx)
+                }) {
                     Ok(true) => continue,
                     Ok(false) => break,
                     Err(_) => return,
@@ -417,6 +422,7 @@ impl Workspace {
                         continue;
                     }
                     if self.tabs.len() == 1
+                        && !self.tabs[0].tools.pinned
                         && self.tabs[0].doc.path.is_none()
                         && !self.tabs[0].dirty
                         && self.tabs[0].revision == 0
@@ -458,13 +464,21 @@ impl Workspace {
             }
             return;
         }
+        if self.file_action {
+            return self.when_ui_ready(w, cx, move |s, w, cx| s.open_recent(path, w, cx));
+        }
+        let epoch = self.file_epoch;
         let pending = self.pending_save.clone();
         let requested = path.clone();
         let work = cx.background_spawn(async move { Opened::read(path, pending.as_deref()) });
         cx.spawn_in(w, async move |weak, cx| {
             let opened = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if this.native_dialog || this.composing(cx) {
+                if epoch != this.file_epoch
+                    || this.file_action
+                    || this.native_dialog
+                    || this.composing(cx)
+                {
                     return this
                         .when_ui_ready(w, cx, move |s, w, cx| s.open_recent(requested, w, cx));
                 }
@@ -485,12 +499,20 @@ impl Workspace {
         }
         // Also check the reservation as of the request. A save-and-close
         // could otherwise finish before an old read reaches accept_files.
+        if self.file_action {
+            return self.when_ui_ready(w, cx, move |s, w, cx| s.open(paths, w, cx));
+        }
+        let epoch = self.file_epoch;
         let pending = self.pending_save.clone();
         let work = cx.background_spawn(async move { Opened::batch(paths, pending.as_deref()) });
         cx.spawn_in(w, async move |weak, cx| {
             let batch = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if this.native_dialog || this.composing(cx) {
+                if epoch != this.file_epoch
+                    || this.file_action
+                    || this.native_dialog
+                    || this.composing(cx)
+                {
                     let paths = batch.into_iter().map(|entry| entry.path).collect();
                     return this.when_ui_ready(w, cx, move |s, w, cx| s.open(paths, w, cx));
                 }
@@ -627,6 +649,10 @@ impl Workspace {
     }
 
     fn open_as(&mut self, path: PathBuf, encoding: String, w: &mut Window, cx: &mut Cx) {
+        if self.file_action {
+            return self.when_ui_ready(w, cx, move |s, w, cx| s.open_as(path, encoding, w, cx));
+        }
+        let epoch = self.file_epoch;
         let pending = self.pending_save.clone();
         let task = cx.background_spawn(async move {
             let result = storage::read_as(&path, Some(&encoding)).and_then(|(doc, text)| {
@@ -644,7 +670,11 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let (entry, encoding) = task.await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if this.native_dialog || this.composing(cx) {
+                if epoch != this.file_epoch
+                    || this.file_action
+                    || this.native_dialog
+                    || this.composing(cx)
+                {
                     return this.when_ui_ready(w, cx, move |s, w, cx| {
                         s.open_as(entry.path, encoding, w, cx)
                     });
@@ -685,7 +715,7 @@ impl Workspace {
         tab.scratch = None;
         tab.dirty = tab.revision != rev;
         let state = tab.editor.read(cx);
-        let lang = document_language(&tab.doc, None, state.text().len());
+        let lang = tab.tools.language(&tab.doc, None, state.text().len());
         let composing = state.is_composing();
         if !composing && state.language_name().as_ref() != lang {
             tab.editor.update(cx, |s, cx| {
@@ -889,6 +919,16 @@ impl Workspace {
         cx: &mut Cx,
     ) {
         let tab = &self.tabs[index];
+        if self.file_action {
+            return self.warn(
+                self.tr(
+                    "请在文件操作完成后重试保存。",
+                    "Retry saving when the file operation finishes.",
+                )
+                .into(),
+                cx,
+            );
+        }
         // Retry and picker callbacks enter here directly. Only background
         // checks may be cancelled when reserving a write.
         if self.watch.reloading(tab.id) {
@@ -951,6 +991,8 @@ impl Workspace {
                 ))
                 .set_buttons(MessageButtons::YesNo)
         });
+        let history = self.history.enabled(&target.path) && doc.path.as_ref() == Some(&target.path);
+        let previous = history.then(|| tab.baseline.clone()).flatten();
         let confirming = target.confirm;
         if confirming {
             self.native_dialog = true;
@@ -981,9 +1023,14 @@ impl Workspace {
                         };
                     }
                     cx.background_spawn(async move {
-                        storage::write_checked(&doc, target, &text.to_string(), |path| {
+                        let text = text.to_string();
+                        let doc = storage::write_checked(&doc, target, &text, |path| {
                             store.is_internal(path)
-                        })
+                        })?;
+                        let warning = if history && let Some(path) = doc.path.as_deref() {
+                            local_history::capture(store.data_dir(), path, previous.as_ref(), &text).err()
+                        } else { None };
+                        Ok((doc, warning))
                     })
                     .await
                 }
@@ -1004,7 +1051,7 @@ impl Workspace {
                 }
                 match result {
                     Err(error) => this.save_failed(attempt, error, w, cx),
-                    Ok(doc) => {
+                    Ok((doc, history_error)) => {
                         let batch = attempt.batch;
                         let path = doc.path.clone();
                         let mut settled = this.complete_write(index, doc, baseline, rev, w, cx);
@@ -1054,6 +1101,14 @@ impl Workspace {
                             this.sync_title(w);
                             this.schedule(cx);
                             cx.notify();
+                        }
+                        if let Some(err) = history_error {
+                            let detail = this.notice.take().unwrap_or_default();
+                            let message = this.tr(
+                                "文件已写入，但本地历史未完整记录",
+                                "File saved, but history is incomplete",
+                            );
+                            this.warn(format!("{message} · {err} {detail}"), cx);
                         }
                         if let Some(batch) = batch
                             && settled
@@ -1457,7 +1512,15 @@ impl Workspace {
     }
 
     fn remove(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
-        self.watch.forget(self.tabs.remove(index).id);
+        let removed = self.tabs.remove(index);
+        if let Some(path) = removed.doc.path {
+            self.closed_paths.retain(|p| !storage::same_entry(p, &path));
+            self.closed_paths.push(path);
+            if self.closed_paths.len() > 30 {
+                self.closed_paths.remove(0);
+            }
+        }
+        self.watch.forget(removed.id);
         self.sync_watch();
         if self.tabs.is_empty() {
             return self.new_tab(w, cx);

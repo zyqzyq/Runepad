@@ -54,6 +54,14 @@ cargo run --release --locked -- README.md CHANGELOG.md
 
 ## 常用操作
 
+**源码新增功能，尚未发布。** 用 Ctrl+Shift+F 在目录、文件名和已打开的草稿中[跨文件查找](docs/SEARCH-TOOLS.md)，Ctrl+Shift+T 重开刚关闭的文件。右键标签可固定，右键文件树可新建或重命名。更多操作见[书签和语言模式](docs/UI.md#标签与文件工具)。
+
+- 「格式」提供 [JSON、行操作、编码转换和列编辑](docs/TEXT-TOOLS.md)。
+- 「视图 → 比较与预览」可[比较两个版本、预览 Markdown、追踪日志、只读浏览大文件](docs/PREVIEWS.md)。
+- 「文件 → 本地历史」可为当前路径开启[本地明文版本](docs/MIGRATION.md#本地文本历史)，默认关闭。
+
+以下操作适用于 v0.7.0 和当前源码。
+
 - 用 Ctrl+O 打开文件，Ctrl+Shift+O 打开目录，Ctrl+B 切换文件树。拖动标签排序，右键批量关闭。
 - 用 Ctrl+P 按文件名或路径切换已打开的标签。F11 暂时收起工具栏和侧栏，便于专注写作。
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。

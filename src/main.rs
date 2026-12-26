@@ -1,18 +1,24 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+mod desk;
+mod explore;
 mod files;
 mod instance;
+mod local_history;
 #[cfg(feature = "bench")]
 mod measure;
 mod menus;
 mod navigator;
 mod preferences;
+mod previewer;
 mod search;
 mod session;
 mod settings;
 mod sidebar;
 mod storage;
+mod transform;
+mod tree_actions;
 mod ui;
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests;
@@ -64,6 +70,8 @@ struct DeferredView {
 struct Tab {
     id: usize,
     header_focus: FocusHandle,
+    tools: desk::TabTools,
+    transform_request: u64,
     scratch: Option<session::Scratch>,
     search: Option<search::Panel>,
     commands: search::Commands,
@@ -187,6 +195,13 @@ fn language(path: Option<&Path>) -> &'static str {
         .as_str()
     {
         "rs" => "rust",
+        "sql" | "ddl" | "dml" => "sql",
+        "sh" | "bash" | "zsh" => "bash",
+        "xml" | "xsd" | "xsl" | "svg" => "xml",
+        "ini" | "cfg" => "ini",
+        "properties" => "properties",
+        "java" => "java",
+        "go" => "go",
         "js" | "jsx" | "cjs" | "mjs" => "javascript",
         "ts" | "cts" | "mts" => "typescript",
         "tsx" => "tsx",
@@ -242,6 +257,12 @@ struct Workspace {
     native_dialog: bool,
     debounce: Option<Task<()>>,
     tree: sidebar::Tree,
+    explore: explore::Explore,
+    previewer: previewer::Previewer,
+    closed_paths: Vec<PathBuf>,
+    history: local_history::History,
+    file_action: bool,
+    file_epoch: u64,
     watch: watch::Monitor,
     _bounds: Subscription,
     _visibility: Subscription,
@@ -352,6 +373,12 @@ impl Workspace {
             native_dialog: false,
             debounce: None,
             tree: Default::default(),
+            explore: Default::default(),
+            previewer: Default::default(),
+            closed_paths: Vec::new(),
+            history: Default::default(),
+            file_action: false,
+            file_epoch: 0,
             tab_scroll: ScrollHandle::new(),
             tab_area_width: Pixels::ZERO,
             tab_keyboard_focus: None,
@@ -406,10 +433,14 @@ impl Workspace {
                     }
                 })
         });
-        let lang = document_language(&doc, scratch.as_ref(), text.len());
+        let tools = desk::TabTools::from_session(
+            restored.and_then(|(i, _)| self.layout.tab_tools.remove(&i)),
+        );
+        let lang = tools.language(&doc, scratch.as_ref(), text.len());
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(w, cx)
                 .language(lang)
+                .show_whitespaces(self.layout.whitespace)
                 .line_number(self.layout.line_numbers.unwrap_or(true))
                 .tab_size(self.tab_size())
                 .soft_wrap(self.layout.wrap)
@@ -422,6 +453,7 @@ impl Workspace {
             search::Commands::install_fold_marker(&mut state, cx);
             state
         });
+        tools.attach(&editor, cx);
         if pos != (0, 0) {
             editor.update(cx, |s, cx| {
                 s.set_cursor_position(Position::new(pos.0, pos.1), w, cx)
@@ -432,6 +464,7 @@ impl Workspace {
             move |this, _, evt: &component::input::InputEditsEvent, _| {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                     tab.counter.record(evt, tab.words);
+                    tab.tools.track(evt);
                 }
             },
         );
@@ -444,7 +477,9 @@ impl Workspace {
                 tab.dirty = true;
                 tab.revision += 1;
                 let editor = tab.editor.read(cx);
-                let lang = document_language(&tab.doc, tab.scratch.as_ref(), editor.text().len());
+                let lang = tab
+                    .tools
+                    .language(&tab.doc, tab.scratch.as_ref(), editor.text().len());
                 if editor.language_name().as_ref() != lang && !editor.is_composing() {
                     tab.editor.update(cx, |s, cx| {
                         s.set_highlighter(lang, cx);
@@ -499,6 +534,8 @@ impl Workspace {
         });
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
+            tools,
+            transform_request: 0,
             scratch,
             header_focus: cx.focus_handle().tab_stop(true),
             search: None,
@@ -615,10 +652,13 @@ impl Workspace {
         self.prewrap_active(w, cx);
         if let Some(nav) = &mut self.navigator {
             nav.activated_in_background(&self.tabs, w, cx);
+        } else if self.explore.visible() {
+            self.explore.refocus(w, cx);
         } else {
             tab.editor.focus_handle(cx).focus(w, cx);
         }
         let id = tab.id;
+        self.finish_explore_jump(cx);
         self.refresh_preview(cx);
         self.sync_title(w);
         // Removing a tab can activate several others during a batch close.
@@ -646,6 +686,12 @@ impl Workspace {
 
     fn snapshot(&self, cx: &App) -> Snapshot<Rope> {
         let mut layout = self.layout.clone();
+        layout.tab_tools = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.tools.snapshot().map(|m| (i, m)))
+            .collect();
         layout.scratch = self
             .tabs
             .iter()
@@ -758,7 +804,9 @@ impl Workspace {
     }
 
     fn composing(&self, cx: &App) -> bool {
-        self.navigator.as_ref().is_some_and(|n| n.composing(cx)) || self.tabs_composing(cx)
+        self.navigator.as_ref().is_some_and(|n| n.composing(cx))
+            || self.explore.composing(cx)
+            || self.tabs_composing(cx)
     }
 
     fn tabs_composing(&self, cx: &App) -> bool {
@@ -771,7 +819,11 @@ impl Workspace {
         if self.loading {
             return true;
         } // never replace the previous recovery data during startup
-        if self.native_dialog || self.tabs.iter().any(|t| t.saving) || self.composing(cx) {
+        if self.file_action
+            || self.native_dialog
+            || self.tabs.iter().any(|t| t.saving)
+            || self.composing(cx)
+        {
             self.warn(
                 self.tr(
                     "请先关闭对话框、等待保存完成或确认输入法候选。",

@@ -78,6 +78,12 @@ pub struct Layout {
     pub scratch: std::collections::BTreeMap<usize, Scratch>,
     pub views: Vec<ViewState>,
     pub active: usize,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tab_tools: std::collections::BTreeMap<usize, crate::desk::SavedTools>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_folders: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whitespace: bool,
     pub root: Option<PathBuf>,
     pub collapsed: bool,
     pub mode: Mode,
@@ -106,6 +112,9 @@ impl Default for Layout {
             scratch: Default::default(),
             views: vec![],
             active: 0,
+            tab_tools: Default::default(),
+            recent_folders: vec![],
+            whitespace: false,
             root: None,
             collapsed: false,
             mode: Mode::System,
@@ -164,6 +173,13 @@ impl Layout {
         self.font_fallbacks.retain(|name| valid_font(name));
         self.font_fallbacks.truncate(16);
         repaired |= fallback_count != self.font_fallbacks.len();
+        let before = self.recent_folders.len();
+        let mut roots = std::collections::HashSet::new();
+        self.recent_folders.retain(|p| {
+            p.is_absolute() && !p.to_string_lossy().contains('\0') && roots.insert(recent_key(p))
+        });
+        self.recent_folders.truncate(RECENT_LIMIT);
+        repaired |= before != self.recent_folders.len();
         let recent_count = self.recent.len();
         let mut seen = std::collections::HashSet::new();
         self.recent.retain(|p| {
@@ -373,6 +389,9 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
         "session.lock",
         "instance.lock",
         legacy::PENDING,
+        BACKUPS,
+        "forward",
+        crate::local_history::DIR,
     ];
     if parent == home
         && path
@@ -383,7 +402,9 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
     }
     if let Ok(relative) = parent.strip_prefix(home)
         && let Some(first) = relative.iter().next()
-        && (first.eq_ignore_ascii_case(BACKUPS) || first.eq_ignore_ascii_case("forward"))
+        && (first.eq_ignore_ascii_case(BACKUPS)
+            || first.eq_ignore_ascii_case("forward")
+            || first.eq_ignore_ascii_case(crate::local_history::DIR))
     {
         return true;
     }
@@ -447,6 +468,9 @@ impl Store {
         })
     }
 
+    pub(super) fn data_dir(&self) -> &Path {
+        &self.home
+    }
     pub fn is_internal(&self, path: &Path) -> bool {
         reserved(&self.home, self.legacy.as_ref(), path)
     }

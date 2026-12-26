@@ -56,6 +56,11 @@ impl Workspace {
             name.clone()
         };
         let close_label = format!("{} {}", self.tr("关闭", "Close"), label);
+        let label = if tab.tools.pinned {
+            format!("{} · {}", label, self.tr("已固定", "Pinned"))
+        } else {
+            label
+        };
         h_flex()
             .id(("tab", tab.id))
             .test_support()
@@ -104,14 +109,29 @@ impl Workspace {
             .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| s.reorder_tab(drag.0, id, cx)))
             .child(
                 h_flex()
-                    .w(px(16.))
+                    .relative()
+                    .size(px(16.))
+                    .flex_shrink_0()
                     .justify_center()
-                    .when(tab.dirty, |el| {
-                        el.child(div().size(px(8.)).rounded_full().bg(p.accent))
-                    })
-                    .when(!tab.dirty, |el| {
-                        let glyph = file_icon(path);
+                    .when(tab.tools.pinned || !tab.dirty, |el| {
+                        let glyph = if tab.tools.pinned {
+                            "pin"
+                        } else {
+                            file_icon(path)
+                        };
                         el.child(icon(glyph).text_color(glyph_color(glyph, p)))
+                    })
+                    .when(tab.dirty, |el| {
+                        el.child(div().size(px(8.)).rounded_full().bg(p.accent).when(
+                            tab.tools.pinned,
+                            |dot| {
+                                dot.absolute()
+                                    .right(-px(2.))
+                                    .bottom(-px(1.))
+                                    .border_1()
+                                    .border_color(if active { p.paper } else { p.strip })
+                            },
+                        ))
                     }),
             )
             .child(div().min_w_0().flex_1().truncate().child(name))

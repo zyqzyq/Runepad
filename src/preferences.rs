@@ -307,6 +307,7 @@ impl Workspace {
     pub(super) fn clear_recent(&mut self, cx: &mut Cx) {
         self.layout.skip_legacy_recent = true;
         self.layout.recent.clear();
+        self.closed_paths.clear();
         menus::native(&self.layout, cx);
         self.schedule(cx);
         cx.notify();
