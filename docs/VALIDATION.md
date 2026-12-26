@@ -1,5 +1,27 @@
 # Runepad 原生迁移审核记录
 
+## Windows 目录多选与混合拖入复测（未发布）
+
+Windows 11 x64，系统构建 26300。普通 Release 主程序 41,783,296 字节，SHA-256 为 `D73C1CEFB617A0DFAF99D391991DF01875844ED6EB98107F5BAF56AAEE2FD2F4`。所有目录、文档和会话均为临时样本。
+
+**原生列表的 Enter。** 用独立 Win32 程序直接创建 `IFileOpenDialog`，不加载 Runepad 或 GPUI。选中两个本地目录后，`GetSelectedItems` 返回两项。焦点在列表时按 Enter，五组配置均提示“文件夹名无效”。此时没有收到 `OnFileOk`，`Show` 尚未返回。关闭提示后保留原选择，用确认按钮提交，五组均只触发一次 `OnFileOk`，`Show` 成功，`GetResults` 返回两个预期绝对路径。
+
+| [原生选项](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/ne-shobjidl_core-_fileopendialogoptions) | 掩码 |
+|---|---|
+| 只设 `FOS_PICKFOLDERS` 和 `FOS_ALLOWMULTISELECT` | `0x0220` |
+| 以上两项加 `FOS_FILEMUSTEXIST`，与 GPUI 相同 | `0x1220` |
+| 系统默认值 `0x1808` 加目录和多选 | `0x1A28` |
+| 在上一组上增加 `FOS_FORCEFILESYSTEM` | `0x1A68` |
+| 再增加 `FOS_NOVALIDATE`，仅用于对照 | `0x1B68` |
+
+问题发生在该系统构建的原生列表处理阶段，早于应用[读取确认结果](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileopendialog-getresults)。保留原生校验和单选时的目录导航，仅在 Windows 的[确认按钮](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifiledialog-setokbuttonlabel)上设置访问键。未拦截 Enter，未验证其他 Windows 构建。
+
+**普通 Release 窗口。** 中文界面中，「打开文件夹」用 Ctrl+A 选中两行，直接按 Enter 复现提示。关闭提示并按 Alt+O，原根替换为两个新根。「添加文件夹」用 Shift+↓ 选中另一组，焦点仍在列表时按 Alt+O，追加两根。退出检查点保留四根和原标签。
+
+**资源管理器混合拖入。** [隔离脚本](../scripts/windows/mixed-drop.ps1)启动后，人工跨窗口拖入两个目录和两个文件。实窗逐一核对了原草稿、原标签及两份新增正文，目录中的两个子文件只显示在树里。退出时 8 项检查通过，包括正常退出、根与标签各出现一次、草稿保留及四份源文件哈希不变。跨窗口拖动次数和落点未自动采集。另用 GPUI 内存窗口向正文和根目录行分别派发完整拖放事件，验证顺序、重复拖入去重和激活已有标签。
+
+格式、锁定依赖检查、Clippy、普通 Release 构建通过。常规套件 130 项通过，含 GPUI 的完整套件 308 项通过。两组默认忽略的同一项 Windows 符号链接测试单独运行通过。中英文访问键和混合拖放两个新增测试各用 32 个调度种子复测通过。
+
 ## 单窗口多目录（未发布）
 
 Windows x64，Rust 1.100.0。普通 Release 主程序 41,782,784 字节，SHA-256 为 `34FCE5CCCF6AAE8D922F41E7B23C9A04473B273A30ACFE230C31DDC4DEBAED5F`。实际窗口使用独立配置和合成文件。复测步骤见[测试指南](TESTING.md)。本轮未改变版本、依赖和打包配置。
@@ -13,7 +35,7 @@ Windows x64，Rust 1.100.0。普通 Release 主程序 41,782,784 字节，SHA-25
 | 数据和退出 | 正常退出与强制终止后恢复各通过 32 项，数据安全脚本通过 10 项，保存受阻脚本的 `-CheckOnly` 模式通过 9 项。5 MiB 文件下，UIA 并发读取关窗通过 20/20 轮。 |
 | 显示和输入 | 200% 主屏与 100% 副屏往返，混合 DPI 脚本通过 23 项。修正主屏窗口原点后，复测时最大重启偏差从 4 降至 1 个物理像素。双屏微软拼音通过 11 项，覆盖正文提交和取消、Ctrl+P 预编辑时的检查点及退出回读。 |
 
-**未通过或未确认。** 两行高亮时在 Windows 原生列表中直接按 Enter，系统提示“文件夹名无效”。在名称框手填两个目录也未通过。点击确认按钮，或用 Tab 移到该按钮后按空格，两种方式均能打开所有选中目录。拼音脚本未能识别候选窗位置。混合拖入已验证路径处理，未从资源管理器跨窗口实拖。未测试 macOS、Linux、Windows ARM64、网络卷断连、Narrator 或安装升级，也未做性能基准。
+**未通过或未确认。** 原生列表直接按 Enter 的排查及资源管理器混合拖入结果见上方复测。在名称框手填两个目录未通过。点击确认按钮，或用 Tab 移到该按钮后按空格，两种方式均能打开所有选中目录。拼音脚本未能识别候选窗位置。未测试 macOS、Linux、Windows ARM64、网络卷断连、Narrator 或安装升级，也未做性能基准。
 
 ## Store 包版本回归
 

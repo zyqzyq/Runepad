@@ -18,6 +18,32 @@ fn run<R>(
 }
 
 #[gpui_kit::test]
+fn folder_confirmation_mnemonic_is_local_to_windows(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    for (locale, replace, plain, windows) in [
+        ("zh-CN", true, "打开文件夹", "打开文件夹(&O)"),
+        ("zh-CN", false, "添加文件夹", "添加文件夹(&O)"),
+        ("en-US", true, "Open folders", "&Open folders"),
+        ("en-US", false, "Add folders", "Add f&olders"),
+    ] {
+        run(&app, cx, |s, w, cx| {
+            s.layout.locale = locale.into();
+            if replace {
+                s.pick_folder(w, cx);
+            } else {
+                s.add_folder(w, cx);
+            }
+        });
+        cx.simulate_path_prompt_response(|options| {
+            let expected = if cfg!(windows) { windows } else { plain };
+            assert_eq!(options.prompt.as_deref(), Some(expected));
+            None
+        });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
 fn native_folder_prompt_allows_multiple_and_cancel_keeps_the_current_roots(
     cx: &mut TestAppContext,
 ) {
@@ -244,6 +270,88 @@ fn nested_roots_restore_independent_expansion_after_reorder(cx: &mut TestAppCont
         assert_eq!(s.tree.roots[0].visible, [src.clone(), lib]);
         assert_eq!(s.tree.roots[1].visible, [project, src]);
     });
+}
+
+#[gpui_kit::test]
+fn external_mixed_drop_reaches_the_editor_and_root_rows(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, InputEvent, point, px};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let [existing, z, a] = ["原目录", "Z", "A"].map(|name| base.join(name));
+    for root in [&existing, &z, &a] {
+        fs::create_dir(root).unwrap();
+    }
+    let first = z.join("日志 2.txt");
+    let last = a.join("日志 1.txt");
+    fs::write(&first, "first file").unwrap();
+    fs::write(&last, "last file").unwrap();
+    let app = Fixture::new(cx, "unsaved draft");
+    run(&app, cx, |s, w, cx| {
+        s.choose_folders(vec![existing.clone()], true, w, cx);
+    });
+    let (draft, root) = cx.update(|cx| {
+        let s = app.view.read(cx);
+        (s.tabs[0].editor.entity_id(), s.tree.roots[0].id)
+    });
+
+    // Match Windows' Entered → Pending → Submit sequence. Only Entered
+    // carries the ordered paths. A repeated drop over a draggable root row
+    // should activate the existing file without sorting or duplicating tabs.
+    for (over_root, paths) in [
+        (
+            false,
+            vec![first.clone(), z.clone(), last.clone(), a.clone()],
+        ),
+        (true, vec![a.clone(), first.clone()]),
+    ] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let position = if over_root {
+                w.find(("folder-root", root as usize)).bounds().center()
+            } else {
+                app.view.read(cx).tabs[0]
+                    .editor
+                    .read(cx)
+                    .input_bounds()
+                    .center()
+            };
+            for event in [
+                FileDropEvent::Entered {
+                    position: position + point(px(6.), px(0.)),
+                    paths: ExternalPaths(paths.into_iter().collect()),
+                },
+                FileDropEvent::Pending { position },
+                FileDropEvent::Submit { position },
+            ] {
+                w.dispatch_event(event.to_platform_input(), cx);
+                w.render_frame(cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert!(
+                s.layout
+                    .root_paths()
+                    .eq([existing.as_path(), z.as_path(), a.as_path()])
+            );
+            assert_eq!(s.tree.roots[0].id, root);
+            assert_eq!(s.tabs.len(), 3);
+            assert_eq!(s.tabs[0].editor.entity_id(), draft);
+            assert_eq!(s.tabs[1].doc.path.as_ref(), Some(&first));
+            assert_eq!(s.tabs[2].doc.path.as_ref(), Some(&last));
+            for (tab, expected) in s
+                .tabs
+                .iter()
+                .zip(["unsaved draft", "first file", "last file"])
+            {
+                assert_eq!(tab.editor.read(cx).text().to_string(), expected);
+            }
+            assert_eq!(s.layout.active, if over_root { 1 } else { 2 });
+        });
+    }
 }
 
 #[gpui_kit::test]

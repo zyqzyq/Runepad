@@ -67,7 +67,11 @@ Get-FileHash -LiteralPath $exe
 
 [多目录脚本](../scripts/windows/multi-root.ps1)在隔离目录生成三个根和两个同名文件，核对重启后的顺序、独立折叠、展开记录、首根兼容字段及旧版单根恢复。默认保存多根浅色和单根深色的客户区截图。`-Menus` 通过测试子窗口的句柄打开目录菜单和切换器并截图，需至少 1040 逻辑像素的窗口。视觉结果需查看输出的 PNG，检查路径提示是否遮挡菜单。
 
-复测原生多选时，在同一测试父目录内创建两个目录，进入父目录后在列表内选中两行，点击「打开文件夹」。确认两个根都显示后重开选择器并取消。只在名称输入框里键入两个名字不能验证多选。复测读取回调的不同顺序时，在独立终端设置环境变量 `SEED=0` 和 `ITERATIONS=32`，执行 `cargo test --release --locked --features ui-tests -- sidebar::ui_tests watch::ui_tests switcher_distinguishes unavailable_folder`。
+复测 Windows 原生多选时，在同一测试父目录内创建两个目录。打开「打开文件夹」，在列表中选中两行，焦点留在列表，按 Alt+O，确认两根同时出现。再用「添加文件夹」选中另外两行，按 Alt+O 应追加两根。重开后取消，列表应不变。另测点击确认按钮、用 Tab 聚焦按钮后按 Enter 和在列表内直接按 Enter，分别记录结果和 Windows 构建号。在名称输入框里键入两个名字不能验证多选。
+
+复测资源管理器跨窗口拖放时，单独运行 `./scripts/windows/mixed-drop.ps1 -Exe $exe -Verbose`。脚本打开隔离的测试窗口和只含两个目录、两个文件的临时文件夹。手动全选四项，一次拖入测试正文，核对两份文件的内容。再将这四项拖到根目录行，确认目录和标签没有重复。关闭测试窗口后，脚本读取退出检查点，验证原目录、草稿和标签仍在，仅追加两个根、打开两份文件，核对包括子文件在内的四个源文件的哈希。脚本不模拟鼠标，最终检查点无法证明拖动次数或落点，需在操作时另行记录。
+
+复测读取回调的不同顺序时，在独立终端设置环境变量 `SEED=0` 和 `ITERATIONS=32`，执行 `cargo test --release --locked --features ui-tests -- sidebar::ui_tests watch::ui_tests switcher_distinguishes unavailable_folder`。
 
 用 `cargo test --release --locked --features ui-tests -- sidebar:: watch::ui_tests ui::paths:: folder_ switcher_distinguishes unavailable_folder` 复测目录批次、混合拖入、折叠与重排、离线恢复、旧版布局修复、后台标签撤销和同名路径。另在目标平台用原生选择器多选目录，取消一次，再从系统文件管理器混合拖入。核对「打开文件夹」替换、「添加文件夹」追加、同名目录消歧、拖动根排序和主键+Shift+E 定位。移除根后外部改写干净标签，确认仍能收到文件变更。
 

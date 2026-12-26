@@ -55,11 +55,22 @@ impl Workspace {
         } else {
             self.tr("添加文件夹", "Add folders")
         };
+        // Windows handles Enter inside the Shell list before OnFileOk. Give
+        // both OK buttons the same native mnemonic to confirm multiple folders
+        // directly from the list, without intercepting any dialog input.
+        #[cfg(windows)]
+        let prompt = if replace {
+            self.tr("打开文件夹(&O)", "&Open folders")
+        } else {
+            self.tr("添加文件夹(&O)", "Add f&olders")
+        };
+        #[cfg(not(windows))]
+        let prompt = title;
         let dialog = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: true,
-            prompt: Some(title.into()),
+            prompt: Some(prompt.into()),
         });
         self.show_dialog(w, cx, dialog, move |s, picked, w, cx| match picked {
             Ok(Ok(Some(paths))) => s.choose_folders(paths, replace, w, cx),
