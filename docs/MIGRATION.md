@@ -47,10 +47,11 @@ Windows 使用 [Chromium 的 LevelDB 键格式](https://chromium.googlesource.co
 
 ## 原生会话兼容性与窗口位置
 
-GPUI 的 `session.json` 仍使用版本 1，旧 GPUI 样本无需手动转换。下列字段都属于可选布局信息。
+GPUI 的 `session.json` 仍使用版本 1，旧 GPUI 样本无需手动转换。下列字段均为可选信息。
 
 | 字段 | 含义及旧样本处理 |
 |---|---|
+| `tabs[].doc.source_encoding` | 已有文件选择转换编码但尚未保存时，记录磁盘指纹对应的读取编码。`encoding` 继续表示下次保存编码。缺失时沿用 `encoding`。保存成功或切回原编码后省略。 |
 | `layout.roots` | 有序的根目录数组，每项含绝对路径 `path`、已展开子目录路径列表 `expanded` 和根折叠状态 `collapsed`。缺少数组时按旧 `layout.root` 和 `layout.expanded` 恢复一个展开的根。根折叠与整个侧栏的 `layout.collapsed` 相互独立。 |
 | `layout.tab_tools` | 按会话内的标签序号记录固定状态、手动选择的语法和书签行号。旧样本默认不固定、自动识别语言、无书签。 |
 | `layout.recent_folders` | 最近 15 个目录，缺失视为空列表。 |
@@ -59,6 +60,8 @@ GPUI 的 `session.json` 仍使用版本 1，旧 GPUI 样本无需手动转换。
 | `layout.font_fallbacks` | 首选字体之后的候选列表。旧记录未提供该字段时使用空列表，空列表省略。 |
 | `layout.skip_legacy_recent` | 用户主动清空最近记录时与空列表一起保存为 `true`，阻止之后的补导重新填入旧记录。缺失时按 `false` 处理，默认省略。 |
 | `layout.window.physical` | 旧 WebView 窗口使用物理像素。GPUI 记录窗口后改存逻辑坐标。缺失时按逻辑坐标处理。 |
+
+旧版客户端会忽略 `source_encoding`。由旧版重新写入的会话无法区分尚未保存的目标编码与原读取编码。回退前请备份配置目录，必要时先另存草稿。原有的文件指纹与覆盖确认规则保持不变。
 
 多目录随普通检查点写入 `session.json`，不生成工作区文件。有效的 `roots` 优先，旧字段同步首个根和它的展开记录。移除全部目录会一并清空旧字段。不可用的目录保留至下次重试。损坏的目录项沿用布局备份和修复流程，尽量恢复其余目录。WebView 的 `explorerRoot` 和 `expandedPaths` 仍通过原来的导入流程读取。
 

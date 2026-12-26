@@ -100,4 +100,115 @@ fn nested_roots_share_watches_and_closing_them_keeps_the_open_file(cx: &mut Test
     assert_eq!(plan.dirs, HashSet::from([nested]));
     assert_eq!(plan.rearm, plan.dirs);
     assert_eq!(app.text(cx), "three");
+
+    // A full rescan has no paths and may hide a directory replacement.
+    fs::write(&file, "four").unwrap();
+    dispatch(&app, cx, vec![notify::Event::new(EventKind::Any)]);
+    assert_eq!(rx.try_recv().unwrap().rearm, plan.dirs);
+    assert_eq!(app.text(cx), "four");
+}
+
+#[gpui_kit::test]
+fn replacing_an_ancestor_refreshes_descendant_tabs_and_watches(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("A");
+    let b = a.join("B");
+    let sibling = root.join("AB");
+    let file = b.join("n.txt");
+    let old = root.join("A.old");
+    let new = root.join("A.new");
+    fs::create_dir_all(&b).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(&file, "one").unwrap();
+    fs::create_dir_all(new.join("B")).unwrap();
+    fs::write(new.join("B/n.txt"), "two").unwrap();
+    let (doc, _) = storage::read(&file).unwrap();
+    let mut layout = Layout::default();
+    layout.set_folder_roots(vec![FolderRoot {
+        path: root.clone(),
+        expanded: vec![a.clone(), b.clone(), sibling.clone()],
+        ..Default::default()
+    }]);
+    let app = Fixture::restore(cx, layout, doc, None);
+    assert_eq!(app.text(cx), "one");
+    let (tx, rx) = async_channel::unbounded();
+    cx.update(|cx| {
+        app.view.update(cx, |s, _| {
+            s.watch.registrations = Some(tx);
+            s.sync_watch();
+        })
+    });
+    let init = rx.try_recv().unwrap();
+    assert!(init.dirs.contains(&b));
+    assert!(init.dirs.contains(&sibling));
+    fs::rename(&a, &old).unwrap();
+    fs::rename(&new, &a).unwrap();
+    let kind = EventKind::Modify(notify::event::ModifyKind::Name(
+        notify::event::RenameMode::Both,
+    ));
+    dispatch(
+        &app,
+        cx,
+        vec![
+            notify::Event::new(kind).add_path(a.clone()).add_path(old),
+            notify::Event::new(kind).add_path(new).add_path(a.clone()),
+        ],
+    );
+    let plan = rx.try_recv().unwrap();
+    assert_eq!(plan.rearm, HashSet::from([a, b]));
+    assert_eq!(app.text(cx), "two");
+}
+
+#[gpui_kit::test]
+fn explicit_reload_retries_a_missing_watch_even_after_removing_the_root(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("project");
+    let file = root.join("n.txt");
+    fs::create_dir(&root).unwrap();
+    fs::write(&file, "text").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    fs::rename(&root, parent.join("offline")).unwrap();
+    let layout = Layout {
+        root: Some(root.clone()),
+        collapsed: false,
+        ..Default::default()
+    };
+    let app = Fixture::restore(cx, layout, doc, None);
+    let (tx, rx) = async_channel::unbounded();
+    cx.update(|cx| {
+        app.view.update(cx, |s, _| {
+            s.watch.registrations = Some(tx);
+            s.sync_watch();
+        })
+    });
+    let init = rx.try_recv().unwrap();
+    assert_eq!(init.dirs, HashSet::from([parent.clone(), root.clone()]));
+    cx.update(|cx| app.view.update(cx, |s, cx| s.close_folder(cx)));
+    cx.run_until_parked();
+    let plan = rx.try_recv().unwrap();
+    assert_eq!(plan.dirs, HashSet::from([root.clone()]));
+    assert!(rx.is_empty());
+    fs::rename(parent.join("offline"), &root).unwrap();
+    fs::write(&file, "restored").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, true, None, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "restored");
+    let retry = rx.try_recv().unwrap();
+    assert_eq!(retry.dirs, plan.dirs);
+    assert_eq!(retry.rearm, HashSet::from([root]));
+    assert!(rx.is_empty());
+    fs::write(&file, "external").unwrap();
+    dispatch(
+        &app,
+        cx,
+        vec![notify::Event::new(EventKind::Create(CreateKind::File)).add_path(file)],
+    );
+    assert_eq!(app.text(cx), "external");
+    assert!(rx.is_empty());
 }

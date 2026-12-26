@@ -446,6 +446,7 @@ impl OldSession {
                     over_open_limit: false,
                     path,
                     encoding: t.encoding,
+                    source_encoding: None,
                     eol: if t.line_ending == "CRLF" {
                         "CRLF"
                     } else {

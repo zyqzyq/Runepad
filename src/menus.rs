@@ -521,8 +521,12 @@ impl Workspace {
                                 let Some(idx) = s.tabs.iter().position(|t| t.id == id) else {
                                     return;
                                 };
-                                let ids = scope.targets(&s.tabs, idx).collect();
-                                s.close_many(ids, w, cx)
+                                if scope == Current {
+                                    s.close_one(id, w, cx);
+                                } else {
+                                    let ids = scope.targets(&s.tabs, idx).collect();
+                                    s.close_many(ids, w, cx);
+                                }
                             })
                             .disabled(disabled),
                         );

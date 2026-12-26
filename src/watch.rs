@@ -20,6 +20,8 @@ struct Registration {
 #[derive(Default)]
 pub(super) struct Monitor {
     registrations: Option<async_channel::Sender<Registration>>,
+    // Requested paths. Only the background listener knows which OS handles
+    // are live and which directories need an ancestor as a fallback.
     subscribed: HashSet<PathBuf>,
     next_read: u64,
     reads: HashMap<usize, ReadRequest>,
@@ -50,6 +52,15 @@ struct Conflict {
 }
 
 impl Monitor {
+    fn register(&self, rearm: HashSet<PathBuf>) {
+        if let Some(tx) = &self.registrations {
+            let _ = tx.try_send(Registration {
+                dirs: self.subscribed.clone(),
+                rearm,
+            });
+        }
+    }
+
     pub(super) fn reading(&self, id: usize) -> bool {
         self.reads.contains_key(&id)
     }
@@ -109,6 +120,7 @@ impl Monitor {
 
 enum Event {
     Disk(notify::Event),
+    Recovered(PathBuf),
     Warning(String),
 }
 
@@ -117,48 +129,130 @@ pub(super) enum Probe {
     AfterRegistration(async_channel::Receiver<()>),
 }
 
+#[derive(Default)]
+struct Watches {
+    active: HashSet<PathBuf>,
+    // A tab can outlive every tree root. Keep the nearest watchable
+    // ancestor until the tab's actual parent becomes available again.
+    missing: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl Watches {
+    fn attach<'a>(
+        &mut self,
+        watcher: &mut impl Watcher,
+        candidates: impl Iterator<Item = &'a Path>,
+        error: &mut Option<notify::Error>,
+    ) -> Option<&'a Path> {
+        for path in candidates {
+            if self.active.contains(path) {
+                return Some(path);
+            }
+            // notify also accepts files. A file at a former directory's
+            // path cannot report when its children return.
+            if !path.is_dir() {
+                continue;
+            }
+            match watcher.watch(path, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.active.insert(path.to_owned());
+                    return Some(path);
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        None
+    }
+
+    fn update(&mut self, watcher: &mut impl Watcher, plan: Registration, emit: &impl Fn(Event)) {
+        for path in &plan.rearm {
+            if self.active.remove(path) {
+                let _ = watcher.unwatch(path);
+            }
+            if let Some(Some(parent)) = self.missing.get(path)
+                && !plan.dirs.contains(parent)
+                && self.active.remove(parent)
+            {
+                let _ = watcher.unwatch(parent);
+            }
+        }
+
+        let mut missing = HashMap::new();
+        let mut keep = plan.dirs;
+        for dir in &keep {
+            if self.active.contains(dir) && !self.missing.contains_key(dir) {
+                continue;
+            }
+            let mut error = None;
+            let mut found = self.attach(watcher, dir.ancestors(), &mut error);
+            // A missing child might have appeared before the fallback was
+            // installed. Catch up once, then wait for actual disk events.
+            let fallback = found != Some(dir.as_path());
+            if fallback
+                && error.is_none()
+                && let Some(parent) = found
+            {
+                let closer = dir.ancestors().take_while(|p| *p != parent);
+                found = self.attach(watcher, closer, &mut error).or(found);
+            }
+            if found == Some(dir.as_path()) {
+                if fallback || self.missing.contains_key(dir) {
+                    emit(Event::Recovered(dir.clone()));
+                }
+            } else {
+                if !self.missing.contains_key(dir)
+                    && let Some(e) = error
+                {
+                    emit(Event::Warning(e.to_string()));
+                }
+                missing.insert(dir.clone(), found.map(Path::to_owned));
+            }
+        }
+        keep.extend(missing.values().flatten().cloned());
+        self.active.retain(|path| {
+            if keep.contains(path) {
+                return true;
+            }
+            let _ = watcher.unwatch(path);
+            false
+        });
+        self.missing = missing;
+    }
+}
+
 async fn listen(
     dirs: async_channel::Receiver<Registration>,
     events: async_channel::Sender<Event>,
     overflow: Arc<AtomicBool>,
     registered: async_channel::Sender<()>,
 ) -> Result<(), String> {
-    let sender = events.clone();
+    // Synthetic recovery events need the same overflow signal as filesystem
+    // notifications. A missed recovery may be the last event for that path.
+    let emit = move |message| {
+        if events.try_send(message).is_err() {
+            overflow.store(true, Ordering::Release);
+        }
+    };
+    let emit_disk = emit.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let message = match event {
             Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
             Ok(e) => Event::Disk(e),
             Err(e) => Event::Warning(e.to_string()),
         };
-        if sender.try_send(message).is_err() {
-            overflow.store(true, Ordering::Release);
-        }
+        emit_disk(message);
     })
     .map_err(|e| e.to_string())?;
-    let mut active = HashSet::<PathBuf>::new();
+    let mut watches = Watches::default();
     let mut ready = Some(registered);
     while let Ok(mut next) = dirs.recv().await {
         while let Ok(newer) = dirs.try_recv() {
             next.dirs = newer.dirs;
             next.rearm.extend(newer.rearm);
         }
-        active.retain(|path| {
-            if next.dirs.contains(path) && !next.rearm.contains(path) {
-                return true;
-            }
-            let _ = watcher.unwatch(path);
-            false
-        });
-        for path in next.dirs {
-            if active.contains(&path) {
-                continue;
-            }
-            if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
-                let _ = events.try_send(Event::Warning(e.to_string()));
-            } else {
-                active.insert(path);
-            }
-        }
+        watches.update(&mut watcher, next, &emit);
         if let Some(tx) = ready.take() {
             let _ = tx.try_send(());
         }
@@ -172,6 +266,7 @@ struct Changes {
     paths: HashSet<PathBuf>,
     folders: HashSet<PathBuf>,
     replaced: HashSet<PathBuf>,
+    recovered: HashSet<PathBuf>,
     warning: Option<String>,
 }
 
@@ -179,6 +274,10 @@ impl Changes {
     fn add(&mut self, event: Event) {
         let event = match event {
             Event::Disk(e) => e,
+            Event::Recovered(dir) => {
+                self.recovered.insert(event_key(&dir).into_owned());
+                return;
+            }
             Event::Warning(e) => {
                 self.warning = Some(e);
                 self.all = true;
@@ -210,16 +309,30 @@ impl Changes {
     }
 
     fn matches(&self, path: &Path) -> bool {
-        self.all || self.paths.contains(event_key(path).as_ref())
+        let key = event_key(path);
+        self.all
+            || self.paths.contains(key.as_ref())
+            || self.replaced_key(&key)
+            || key.parent().is_some_and(|p| self.recovered.contains(p))
     }
 
     fn listing_changed(&self, path: &Path) -> bool {
         let key = event_key(path);
-        self.all || self.paths.contains(key.as_ref()) || self.folders.contains(key.as_ref())
+        self.all
+            || self.paths.contains(key.as_ref())
+            || self.folders.contains(key.as_ref())
+            || self.replaced_key(&key)
+            || self.recovered.contains(key.as_ref())
     }
 
     fn replaced(&self, path: &Path) -> bool {
-        !self.replaced.is_empty() && self.replaced.contains(event_key(path).as_ref())
+        self.replaced_key(&event_key(path))
+    }
+
+    // A single rename of an ancestor invalidates the entire subtree, even
+    // when its direct children's names are identical after the replacement.
+    fn replaced_key(&self, key: &Path) -> bool {
+        !self.replaced.is_empty() && key.ancestors().any(|p| self.replaced.contains(p))
     }
 }
 
@@ -324,9 +437,9 @@ impl Workspace {
     }
 
     pub(super) fn sync_watch(&mut self) {
-        let Some(tx) = &self.watch.registrations else {
+        if self.watch.registrations.is_none() {
             return;
-        };
+        }
         let mut dirs: HashSet<_> = self
             .tabs
             .iter()
@@ -341,18 +454,18 @@ impl Workspace {
                 .filter_map(|p| p.parent().map(Path::to_owned)),
         );
         if dirs != self.watch.subscribed {
-            self.watch.subscribed.clone_from(&dirs);
-            let _ = tx.try_send(Registration {
-                dirs,
-                rearm: HashSet::new(),
-            });
+            self.watch.subscribed = dirs;
+            self.watch.register(HashSet::new());
         }
     }
 
     fn changed(&mut self, changes: Changes, w: &mut Window, cx: &mut Cx) {
-        if let Some(tx) = &self.watch.registrations
-            && !changes.replaced.is_empty()
-        {
+        // Overflow or a backend rescan can lose the only rename event for a
+        // directory. Reopen those handles too. A failed registration emits
+        // a warning, which must never schedule another unconditional retry.
+        if changes.all && changes.warning.is_none() {
+            self.watch.register(self.watch.subscribed.clone());
+        } else if self.watch.registrations.is_some() && !changes.replaced.is_empty() {
             let rearm: HashSet<_> = self
                 .watch
                 .subscribed
@@ -361,10 +474,7 @@ impl Workspace {
                 .cloned()
                 .collect();
             if !rearm.is_empty() {
-                let _ = tx.try_send(Registration {
-                    dirs: self.watch.subscribed.clone(),
-                    rearm,
-                });
+                self.watch.register(rearm);
             }
         }
         // The same path can be both an expanded subfolder and a separate
@@ -385,9 +495,12 @@ impl Workspace {
             );
         }
         for i in 0..self.tabs.len() {
-            if self.tabs[i].doc.path.as_deref().is_some_and(|path| {
-                changes.matches(path) || path.parent().is_some_and(|p| changes.replaced(p))
-            }) {
+            if self.tabs[i]
+                .doc
+                .path
+                .as_deref()
+                .is_some_and(|path| changes.matches(path))
+            {
                 self.read_again(i, false, None, w, cx);
             }
         }
@@ -827,7 +940,7 @@ impl Workspace {
                         );
                     }
                 };
-                this.watch.unavailable.remove(&id);
+                let was_unavailable = this.watch.unavailable.remove(&id);
                 let editor = tab.editor.read(cx);
                 let changed = tab.revision != rev
                     || editor.is_composing()
@@ -856,6 +969,17 @@ impl Workspace {
                     Action::Reload => (),
                 }
                 this.watch.conflicts.remove(&id);
+                if explicit {
+                    // Remounts may leave the previous OS handle silently
+                    // attached to the old directory, even at the same path.
+                    let mut rearm = HashSet::new();
+                    if was_unavailable
+                        && let Some(parent) = doc.path.as_deref().and_then(Path::parent)
+                    {
+                        rearm.insert(parent.to_owned());
+                    }
+                    this.watch.register(rearm);
+                }
                 let lang = tab.tools.language(&doc, None, body.len());
                 let saved = tab
                     .pending_restore
@@ -997,6 +1121,15 @@ mod tests {
         assert!(changes.replaced(Path::new("a/old")));
         assert!(changes.replaced(Path::new("b/new")));
         assert!(!changes.replaced(Path::new("b")));
+        for subtree in ["a/old/notes", "b/new/notes"] {
+            let dir = Path::new(subtree);
+            assert!(changes.replaced(dir));
+            assert!(changes.listing_changed(dir));
+            assert!(changes.matches(&dir.join("file.txt")));
+        }
+        assert!(!changes.replaced(Path::new("b/newest/notes")));
+        assert!(!changes.listing_changed(Path::new("a/older")));
+        assert!(!changes.matches(Path::new("a/older/file.txt")));
     }
 
     #[test]
@@ -1071,32 +1204,128 @@ mod tests {
         assert!(!monitor.take_recheck(7));
     }
 
+    fn system_watcher() -> (
+        notify::RecommendedWatcher,
+        std::sync::mpsc::Receiver<notify::Event>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                let _ = tx.send(event);
+            }
+        })
+        .unwrap();
+        (watcher, rx)
+    }
+
+    fn observe(rx: &std::sync::mpsc::Receiver<notify::Event>, check: impl Fn(&Changes) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changes = Changes::default();
+        while !check(&changes) {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("no matching filesystem notification");
+            if !matches!(event.kind, EventKind::Access(_)) {
+                changes.add(Event::Disk(event));
+            }
+        }
+    }
+
     #[test]
     fn parent_watch_observes_atomic_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let file = root.join("中文 test.txt");
         std::fs::write(&file, b"before").unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })
-            .unwrap();
+        let (mut watcher, rx) = system_watcher();
         watcher.watch(&root, RecursiveMode::NonRecursive).unwrap();
         storage::atomic_write(&file, b"after").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut changes = Changes::default();
-        while !changes.matches(&file) {
-            let event = rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("no atomic replacement notification");
-            if !matches!(event.kind, EventKind::Access(_)) {
-                changes.add(Event::Disk(event));
-            }
-        }
+        observe(&rx, |changes| {
+            changes.paths.contains(event_key(&file).as_ref())
+        });
         assert_eq!(storage::read(&file).unwrap().1, "after");
+    }
+
+    #[test]
+    fn missing_tab_parent_keeps_a_real_ancestor_watch_after_root_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("project");
+        let nested = root.join("notes");
+        let file = nested.join("file.txt");
+        let (mut watcher, rx) = system_watcher();
+        let mut watches = Watches::default();
+        let (tx, events) = async_channel::unbounded();
+        let tabs = HashSet::from([nested.clone()]);
+        let mut update = |watches: &mut Watches, dirs, rearm| {
+            watches.update(&mut watcher, Registration { dirs, rearm }, &|e| {
+                tx.try_send(e).unwrap()
+            });
+        };
+        // An unavailable tree root initially provides the parent watch.
+        update(
+            &mut watches,
+            HashSet::from([parent.clone(), nested.clone()]),
+            HashSet::new(),
+        );
+        update(&mut watches, tabs.clone(), HashSet::new());
+        assert_eq!(watches.active, HashSet::from([parent]));
+        assert!(events.is_empty());
+
+        // Recreate each level separately. Non-recursive watches must move
+        // down one level on each event and release the old ancestor.
+        for path in [&root, &nested] {
+            std::fs::create_dir(path).unwrap();
+            observe(&rx, |changes| {
+                changes.replaced.contains(event_key(path).as_ref()) && changes.replaced(&nested)
+            });
+            update(&mut watches, tabs.clone(), tabs.clone());
+            assert_eq!(watches.active, HashSet::from([path.clone()]));
+        }
+        let mut changes = Changes::default();
+        changes.add(events.try_recv().unwrap());
+        assert!(changes.matches(&file));
+        assert!(changes.listing_changed(&nested));
+        assert!(!changes.replaced(&nested));
+        assert!(events.is_empty());
+        std::fs::write(&file, b"after").unwrap();
+        observe(&rx, |changes| {
+            changes.paths.contains(event_key(&file).as_ref())
+        });
+        update(&mut watches, HashSet::new(), HashSet::new());
+        assert!(watches.active.is_empty());
+        assert!(watches.missing.is_empty());
+    }
+
+    #[test]
+    fn retrying_unchanged_requests_only_promotes_missing_directories_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let root = parent.join("project");
+        std::fs::write(&root, b"not a directory").unwrap();
+        let (mut watcher, _) = system_watcher();
+        let (tx, events) = async_channel::unbounded();
+        let mut watches = Watches::default();
+        let mut retry = |watches: &mut Watches| {
+            watches.update(
+                &mut watcher,
+                Registration {
+                    dirs: HashSet::from([root.clone()]),
+                    rearm: HashSet::new(),
+                },
+                &|e| tx.try_send(e).unwrap(),
+            );
+        };
+        retry(&mut watches);
+        retry(&mut watches);
+        assert_eq!(watches.active, HashSet::from([parent]));
+        assert!(events.is_empty());
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        retry(&mut watches);
+        retry(&mut watches);
+        assert_eq!(watches.active, HashSet::from([root.clone()]));
+        assert!(matches!(events.try_recv(), Ok(Event::Recovered(p)) if p == root));
+        assert!(events.is_empty());
     }
 }

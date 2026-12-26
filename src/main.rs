@@ -463,8 +463,8 @@ impl Workspace {
             &editor,
             move |this, _, evt: &component::input::InputEditsEvent, _| {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.tools.track(evt, tab.counter.previous());
                     tab.counter.record(evt, tab.words);
-                    tab.tools.track(evt);
                 }
             },
         );
@@ -512,11 +512,22 @@ impl Workspace {
         let observe = cx.observe_in(&editor, w, move |this, editor, w, cx| {
             if let Some(tab) = this.tabs.get_mut(this.layout.active).filter(|t| t.id == id) {
                 let composing = editor.read(cx).is_composing();
+                if composing && !preediting {
+                    tab.tools.preedit(&editor, w, cx);
+                }
                 if std::mem::replace(&mut preediting, composing) && !composing {
                     // An empty preedit can remove a selection without emitting
                     // Change. Kit reports that edit on unmark and does nothing
                     // if the composition already committed or changed no text.
                     editor.update(cx, |s, cx| s.unmark_text(w, cx));
+                    // Cancellation without a text change emits no edit batch.
+                    cx.defer_in(w, move |s, _, cx| {
+                        if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id)
+                            && !tab.editor.read(cx).is_composing()
+                        {
+                            tab.tools.end_preedit();
+                        }
+                    });
                 }
                 let state = editor.read(cx);
                 tab.commands.observe(tab.revision, state);

@@ -129,10 +129,16 @@ impl Request {
         if !self.valid(s, cx) {
             return;
         }
-        let text = s.tabs[s.layout.active].editor.read(cx).text().clone();
+        let tab = &s.tabs[s.layout.active];
+        let text = tab.editor.read(cx).text().clone();
+        let marks = if self.op.filters_lines() {
+            tab.tools.bookmark_rows()
+        } else {
+            Vec::new()
+        };
         let tab_size = s.layout.tab_size.unwrap_or(4).clamp(1, 8);
         let task = cx.background_spawn(async move {
-            let result = compute(&text, self.op, &self.selections, &args, tab_size);
+            let result = compute(&text, self.op, &self.selections, &args, tab_size, marks);
             (self, result)
         });
         cx.spawn_in(w, async move |weak, cx| {
@@ -156,10 +162,12 @@ impl Request {
                         value,
                         selections,
                         span,
+                        mut marks,
                     }) => {
                         editor.update(cx, |state, cx| {
                             let scroll = state.scroll_offset();
                             let y = state.scroll_y_f64();
+                            let len = value.len();
                             if span.len() == state.text().len() {
                                 state.replace_all(value, w, cx);
                             } else if request.selections.len() == 1
@@ -178,6 +186,15 @@ impl Request {
                                     cx,
                                 );
                                 state.replace_text_in_range(Some(utf16), &value, w, cx);
+                            }
+                            if !marks.is_empty() {
+                                let last = state.text().lines_len() - 1;
+                                for (_, target) in &mut marks {
+                                    *target = (*target).min(last);
+                                }
+                                s.tabs[s.layout.active]
+                                    .tools
+                                    .map_bookmarks(span, len, marks);
                             }
                             state.set_selections(selections, cx);
                             state.set_scroll_offset(scroll, cx);
@@ -355,6 +372,7 @@ enum Outcome {
         value: String,
         selections: Selections,
         span: Range<usize>,
+        marks: Vec<(usize, usize)>,
     },
 }
 
@@ -364,6 +382,7 @@ fn compute(
     selections: &Selections,
     args: &[String; 2],
     indent: usize,
+    bookmarks: Vec<usize>,
 ) -> Result<Outcome, Error> {
     let [(range, reversed)] = selections.as_slice() else {
         return if op == Op::Number && !selections.is_empty() {
@@ -389,7 +408,19 @@ fn compute(
         return Err(Error::Size);
     }
     let input = text.slice(span.clone()).to_string();
-    let value = op.apply(&input, args, indent)?;
+    let first = text.offset_to_point(span.start).row;
+    let end = text.offset_to_point(span.end);
+    let selected = first..end.row + usize::from(end.column != 0);
+    let mut marks: Vec<_> = bookmarks
+        .into_iter()
+        .filter(|row| selected.contains(row))
+        .map(|row| (row - first, 0))
+        .collect();
+    let value = op.apply(&input, args, indent, &mut marks)?;
+    for (from, to) in &mut marks {
+        *from += first;
+        *to += first;
+    }
     if op == Op::Validate {
         return Ok(Outcome::Valid);
     }
@@ -406,6 +437,7 @@ fn compute(
         value,
         selections: vec![(after, *reversed)],
         span,
+        marks,
     })
 }
 
@@ -444,6 +476,7 @@ fn number_carets(
         value,
         selections: mapped,
         span: start..end,
+        marks: Vec::new(),
     })
 }
 

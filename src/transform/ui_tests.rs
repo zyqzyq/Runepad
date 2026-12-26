@@ -132,3 +132,91 @@ fn line_join_dialog_honors_apply_and_cancel(cx: &mut TestAppContext) {
     app.shortcut(cx, "z");
     assert_eq!(app.text(cx), "a\nb\nc");
 }
+
+#[gpui_kit::test]
+fn filtering_blank_lines_maps_bookmarks_across_undo_and_redo(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "A\n\nB");
+    app.key(cx, "down");
+    app.key(cx, "down");
+    app.shortcut(cx, "f2");
+    let marks =
+        |cx: &mut TestAppContext| cx.update(|cx| app.view.read(cx).tabs[0].tools.bookmark_rows());
+    assert_eq!(marks(cx), [2]);
+    app.shortcut(cx, "z"); // An empty history must not swallow the next edit.
+    run(&app, cx, Op::RemoveBlank);
+    assert_eq!(app.text(cx), "A\nB");
+    assert_eq!(marks(cx), [1]);
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "A\n\nB");
+    assert_eq!(marks(cx), [2]);
+    app.shortcut(cx, "shift-z");
+    assert_eq!(app.text(cx), "A\nB");
+    assert_eq!(marks(cx), [1]);
+}
+
+#[gpui_kit::test]
+fn undo_filter_preserves_bookmarks_added_after_the_command(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "A\nB\n\nC");
+    app.shortcut(cx, "f2");
+    run(&app, cx, Op::RemoveBlank);
+    assert_eq!(app.text(cx), "A\nB\nC");
+    app.key(cx, "down");
+    app.shortcut(cx, "f2");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), "A\nB\n\nC");
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs[0].tools.bookmark_rows(), [0, 1]));
+}
+
+#[gpui_kit::test]
+fn ordinary_edits_with_identical_lengths_cannot_consume_bookmark_history(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "A\n\nB");
+    app.key(cx, "down");
+    app.key(cx, "down");
+    app.shortcut(cx, "f2");
+    run(&app, cx, Op::RemoveBlank);
+    let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.clone());
+    for value in ["C\n\nD", "X\nY"] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            editor.update(cx, |s, cx| s.replace_all(value, w, cx));
+        })
+        .unwrap();
+    }
+    for (value, mark) in [("C\n\nD", 1), ("A\nB", 1), ("A\n\nB", 2)] {
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), value);
+        cx.update(|cx| assert_eq!(app.view.read(cx).tabs[0].tools.bookmark_rows(), [mark]));
+    }
+}
+
+#[gpui_kit::test]
+fn undo_multiline_ime_then_filter_tracks_the_same_bookmark(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "A\n\nB\nC\nD");
+    for _ in 0..4 {
+        app.key(cx, "down");
+    }
+    app.shortcut(cx, "f2");
+    run(&app, cx, Op::RemoveBlank);
+    let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.clone());
+    cx.update_window(app.window.into(), |_, w, cx| {
+        editor.update(cx, |s, cx| {
+            s.set_selected_range(0..4, cx);
+            s.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+        });
+    })
+    .unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        editor.update(cx, |s, cx| s.replace_text_in_range(None, "中\n", w, cx));
+    })
+    .unwrap();
+    assert_eq!(app.text(cx), "中\nC\nD");
+    for (value, mark) in [("A\nB\nC\nD", 3), ("A\n\nB\nC\nD", 4)] {
+        app.shortcut(cx, "z");
+        assert_eq!(app.text(cx), value);
+        cx.update(|cx| assert_eq!(app.view.read(cx).tabs[0].tools.bookmark_rows(), [mark]));
+    }
+    for (value, mark) in [("A\nB\nC\nD", 3), ("中\nC\nD", 2)] {
+        app.shortcut(cx, "shift-z");
+        assert_eq!(app.text(cx), value);
+        cx.update(|cx| assert_eq!(app.view.read(cx).tabs[0].tools.bookmark_rows(), [mark]));
+    }
+}

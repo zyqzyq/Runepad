@@ -172,7 +172,7 @@ impl Workspace {
                 // Files use the normal save reservation, IME and tab pipeline.
                 // Closing the tree cannot revoke a dropped file.
                 if !files.is_empty() {
-                    s.open_requested(files, pending, w, cx);
+                    s.open_requested(files, pending.into_iter().collect(), w, cx);
                 }
                 if let Some(batch) = s.tree.batches.iter_mut().find(|b| b.token == token) {
                     batch.ready = Some(roots);
@@ -373,6 +373,14 @@ impl Workspace {
         let Some(i) = self.tree.index(target.root) else {
             return;
         };
+        if storage::path_key(&self.tree.roots[i].path) == storage::path_key(&target.path) {
+            self.warn(
+                self.tr("在文件树中找不到当前文件。", "File not found in the tree.")
+                    .into(),
+                cx,
+            );
+            return;
+        }
         let root = &mut self.tree.roots[i];
         let mut parent = root.path.clone();
         let mut changed = root.collapsed;
@@ -400,7 +408,9 @@ impl Workspace {
                     None
                 })
             });
-            let Some(entry) = item else {
+            // An externally replaced file can now be a directory. Treat it
+            // as a missing leaf, including the one bounded listing retry.
+            let Some(entry) = item.filter(|e| !e.dir || child != target.path) else {
                 // At most one fresh listing for a stale or missing ancestor.
                 if target.retried.insert(parent.clone()) {
                     load = Some(parent);

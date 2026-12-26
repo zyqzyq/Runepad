@@ -115,7 +115,13 @@ fn file_operations_protect_nested_roots_and_refresh_each_occurrence(cx: &mut Tes
     run(&app, cx, |s, w, cx| {
         assert_eq!(s.root_paths(), [root, inner.clone()]);
         assert!(s.layout.recent_folders.is_empty());
-        s.manage_entry(Operation::Rename, parent.clone(), "blocked".into(), w, cx);
+        s.manage_entry(
+            Operation::rename(&parent, true).unwrap(),
+            parent.clone(),
+            "blocked".into(),
+            w,
+            cx,
+        );
     });
     run(&app, cx, |s, _, cx| {
         assert!(parent.is_dir() && inner.is_dir());
@@ -124,7 +130,13 @@ fn file_operations_protect_nested_roots_and_refresh_each_occurrence(cx: &mut Tes
     });
     run(&app, cx, |s, w, cx| {
         assert!(s.tree.roots.iter().all(|r| r.entries.contains_key(&branch)));
-        s.manage_entry(Operation::Rename, branch.clone(), "moved".into(), w, cx);
+        s.manage_entry(
+            Operation::rename(&branch, true).unwrap(),
+            branch.clone(),
+            "moved".into(),
+            w,
+            cx,
+        );
     });
     run(&app, cx, |s, w, cx| {
         assert!(renamed.is_dir() && !branch.exists());
@@ -640,4 +652,34 @@ fn dragging_and_removing_root_rows_keeps_single_header_usable(cx: &mut TestAppCo
     .unwrap();
     app.render(cx);
     run(&app, cx, |s, _, _| assert!(s.tree.roots[0].collapsed));
+}
+
+#[gpui_kit::test]
+fn reveal_rejects_a_directory_replacing_the_active_file(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("n.txt");
+    fs::write(&target, "a").unwrap();
+    let layout = crate::Layout {
+        root: Some(root.clone()),
+        collapsed: false,
+        ..Default::default()
+    };
+    let app = Fixture::restore(cx, layout, crate::storage::read(&target).unwrap().0, None);
+    fs::rename(&target, root.join("old")).unwrap();
+    fs::create_dir(&target).unwrap();
+    run(&app, cx, |s, _, cx| s.refresh_visible(&root, cx));
+    run(&app, cx, |s, _, cx| s.reveal_active(cx));
+    run(&app, cx, |s, _, _| {
+        let tree = &s.tree.roots[0];
+        assert!(s.notice.is_some() && s.tree.reveal.is_none());
+        assert!(tree.requests.is_empty() && !tree.open.contains(&target));
+        assert!(
+            !tree
+                .rows
+                .iter()
+                .any(|r| matches!(r, super::Row::Status(path, _) if path == &target))
+        );
+    });
+    assert_eq!(app.text(cx), "a");
 }

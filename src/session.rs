@@ -695,6 +695,41 @@ mod tests {
     }
 
     #[test]
+    fn v1_draft_remembers_the_source_encoding_until_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let path = dir.path().join("note.txt");
+        // Ambiguous bytes: preserve an explicit Windows-1252 read even
+        // though this is also a valid UTF-8 file.
+        fs::write(&path, "é").unwrap();
+        let (doc, text) = storage::read_as(&path, Some("Windows-1252")).unwrap();
+        assert_eq!(text, "Ã©");
+        let mut old = snap(&text);
+        old.tabs[0].doc = doc;
+        let original = serde_json::to_string(&old).unwrap();
+        assert!(!original.contains("source_encoding"));
+        fs::write(&store.file, &original).unwrap();
+        let mut state = store.load().unwrap();
+        let doc = &mut state.tabs[0].doc;
+        assert_eq!(doc.disk_encoding(), "Windows-1252");
+        doc.set_save_encoding("UTF-16 LE");
+        doc.set_save_encoding("UTF-8");
+        store.commit(1, state).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(PREVIOUS)).unwrap(),
+            original
+        );
+        let state = store.load().unwrap();
+        assert_eq!(state.version, 1);
+        assert_eq!(state.tabs[0].draft.as_deref(), Some(text.as_str()));
+        let mut doc = state.tabs[0].doc.clone();
+        assert_eq!(doc.encoding, "UTF-8");
+        assert_eq!(storage::restore_clean(&doc).unwrap().1, text);
+        doc.set_save_encoding("Windows-1252");
+        assert!(doc.source_encoding.is_none());
+    }
+
+    #[test]
     fn single_root_v1_round_trips_as_ordered_independent_folders() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();

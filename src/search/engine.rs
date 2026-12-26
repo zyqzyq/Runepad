@@ -291,6 +291,7 @@ pub(super) fn run(
         query,
         replacement,
         &mut [(cursor, false)],
+        &mut [],
         op,
         options,
     )
@@ -301,6 +302,7 @@ pub(super) fn run_mapped(
     query: &str,
     replacement: &str,
     selections: &mut [(Range<usize>, bool)],
+    anchors: &mut [(Range<usize>, bool)],
     op: Operation,
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
@@ -407,6 +409,7 @@ pub(super) fn run_mapped(
     };
     let mut selected = Vec::new();
     let mut positions = (op == Operation::ReplaceAll).then(|| Map::new(selections, false));
+    let mut bookmarks = (!anchors.is_empty()).then(|| Map::new(anchors, true));
     let mut output = String::new();
     let mut last = 0;
     let mut total = 0;
@@ -436,6 +439,9 @@ pub(super) fn run_mapped(
                 let start = output.len();
                 expand(&mut output, text, &cap, &template)?;
                 if let Some(map) = &mut positions {
+                    map.track(range.clone(), start..output.len());
+                }
+                if let Some(map) = &mut bookmarks {
                     map.track(range.clone(), start..output.len());
                 }
                 last = range.end;
@@ -475,6 +481,9 @@ pub(super) fn run_mapped(
             append(&mut output, &text[last..])?;
             if let Some(map) = positions {
                 map.finish(selections);
+            }
+            if let Some(map) = bookmarks {
+                map.finish(anchors);
             }
             Some(Outcome::ReplaceAll(output, total))
         }

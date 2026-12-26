@@ -161,20 +161,25 @@ impl Opened {
         Self { path, result }
     }
 
-    fn read(path: PathBuf, pending: Option<&Path>) -> Self {
-        let result = Loaded::from_disk(&path).and_then(|t| t.check_pending(pending));
+    fn read(path: PathBuf, reserved: &[PathBuf]) -> Self {
+        let result = Loaded::from_disk(&path).and_then(|t| {
+            reserved
+                .iter()
+                .try_fold(t, |file, path| file.check_pending(Some(path)))
+        });
         Self::new(path, result)
     }
 
-    fn batch(mut paths: Vec<PathBuf>, pending: Option<&Path>) -> Vec<Self> {
+    fn batch(mut paths: Vec<PathBuf>, reserved: &[PathBuf]) -> Vec<Self> {
         // Only collapse consecutive copies. A,B,A must still open tabs in
         // that order of first appearance and leave A selected.
         paths.dedup();
-        paths.into_iter().map(|p| Self::read(p, pending)).collect()
+        paths.into_iter().map(|p| Self::read(p, reserved)).collect()
     }
 }
 
 enum Batch {
+    CloseOne(Option<usize>),
     Close(VecDeque<usize>),
     Save(VecDeque<(usize, SaveRevision)>),
 }
@@ -215,6 +220,7 @@ impl Batch {
     // asks separately before discarding or writing the current dirty revision.
     fn pop(&mut self) -> Option<(usize, Option<SaveRevision>)> {
         match self {
+            Self::CloseOne(id) => id.take().map(|id| (id, None)),
             Self::Close(ids) => ids.pop_front().map(|id| (id, None)),
             Self::Save(revisions) => revisions.pop_front().map(|(id, rev)| (id, Some(rev))),
         }
@@ -255,7 +261,7 @@ impl Startup {
                     }
                 })
                 .collect::<Vec<_>>();
-            let opened = Opened::batch(paths, None);
+            let opened = Opened::batch(paths, &[]);
             Self {
                 active,
                 restored,
@@ -296,7 +302,7 @@ impl Workspace {
                                 w,
                                 cx,
                             );
-                            if let Some(tab) = this.tabs.last() {
+                            if let Some(tab) = this.tabs.last_mut() {
                                 tab.prune_bookmarks(cx);
                                 if t.pos.is_some()
                                     && let Some(view) = view
@@ -468,7 +474,7 @@ impl Workspace {
         let epoch = self.file_epoch;
         let pending = self.pending_save.clone();
         let requested = path.clone();
-        let work = cx.background_spawn(async move { Opened::read(path, pending.as_deref()) });
+        let work = cx.background_spawn(async move { Opened::read(path, pending.as_slice()) });
         cx.spawn_in(w, async move |weak, cx| {
             let opened = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
@@ -492,7 +498,7 @@ impl Workspace {
     }
 
     pub(super) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
-        self.open_requested(paths, self.pending_save.clone(), w, cx);
+        self.open_requested(paths, Vec::new(), w, cx);
     }
 
     // A mixed drop may have waited for directory classification. Keep the
@@ -500,26 +506,29 @@ impl Workspace {
     pub(super) fn open_requested(
         &mut self,
         paths: Vec<PathBuf>,
-        pending: Option<PathBuf>,
+        mut reserved: Vec<PathBuf>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
         if paths.is_empty() || self.loading {
             return;
         }
+        // Different saves may span classification, reading and deferred
+        // retries. Keep every distinct reservation until the batch settles.
+        if let Some(path) = &self.pending_save
+            && !reserved.contains(path)
+        {
+            reserved.push(path.clone());
+        }
         if self.file_action {
             return self.when_ui_ready(w, cx, move |s, w, cx| {
-                s.open_requested(paths, pending, w, cx)
+                s.open_requested(paths, reserved, w, cx)
             });
         }
         let epoch = self.file_epoch;
-        // A save-and-close could finish during classification or a deferred
-        // retry. Preserve the original reservation across file operations.
-        let pending = pending.or_else(|| self.pending_save.clone());
-        let work =
-            cx.background_spawn(async move { (Opened::batch(paths, pending.as_deref()), pending) });
+        let work = cx.background_spawn(async move { (Opened::batch(paths, &reserved), reserved) });
         cx.spawn_in(w, async move |weak, cx| {
-            let (batch, pending) = work.await;
+            let (batch, reserved) = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if epoch != this.file_epoch
                     || this.file_action
@@ -528,7 +537,7 @@ impl Workspace {
                 {
                     let paths = batch.into_iter().map(|entry| entry.path).collect();
                     return this.when_ui_ready(w, cx, move |s, w, cx| {
-                        s.open_requested(paths, pending, w, cx)
+                        s.open_requested(paths, reserved, w, cx)
                     });
                 }
                 this.accept_files(batch, w, cx);
@@ -1068,6 +1077,10 @@ impl Workspace {
                     Err(error) => this.save_failed(attempt, error, w, cx),
                     Ok((doc, history_error)) => {
                         let batch = attempt.batch;
+                        // A write can start and finish entirely inside an
+                        // unrelated batch read. Do not accept its stale bytes.
+                        this.file_epoch += 1;
+                        let close = close && !(matches!(batch, Some(Batch::Close(_))) && this.tabs[index].tools.pinned);
                         let path = doc.path.clone();
                         let mut settled = this.complete_write(index, doc, baseline, rev, w, cx);
                         this.watch.forget(id);
@@ -1319,8 +1332,12 @@ impl Workspace {
 
     pub(super) fn request_close(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
         if let Some(tab) = self.tabs.get(index) {
-            self.close_many(vec![tab.id], w, cx);
+            self.close_one(tab.id, w, cx);
         }
+    }
+
+    pub(super) fn close_one(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
+        self.run_batch(Batch::CloseOne(Some(id)), w, cx);
     }
 
     pub(super) fn close_many(&mut self, ids: Vec<usize>, w: &mut Window, cx: &mut Cx) {
@@ -1376,11 +1393,14 @@ impl Workspace {
             }
             return;
         }
-        let close = matches!(batch, Batch::Close(_));
+        let close = !matches!(batch, Batch::Save(_));
         while let Some((id, revision)) = batch.pop() {
             let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
                 continue;
             };
+            if matches!(batch, Batch::Close(_)) && self.tabs[index].tools.pinned {
+                continue;
+            }
             if close && !self.tabs[index].dirty {
                 self.tabs[index].protect_missing(cx);
                 if self.tabs[index].dirty {
@@ -1431,7 +1451,11 @@ impl Workspace {
                                 this.save_next(index, false, true, Some(batch), w, cx)
                             }
                             MessageDialogResult::No => {
-                                this.remove(index, w, cx);
+                                if !matches!(batch, Batch::Close(_))
+                                    || !this.tabs[index].tools.pinned
+                                {
+                                    this.remove(index, w, cx);
+                                }
                                 this.run_batch(batch, w, cx);
                             }
                             _ => {}
@@ -1501,7 +1525,7 @@ impl Workspace {
         if let Some(label) = encoding
             && tab.doc.encoding != label
         {
-            tab.doc.encoding = label.into();
+            tab.doc.set_save_encoding(label);
         } else if let Some(label) = eol
             && tab.doc.eol != label
         {

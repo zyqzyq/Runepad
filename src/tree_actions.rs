@@ -5,11 +5,37 @@ use component::{
 };
 use std::{fs, io};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) enum Operation {
     NewFile,
     NewFolder,
-    Rename,
+    Rename(Arc<same_file::Handle>),
+}
+
+impl Operation {
+    // Keep exactly one identity alive for the life of the dialog, not a
+    // handle per entry in the tree. Never open links or special files.
+    pub(super) fn rename(path: &Path, dir: bool) -> io::Result<Self> {
+        let kind = path.symlink_metadata()?.file_type();
+        if !(kind.is_file() || kind.is_dir())
+            || kind.is_dir() != dir
+            || path.canonicalize()? != path
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Source changed or linked",
+            ));
+        }
+        let source = same_file::Handle::from_path(path)?;
+        if source.as_file().metadata()?.file_type() != kind {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Source changed"));
+        }
+        Ok(Self::Rename(Arc::new(source)))
+    }
+
+    fn is_rename(&self) -> bool {
+        matches!(self, Self::Rename(_))
+    }
 }
 
 // A collapsed or offline root can still have a legacy Windows prefix.
@@ -73,7 +99,7 @@ fn apply(
             "Invalid file name",
         ));
     }
-    let parent = if op == Operation::Rename {
+    let parent = if op.is_rename() {
         base.parent()
             .ok_or_else(|| io::Error::other("Invalid parent"))?
     } else {
@@ -103,14 +129,21 @@ fn apply(
         Operation::NewFile => {
             fs::File::create_new(&target)?;
         }
-        Operation::Rename => {
-            let kind = base.symlink_metadata()?.file_type();
-            if (!kind.is_dir() && !kind.is_file()) || base.canonicalize()? != base || reserved(base)
-            {
+        Operation::Rename(source) => {
+            if reserved(base) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Reserved, linked or in use",
                 ));
+            }
+            // A canonical name can refer to an entirely different entry by
+            // the time the user accepts the dialog. Recheck just before I/O.
+            let kind = base.symlink_metadata()?.file_type();
+            if kind != source.as_file().metadata()?.file_type()
+                || base.canonicalize()? != base
+                || same_file::Handle::from_path(base)? != *source
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Source changed"));
             }
             renamore::rename_exclusive(base, &target)?;
         }
@@ -147,7 +180,7 @@ impl Workspace {
         {
             return;
         }
-        let name = if op == Operation::Rename {
+        let name = if op.is_rename() {
             base.file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -165,6 +198,7 @@ impl Workspace {
         let cancel = self.tr("取消", "Cancel");
         let description = menus::display_path(&base);
         w.open_alert_dialog(cx, move |dialog, _, _| {
+            let op = op.clone();
             let field = input.clone();
             let cancel_field = field.clone();
             let weak = owner.clone();
@@ -184,7 +218,9 @@ impl Workspace {
                         return false;
                     }
                     let name = field.read(cx).value().to_string();
-                    let _ = weak.update(cx, |s, cx| s.manage_entry(op, base.clone(), name, w, cx));
+                    let _ = weak.update(cx, |s, cx| {
+                        s.manage_entry(op.clone(), base.clone(), name, w, cx)
+                    });
                     true
                 })
         });
@@ -198,7 +234,7 @@ impl Workspace {
         cx: &mut Cx,
     ) {
         if self.file_action
-            || (op == Operation::Rename && self.tree.adding_folders())
+            || (op.is_rename() && self.tree.adding_folders())
             || self.native_dialog
             || self.composing(cx)
             || self.tabs.iter().any(|t| t.saving)
@@ -228,8 +264,9 @@ impl Workspace {
         self.file_action = true;
         self.file_epoch += 1;
         let store = self.store.clone();
-        let renamed = (op == Operation::Rename).then(|| base.clone());
-        let reload = if op == Operation::Rename {
+        let new_file = matches!(op, Operation::NewFile);
+        let renamed = op.is_rename().then(|| base.clone());
+        let reload = if op.is_rename() {
             base.parent().map(Path::to_owned)
         } else {
             Some(base.clone())
@@ -242,6 +279,17 @@ impl Workspace {
                 match result {
                     Err(e) => {
                         let message = match e.kind() {
+                            io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                                if renamed.is_some() =>
+                            {
+                                if let Some(dir) = &reload {
+                                    s.refresh_visible(dir, cx);
+                                }
+                                s.tr(
+                                    "原文件或目录已变化，已取消重命名。",
+                                    "The original item changed. Rename cancelled.",
+                                )
+                            }
                             io::ErrorKind::AlreadyExists => s.tr(
                                 "名称已存在，未覆盖。",
                                 "Name already exists. Nothing overwritten.",
@@ -261,7 +309,7 @@ impl Workspace {
                         if let Some(dir) = reload {
                             s.refresh_visible(&dir, cx);
                         }
-                        if op == Operation::NewFile {
+                        if new_file {
                             s.open(vec![path], w, cx);
                         }
                     }
@@ -336,7 +384,16 @@ mod tests {
         for name in [crate::local_history::DIR, "legacy-backups", "forward"] {
             let internal = store.data_dir().join(name);
             fs::create_dir_all(&internal).unwrap();
-            assert!(apply(&store, Operation::Rename, &internal, "relocated", &[]).is_err());
+            assert!(
+                apply(
+                    &store,
+                    Operation::rename(&internal, true).unwrap(),
+                    &internal,
+                    "relocated",
+                    &[]
+                )
+                .is_err()
+            );
             assert!(internal.is_dir());
         }
         let dir = apply(&store, Operation::NewFolder, &root, "目录", &[]).unwrap();
@@ -344,19 +401,37 @@ mod tests {
         let new = dir.join("kept.txt");
         fs::write(&new, "kept").unwrap();
         assert!(apply(&store, Operation::NewFile, &dir, "kept.txt", &[]).is_err());
-        assert!(apply(&store, Operation::Rename, &old, "kept.txt", &[]).is_err());
+        assert!(
+            apply(
+                &store,
+                Operation::rename(&old, false).unwrap(),
+                &old,
+                "kept.txt",
+                &[]
+            )
+            .is_err()
+        );
         assert_eq!(fs::read_to_string(&new).unwrap(), "kept");
         assert!(
             apply(
                 &store,
-                Operation::Rename,
+                Operation::rename(&dir, true).unwrap(),
                 &dir,
                 "elsewhere",
                 std::slice::from_ref(&old)
             )
             .is_err()
         );
-        assert!(apply(&store, Operation::Rename, store.data_dir(), "moved", &[]).is_err());
+        assert!(
+            apply(
+                &store,
+                Operation::rename(store.data_dir(), true).unwrap(),
+                store.data_dir(),
+                "moved",
+                &[]
+            )
+            .is_err()
+        );
         assert!(
             apply(
                 &store,
@@ -368,9 +443,15 @@ mod tests {
             .is_err()
         );
         assert!(
-            apply(&store, Operation::Rename, &old, "new.txt", &[])
-                .unwrap()
-                .is_file()
+            apply(
+                &store,
+                Operation::rename(&old, false).unwrap(),
+                &old,
+                "new.txt",
+                &[]
+            )
+            .unwrap()
+            .is_file()
         );
     }
 }
@@ -402,7 +483,13 @@ mod ui_tests {
                     std::slice::from_ref(&root)
                 );
                 s.open(vec![path.clone()], w, cx);
-                s.manage_entry(Operation::Rename, path.clone(), "moved.txt".into(), w, cx);
+                s.manage_entry(
+                    Operation::rename(&path, false).unwrap(),
+                    path.clone(),
+                    "moved.txt".into(),
+                    w,
+                    cx,
+                );
                 assert!(s.file_action);
                 assert!(!s.flush(cx));
             });
@@ -424,5 +511,43 @@ mod ui_tests {
             assert!(s.open_tab(&path).is_none());
             assert_eq!(s.snapshot(cx).layout.recent_folders, [root]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn rename_rejects_replaced_sources_even_of_the_same_type(cx: &mut TestAppContext) {
+        for replace_with_dir in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let source = root.join("a.txt");
+            fs::write(&source, "first").unwrap();
+            let layout = crate::Layout {
+                root: Some(root.clone()),
+                collapsed: false,
+                ..Default::default()
+            };
+            let app = crate::ui_tests::Fixture::restore(
+                cx,
+                layout,
+                crate::Document::default(),
+                Some("x".into()),
+            );
+            let operation = Operation::rename(&source, false).unwrap();
+            fs::rename(&source, root.join("moved.txt")).unwrap();
+            if replace_with_dir {
+                fs::create_dir(&source).unwrap();
+            } else {
+                fs::write(&source, "first").unwrap();
+            }
+            cx.update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.manage_entry(operation, source.clone(), "b.txt".into(), w, cx)
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(source.exists() && !root.join("b.txt").exists());
+            assert_eq!(source.is_dir(), replace_with_dir);
+            cx.update(|cx| assert!(app.view.read(cx).notice.is_some()));
+        }
     }
 }

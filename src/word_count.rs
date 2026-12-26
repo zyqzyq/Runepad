@@ -11,6 +11,10 @@ pub(super) struct Counter {
 }
 
 impl Counter {
+    pub(super) fn previous(&self) -> Option<&Rope> {
+        self.previous.as_ref()
+    }
+
     pub(super) fn record(&mut self, event: &InputEditsEvent, words: Option<usize>) {
         self.pending = None;
         let edits = event.edits();

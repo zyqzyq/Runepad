@@ -70,7 +70,17 @@ impl Op {
         )
     }
 
-    pub(super) fn apply(self, input: &str, args: &[String; 2], indent: usize) -> Result<String> {
+    pub(super) fn filters_lines(self) -> bool {
+        matches!(self, Self::Dedup | Self::Duplicates | Self::RemoveBlank)
+    }
+
+    pub(super) fn apply(
+        self,
+        input: &str,
+        args: &[String; 2],
+        indent: usize,
+        marks: &mut [(usize, usize)],
+    ) -> Result<String> {
         use Op::*;
         if input.len() > LIMIT {
             return Err(Error::Size);
@@ -141,7 +151,7 @@ impl Op {
             }
             FromUnicode => unicode_decode(input)?,
             Rectangle => return Err(Error::Rectangle),
-            _ => lines(self, input, args)?,
+            _ => lines(self, input, args, marks)?,
         };
         if output.len() > LIMIT {
             return Err(Error::Size);
@@ -284,7 +294,7 @@ pub(super) fn sequence(args: &[String; 2], index: usize) -> Result<i64> {
     n.try_into().map_err(|_| Error::Sequence)
 }
 
-fn lines(op: Op, input: &str, args: &[String; 2]) -> Result<String> {
+fn lines(op: Op, input: &str, args: &[String; 2], marks: &mut [(usize, usize)]) -> Result<String> {
     use Op::*;
     let mut rows = input
         .split_terminator('\n')
@@ -293,6 +303,18 @@ fn lines(op: Op, input: &str, args: &[String; 2]) -> Result<String> {
     if rows.len() > 1_000_000 {
         return Err(Error::Lines);
     }
+    // Filtered lines stay in source order. Resolve just the marked rows as
+    // the filter visits them, without building a table for the entire input.
+    let mut pending = marks.iter_mut().peekable();
+    let (mut source, mut target) = (0, 0);
+    let mut retain = |keep: bool| {
+        if let Some(mark) = pending.next_if(|m| m.0 == source) {
+            mark.1 = target;
+        }
+        source += 1;
+        target += usize::from(keep);
+        keep
+    };
     match op {
         Sort => rows.sort_unstable(),
         Descending => rows.sort_unstable_by(|a, b| b.cmp(a)),
@@ -306,12 +328,12 @@ fn lines(op: Op, input: &str, args: &[String; 2]) -> Result<String> {
                         duplicates.insert(line);
                     }
                 }
-                rows.retain(|line| duplicates.remove(line));
+                rows.retain(|line| retain(duplicates.remove(line)));
             } else {
-                rows.retain(|line| seen.insert(*line));
+                rows.retain(|line| retain(seen.insert(*line)));
             }
         }
-        RemoveBlank => rows.retain(|s| !s.trim().is_empty()),
+        RemoveBlank => rows.retain(|s| retain(!s.trim().is_empty())),
         _ => {}
     }
     let mut output = String::new();
@@ -374,7 +396,7 @@ mod tests {
     use Op::*;
 
     fn run(op: Op, source: &str) -> Result<String> {
-        op.apply(source, &Default::default(), 2)
+        op.apply(source, &Default::default(), 2, &mut [])
     }
 
     #[test]
@@ -423,15 +445,20 @@ mod tests {
         assert_eq!(run(RemoveBlank, "a\n \t\n\nb\n").unwrap(), "a\nb\n");
         assert_eq!(run(Trim, " a \n\tb\n").unwrap(), "a\nb\n");
         assert_eq!(
-            Join.apply("a\nb\n", &[", ".into(), "".into()], 2).unwrap(),
+            Join.apply("a\nb\n", &[", ".into(), "".into()], 2, &mut [])
+                .unwrap(),
             "a, b\n"
         );
         assert_eq!(
-            Affix.apply("a\nb", &["<".into(), ">".into()], 2).unwrap(),
+            Affix
+                .apply("a\nb", &["<".into(), ">".into()], 2, &mut [])
+                .unwrap(),
             "<a>\n<b>"
         );
         assert_eq!(
-            Number.apply("a\nb", &["0".into(), "-2".into()], 2).unwrap(),
+            Number
+                .apply("a\nb", &["0".into(), "-2".into()], 2, &mut [])
+                .unwrap(),
             "0\ta\n-2\tb"
         );
         assert_eq!(

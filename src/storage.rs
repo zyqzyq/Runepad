@@ -61,6 +61,10 @@ pub struct Document {
     pub over_open_limit: bool,
     pub path: Option<PathBuf>,
     pub encoding: String,
+    /// Only present while the next save would change the encoding of an
+    /// existing file. The fingerprint still identifies the original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_encoding: Option<String>,
     pub eol: String,
     /// Hash of original bytes (including BOM and line endings), never of edits.
     pub fingerprint: Option<String>,
@@ -73,9 +77,27 @@ impl Default for Document {
             over_open_limit: false,
             path: None,
             encoding: "UTF-8".into(),
+            source_encoding: None,
             eol: "LF".into(),
             fingerprint: None,
         }
+    }
+}
+
+impl Document {
+    pub fn disk_encoding(&self) -> &str {
+        self.source_encoding.as_deref().unwrap_or(&self.encoding)
+    }
+
+    pub fn set_save_encoding(&mut self, label: &str) {
+        if self.path.is_some() && self.fingerprint.is_some() {
+            if self.disk_encoding() == label {
+                self.source_encoding = None;
+            } else if self.source_encoding.is_none() {
+                self.source_encoding = Some(self.encoding.clone());
+            }
+        }
+        self.encoding = label.into();
     }
 }
 
@@ -192,9 +214,9 @@ pub fn restore_clean(old: &Document) -> Result<(Document, String), String> {
         .as_ref()
         .is_some_and(|hash| *hash == fingerprint(&bytes))
     {
-        decode(&path, &bytes, Some(&old.encoding)).or_else(|_| decode(&path, &bytes, None))
+        decode(&path, &bytes, Some(old.disk_encoding())).or_else(|_| decode(&path, &bytes, None))
     } else {
-        decode_changed(&path, &bytes, &old.encoding)
+        decode_changed(&path, &bytes, old.disk_encoding())
     }
 }
 
@@ -234,7 +256,7 @@ pub fn read_changed(old: &Document) -> Result<Option<(Document, String)>, String
     {
         return Ok(None);
     }
-    decode_changed(path, &bytes, &old.encoding).map(Some)
+    decode_changed(path, &bytes, old.disk_encoding()).map(Some)
 }
 
 fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, String), String> {
@@ -251,6 +273,7 @@ fn decode(path: &Path, bytes: &[u8], label: Option<&str>) -> Result<(Document, S
         over_open_limit: false,
         path: Some(path.to_owned()),
         encoding,
+        source_encoding: None,
         eol: paths::detect_line_ending(&text),
         fingerprint: Some(fingerprint(bytes)),
     };
@@ -499,6 +522,7 @@ pub fn write_checked(
         large_on_disk: bytes.len() >= crate::LARGE,
         over_open_limit: bytes.len() as u64 > OPEN_LIMIT,
         path: Some(target.path),
+        source_encoding: None,
         fingerprint: Some(fingerprint(&bytes)),
         ..doc.clone()
     })
@@ -992,6 +1016,28 @@ mod tests {
         assert_eq!(body, "aaa");
         fs::remove_file(&path).unwrap();
         assert!(read_changed(&doc).is_err());
+    }
+
+    #[test]
+    fn conversion_keeps_the_read_encoding_until_bytes_are_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.txt");
+        fs::write(&path, "é").unwrap();
+        let (mut doc, body) = read(&path).unwrap();
+        doc.set_save_encoding("Windows-1252");
+        assert!(save(&doc, &path, "🙂").is_err());
+        assert_eq!(restore_clean(&doc).unwrap().1, body);
+        let written = save(&doc, &path, &body).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0xe9]);
+        assert!(written.source_encoding.is_none());
+        assert_eq!(written.disk_encoding(), "Windows-1252");
+        assert_eq!(restore_clean(&written).unwrap().1, body);
+
+        fs::write(&path, b"a\0").unwrap();
+        let (mut manual, _) = read_as(&path, Some("UTF-16 LE")).unwrap();
+        manual.set_save_encoding("UTF-8");
+        fs::write(&path, b"b\0").unwrap();
+        assert_eq!(read_changed(&manual).unwrap().unwrap().1, "b");
     }
 
     #[test]

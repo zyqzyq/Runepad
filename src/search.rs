@@ -341,23 +341,38 @@ impl Workspace {
         let rope = editor.text().clone();
         let selections = editor.selections();
         let mut mapped = selections.clone();
+        let marks = if op == Operation::ReplaceAll {
+            tab.tools.bookmark_rows()
+        } else {
+            Vec::new()
+        };
         panel.running = Some(query.clone());
         cx.notify();
         let work_query = query.clone();
         let work_replacement = replacement.clone();
         let work = cx.background_spawn(async move {
+            // Map sparse line starts alongside the selection endpoints. Keep
+            // them out of the editor's real selection list and its limits.
+            let mut anchors = marks
+                .iter()
+                .map(|&row| {
+                    let at = rope.line_start_offset(row);
+                    (at..at, false)
+                })
+                .collect::<Vec<_>>();
             let result = engine::run_mapped(
                 &rope.to_string(),
                 &work_query,
                 &work_replacement,
                 &mut mapped,
+                &mut anchors,
                 op,
                 options,
             );
-            (result, mapped)
+            (result, mapped, marks, anchors)
         });
         cx.spawn_in(w, async move |weak, cx| {
-            let (result, mapped) = work.await;
+            let (result, mapped, marks, anchors) = work.await;
             let _ = weak.update_in(cx, |s, w, cx| {
                 let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
@@ -429,7 +444,21 @@ impl Workspace {
                         editor.update(cx, |state, cx| {
                             let offset = state.scroll_offset();
                             let y = state.scroll_y_f64();
+                            let old_len = state.text().len();
                             state.replace_all(text, w, cx);
+                            let rope = state.text();
+                            let rows = marks
+                                .into_iter()
+                                .zip(anchors)
+                                .map(|(row, (range, _))| {
+                                    (row, rope.offset_to_point(range.start.min(rope.len())).row)
+                                })
+                                .collect();
+                            s.tabs[s.layout.active].tools.map_bookmarks(
+                                0..old_len,
+                                rope.len(),
+                                rows,
+                            );
                             state.set_selections(mapped, cx);
                             state.set_scroll_offset(offset, cx);
                             state.set_scroll_y_f64(y, cx);
@@ -454,6 +483,21 @@ impl Workspace {
 
     pub(super) fn search_keys(&self, root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
         let root = keys::actions(root, cx)
+            .capture_action(
+                cx.listener(|s, _: &input::Undo, w, cx| s.bookmark_replay(Some(true), w, cx)),
+            )
+            .capture_action(
+                cx.listener(|s, _: &input::Redo, w, cx| s.bookmark_replay(Some(false), w, cx)),
+            )
+            // With no history to replay Kit bubbles the action and emits no edit.
+            .on_action(cx.listener(|s, _: &input::Undo, w, cx| {
+                s.bookmark_replay(None, w, cx);
+                cx.propagate();
+            }))
+            .on_action(cx.listener(|s, _: &input::Redo, w, cx| {
+                s.bookmark_replay(None, w, cx);
+                cx.propagate();
+            }))
             .capture_action(cx.listener(|s, _: &input::Search, w, cx| {
                 cx.stop_propagation();
                 s.find(false, false, true, w, cx)

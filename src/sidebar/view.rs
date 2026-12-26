@@ -510,10 +510,12 @@ impl Workspace {
                 let path = entry.path.clone();
                 let full = display_path(&path);
                 let is_open = dir && root.open.contains(&path);
-                let selected = selected.is_some_and(|active| {
-                    active == &path
-                        || (cfg!(windows) && storage::path_key(active) == storage::path_key(&path))
-                });
+                let selected = !dir
+                    && selected.is_some_and(|active| {
+                        active == &path
+                            || (cfg!(windows)
+                                && storage::path_key(active) == storage::path_key(&path))
+                    });
                 let glyph = if dir {
                     if is_open { "folder-open" } else { "folder" }
                 } else {
@@ -565,6 +567,44 @@ impl Workspace {
                     .into_any_element()
             }
         }
+    }
+
+    fn prepare_rename(
+        &self,
+        id: u64,
+        path: PathBuf,
+        dir: bool,
+        title: &'static str,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.tree.index(id).is_none() || self.file_action || self.composing(cx) {
+            return;
+        }
+        let epoch = self.file_epoch;
+        let work = cx.background_spawn(async move {
+            let op = Operation::rename(&path, dir);
+            (path, op)
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let (path, op) = work.await;
+            let _ = weak.update_in(cx, |s, w, cx| {
+                if s.tree.index(id).is_none() || s.file_epoch != epoch {
+                    return;
+                }
+                match op {
+                    Ok(op) => s.name_dialog(op, path, title, w, cx),
+                    Err(e) => {
+                        let message = s.tr(
+                            "无法核对原文件或目录，已取消重命名。",
+                            "Cannot verify the original item. Rename cancelled.",
+                        );
+                        s.warn(format!("{message} · {e}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn entry_menu(
@@ -646,21 +686,24 @@ impl Workspace {
                 ));
             }
             menu = menu.separator();
-            for (operation, title) in [
-                (Operation::NewFile, tr("新建文件…", "New File…")),
-                (Operation::NewFolder, tr("新建文件夹…", "New Folder…")),
-                (Operation::Rename, tr("重命名…", "Rename…")),
-            ] {
-                if (operation == Operation::Rename && protected)
-                    || (operation != Operation::Rename && !dir)
-                {
-                    continue;
+            if dir {
+                for (operation, title) in [
+                    (Operation::NewFile, tr("新建文件…", "New File…")),
+                    (Operation::NewFolder, tr("新建文件夹…", "New Folder…")),
+                ] {
+                    let base = path.clone();
+                    menu = menu.item(item(title, &weak, move |s, w, cx| {
+                        if s.tree.index(id).is_some() {
+                            s.name_dialog(operation.clone(), base.clone(), title, w, cx);
+                        }
+                    }));
                 }
+            }
+            if !protected {
                 let base = path.clone();
+                let title = tr("重命名…", "Rename…");
                 menu = menu.item(item(title, &weak, move |s, w, cx| {
-                    if s.tree.index(id).is_some() {
-                        s.name_dialog(operation, base.clone(), title, w, cx);
-                    }
+                    s.prepare_rename(id, base.clone(), dir, title, w, cx);
                 }));
             }
             let copy = display_path(&path);

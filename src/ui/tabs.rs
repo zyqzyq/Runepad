@@ -108,7 +108,7 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |s, _, w, cx| s.close_many(vec![id], w, cx)),
+                cx.listener(move |s, _, w, cx| s.close_one(id, w, cx)),
             )
             .on_drag(DraggedTab(id, name.clone()), |value, _, _, cx| {
                 cx.new(|_| value.clone())
@@ -176,7 +176,7 @@ impl Workspace {
                     .child(icon("x").size(px(13.)))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
-                        s.close_many(vec![id], w, cx)
+                        s.close_one(id, w, cx)
                     })),
             )
             .when(active, |el| {

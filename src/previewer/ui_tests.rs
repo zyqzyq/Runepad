@@ -279,3 +279,83 @@ fn log_wheel_pauses_and_resuming_follows_without_focusing_the_editor(cx: &mut Te
     });
     assert_eq!(app.text(cx), "draft");
 }
+
+#[gpui_kit::test]
+fn disk_comparison_uses_the_read_encoding_before_conversion_is_saved(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("note.txt");
+    fs::write(&file, "é").unwrap();
+    let app = Fixture::with_tab(cx, crate::storage::read(&file).unwrap().0, None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.convert_encoding("Windows-1252", w, cx);
+            s.show_preview(Kind::Disk, w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty);
+        assert_eq!(s.tabs[0].doc.encoding, "Windows-1252");
+        assert_eq!(s.tabs[0].doc.disk_encoding(), "UTF-8");
+        let Some(Content::Diff(diff)) = &s.previewer.content else {
+            panic!("disk comparison missing");
+        };
+        assert_eq!(diff.model.old, "é");
+        assert_eq!(diff.model.new, "é");
+        assert!(diff.model.hunks.is_empty());
+    });
+    assert_eq!(fs::read_to_string(&file).unwrap(), "é");
+}
+
+#[gpui_kit::test]
+fn markdown_limit_tracks_disk_size_in_both_directions_after_save(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("note.md");
+    let paragraph = "note ".repeat(102) + "\n\n";
+    let body = paragraph.repeat(crate::LARGE / 2 / paragraph.len());
+    fs::write(&file, &body).unwrap();
+    let app = Fixture::with_tab(cx, crate::storage::read(&file).unwrap().0, None);
+    for (encoding, over_limit) in [("UTF-16 LE", true), ("UTF-8", false)] {
+        let revision = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.convert_encoding(encoding, w, cx);
+                    if !s.previewer.is_open() {
+                        s.show_preview(Kind::Markdown, w, cx);
+                    }
+                    s.tabs[0].revision
+                })
+            })
+            .unwrap();
+        // Let the pre-save preview cache this revision at the old disk size.
+        app.render(cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let Some(Content::Markdown { limited, .. }) = &s.previewer.content else {
+                    panic!("preview missing before save");
+                };
+                assert_ne!(*limited, over_limit);
+                s.save(0, false, false, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.tabs[0].revision, revision);
+            assert_eq!(s.tabs[0].doc.large_on_disk, over_limit);
+            let Some(Content::Markdown { limited, text, .. }) = &s.previewer.content else {
+                panic!("preview missing after save");
+            };
+            assert_eq!(*limited, over_limit);
+            assert_eq!(text.as_deref(), (!over_limit).then_some(body.as_str()));
+        });
+    }
+}

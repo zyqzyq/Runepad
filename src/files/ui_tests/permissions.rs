@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{path::Path, time::Duration};
 
 pub(super) fn link_destination(root: &Path) {
@@ -9,6 +11,8 @@ pub(super) fn link_destination(root: &Path) {
     #[cfg(windows)]
     assert!(
         std::process::Command::new("powershell.exe")
+            // GUI-subsystem test runners may have no console to inherit.
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .current_dir(root)
             .args([
                 "-NoProfile",

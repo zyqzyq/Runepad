@@ -37,7 +37,7 @@ fn profile_tab_workloads(cx: &mut TestAppContext) {
     let mut full_frames = vec![];
     for run in 0..7 {
         let t = Instant::now();
-        let batch = super::Opened::batch(paths.clone(), None);
+        let batch = super::Opened::batch(paths.clone(), &[]);
         disk.push(t.elapsed().as_secs_f64() * 1000.);
         cx.update_window(app.window.into(), |_, w, cx| {
             app.view.update(cx, |s, cx| {
@@ -1036,7 +1036,7 @@ fn save_race_drop_keeps_reservation_across_tree_operation_retries(cx: &mut TestA
                 s.file_action = already_busy;
                 s.open_requested(
                     vec![reserved.clone(), other.clone()],
-                    Some(reserved.clone()),
+                    vec![reserved.clone()],
                     w,
                     cx,
                 );
@@ -1428,4 +1428,89 @@ fn oversize_save_watch_draft_restart_and_external_edit(cx: &mut TestAppContext) 
     assert_eq!(fs::read(&path).unwrap(), b"external");
     assert!(restored.text(cx).strip_prefix("xyz") == Some(body.as_str()));
     cx.update(|cx| assert!(restored.view.read(cx).tabs[0].dirty));
+}
+
+#[gpui_kit::test]
+fn save_race_mixed_drop_checks_both_classification_and_read_reservations(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let first = root.join("A.txt");
+    let second = root.join("B.txt");
+    fs::write(&first, "now saved").unwrap();
+    fs::write(&second, "previous B").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            // The drop saw A before classification. B is reserved when the read
+            // is scheduled, and its reservation is gone before UI delivery.
+            s.pending_save = Some(second.clone());
+            s.open_requested(vec![first.clone(), second], vec![first], w, cx);
+            s.pending_save = None;
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "draft");
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 1));
+}
+
+#[gpui_kit::test]
+fn batch_close_respects_pins_added_while_saving(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("note.txt");
+    let first = home.path().join("first.txt");
+    fs::write(&file, "b").unwrap();
+    fs::write(&first, "before").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&first).unwrap().0, Some("saved".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let (doc, text) = storage::read(&file).unwrap();
+            s.append(doc, text, false, None, w, cx);
+            let id = s.tabs[1].id;
+            // Resume after answering Yes for the first tab, then pin the second.
+            let batch = super::Batch::Close(vec![id].into());
+            s.save_next(0, false, true, Some(batch), w, cx);
+            assert!(s.tabs[0].saving);
+            s.pin(id, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&first).unwrap(), b"saved");
+    assert_eq!(app.text(cx), "b");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.tabs.len(), 1);
+            assert!(s.tabs[0].tools.pinned);
+            s.request_close(0, w, cx);
+            assert!(s.open_tab(&file).is_none());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn batch_close_keeps_the_saving_tab_if_it_becomes_pinned(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let first = home.path().join("first.txt");
+    fs::write(&first, "before").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&first).unwrap().0, Some("saved".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.new_tab(w, cx);
+            let rest = super::Batch::Close([s.tabs[1].id].into());
+            s.save_next(0, false, true, Some(rest), w, cx);
+            assert!(s.tabs[0].saving);
+            s.pin(s.tabs[0].id, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&first).unwrap(), b"saved");
+    assert_eq!(app.text(cx), "saved");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.tabs[0].tools.pinned && !s.tabs[0].dirty);
+    });
 }

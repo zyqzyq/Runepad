@@ -481,10 +481,15 @@ impl Workspace {
             self.previewer.task = None;
             return;
         }
-        if source
-            .as_ref()
-            .is_some_and(|s| s.id == tab.id && s.revision == tab.revision && s.path == tab.doc.path)
-            || tab.editor.read(cx).is_composing()
+        // Saving a new encoding or EOL format can cross the on-disk limit
+        // without changing the path, buffer or revision.
+        let editor = tab.editor.read(cx);
+        let over_limit = tab.doc.large_on_disk || editor.text().len() >= LARGE;
+        if editor.is_composing()
+            || (*limited == over_limit
+                && source.as_ref().is_some_and(|s| {
+                    s.id == tab.id && s.revision == tab.revision && s.path == tab.doc.path
+                }))
         {
             return;
         }
@@ -493,13 +498,13 @@ impl Workspace {
             *text = None;
         }
         *source = Some(key.clone());
-        let rope = tab.editor.read(cx).text().clone();
-        *limited = tab.doc.large_on_disk || rope.len() >= LARGE;
+        *limited = over_limit;
         if *limited {
             *text = None;
             self.previewer.task = None;
             return;
         }
+        let rope = editor.text().clone();
         let serial = self.previewer.serial;
         let wait = cx.background_executor().timer(Duration::from_millis(160));
         self.previewer.task = Some(cx.spawn(async move |weak, cx| {
@@ -509,7 +514,11 @@ impl Workspace {
                 if s.previewer.serial != serial || key.find(&s.tabs).is_none() {
                     return;
                 }
-                if let Some(Content::Markdown { source, text, .. }) = &mut s.previewer.content
+                if let Some(Content::Markdown {
+                    source,
+                    text,
+                    limited: false,
+                }) = &mut s.previewer.content
                     && source.as_ref() == Some(&key)
                 {
                     *text = Some(next.into());

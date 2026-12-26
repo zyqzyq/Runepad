@@ -17,6 +17,8 @@ pub(super) struct Stamp {
     modified: Option<SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(windows)]
+    identity: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +45,7 @@ impl Page {
         if self.stamp.len <= previous.stamp.len {
             return None;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.stamp.identity != previous.stamp.identity {
             return None;
         }
@@ -66,11 +68,16 @@ impl Page {
     }
 }
 
-fn stamp(meta: &fs::Metadata) -> io::Result<Stamp> {
+fn regular(meta: fs::Metadata) -> io::Result<fs::Metadata> {
     if !meta.is_file() {
         return Err(io::Error::other("仅支持普通文件 / Expected a regular file"));
     }
-    Ok(Stamp {
+    Ok(meta)
+}
+
+#[cfg(not(windows))]
+fn stamp(meta: &fs::Metadata) -> Stamp {
+    Stamp {
         len: meta.len(),
         modified: meta.modified().ok(),
         #[cfg(unix)]
@@ -78,6 +85,22 @@ fn stamp(meta: &fs::Metadata) -> io::Result<Stamp> {
             use std::os::unix::fs::MetadataExt;
             (meta.dev(), meta.ino())
         },
+    }
+}
+
+#[cfg(windows)]
+fn stamp(handle: &same_file::Handle) -> io::Result<Stamp> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // A rotated log can have the same length and timestamp. Cache a hint
+    // from the volume and file index without keeping the old file open.
+    let meta = regular(handle.as_file().metadata()?)?;
+    let mut hasher = DefaultHasher::new();
+    handle.hash(&mut hasher);
+    Ok(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        identity: hasher.finish(),
     })
 }
 
@@ -98,35 +121,64 @@ pub(super) fn read(
     location: Location,
     previous: Option<Stamp>,
 ) -> io::Result<Option<Page>> {
-    let meta = stamp(&fs::symlink_metadata(path)?)?;
-    if Some(meta) == previous && meta.modified.is_some() {
-        return Ok(None);
-    }
-    let mut file = File::open(path)?;
-    let stamp = stamp(&file.metadata()?)?;
-    let nominal = match location {
+    #[cfg(not(windows))]
+    let (mut file, stamp) = {
+        let initial = stamp(&regular(fs::symlink_metadata(path)?)?);
+        if Some(initial) == previous && initial.modified.is_some() {
+            return Ok(None);
+        }
+        let file = File::open(path)?;
+        let stamp = stamp(&regular(file.metadata()?)?);
+        (file, stamp)
+    };
+    #[cfg(windows)]
+    let handle = {
+        regular(fs::symlink_metadata(path)?)?;
+        same_file::Handle::from_file(File::open(path)?)?
+    };
+    #[cfg(windows)]
+    let (mut file, stamp) = {
+        let stamp = stamp(&handle)?;
+        if Some(stamp) == previous && stamp.modified.is_some() {
+            return Ok(None);
+        }
+        (handle.as_file(), stamp)
+    };
+    let mut nominal = match location {
         Location::Offset(offset) => offset.min(stamp.len.saturating_sub(1)) / BLOCK * BLOCK,
         Location::End => stamp.len.saturating_sub(BLOCK),
     };
-    let base = nominal.saturating_sub(1);
-    file.seek(SeekFrom::Start(base))?;
-    let limit = (nominal - base + BLOCK + 4).min(stamp.len - base);
-    let mut bytes = Vec::with_capacity(limit as usize);
-    file.take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != limit {
-        return Err(io::Error::other(
-            "读取时文件发生变化 / File changed during read",
-        ));
-    }
-    let start = if nominal == 0 {
-        0
-    } else {
-        boundary(&bytes, (nominal - base) as usize)
+    let mut bytes = Vec::new();
+    let (base, start) = loop {
+        let base = nominal.saturating_sub(1);
+        file.seek(SeekFrom::Start(base))?;
+        let limit = (nominal - base + BLOCK + 4).min(stamp.len - base);
+        bytes.clear();
+        bytes.reserve(limit as usize);
+        file.by_ref().take(limit).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != limit {
+            return Err(io::Error::other(
+                "读取时文件发生变化 / File changed during read",
+            ));
+        }
+        let start = if nominal == 0 {
+            0
+        } else {
+            boundary(&bytes, (nominal - base) as usize)
+        };
+        if start.saturating_sub((nominal - base) as usize) > 3 {
+            return Err(io::Error::other("仅支持 UTF-8 文本 / Expected UTF-8 text"));
+        }
+        // A direct seek can land inside the last UTF-8 scalar or CRLF.
+        // In that case the preceding block already owns the entire tail.
+        if nominal >= BLOCK && start == bytes.len() {
+            nominal -= BLOCK;
+            continue;
+        }
+        break (base, start);
     };
     let end = boundary(&bytes, ((nominal - base + BLOCK) as usize).min(bytes.len()));
-    if start.saturating_sub((nominal - base) as usize) > 3
-        || end.saturating_sub(start) > BLOCK as usize + 3
-    {
+    if end.saturating_sub(start) > BLOCK as usize + 3 {
         return Err(io::Error::other("仅支持 UTF-8 文本 / Expected UTF-8 text"));
     }
     let raw = &bytes[start..end];
@@ -257,5 +309,66 @@ mod tests {
         assert_eq!(p.text.len(), BLOCK as usize);
         assert!(read(&path, Location::Offset(0), None).is_err());
         assert!(read(home.path(), Location::End, None).is_err());
+    }
+
+    #[test]
+    fn last_page_matches_sequential_navigation_across_split_endings() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("log.txt");
+        for suffix in ["\r\n", "中", "🙂"] {
+            for before in 1..suffix.len() {
+                let contents = "a".repeat(2 * BLOCK as usize - before) + suffix;
+                fs::write(&file, &contents).unwrap();
+                let last = contents.len() as u64 - 1;
+                let page = read(&file, Location::Offset(last), None).unwrap().unwrap();
+                assert_eq!(page.nominal, BLOCK);
+                assert_eq!(page.previous(), 0);
+                assert_eq!(page.end, last + 1);
+                assert_eq!(page.text, &contents[BLOCK as usize..]);
+
+                // A real byte following the split still owns a separate page.
+                fs::write(&file, contents + "x").unwrap();
+                let next = read(&file, Location::Offset(last + 1), None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(next.nominal, 2 * BLOCK);
+                assert_eq!(next.text, "x");
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn follow_detects_rotation_with_preserved_length_and_timestamp() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("log.txt");
+        fs::write(&file, "old\n").unwrap();
+        let previous = read(&file, Location::End, None).unwrap().unwrap();
+        fs::rename(&file, home.path().join("log.old")).unwrap();
+        fs::write(&file, "new\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(previous.stamp.modified.unwrap())
+            .unwrap();
+        let page = read(&file, Location::End, Some(previous.stamp))
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.stamp.modified, previous.stamp.modified);
+        assert_eq!(page.text, "new\n");
+        assert!(
+            read(&file, Location::End, Some(page.stamp))
+                .unwrap()
+                .is_none()
+        );
+
+        // A larger replacement starting with identical text isn't an append.
+        fs::rename(&file, home.path().join("log.older")).unwrap();
+        fs::write(&file, "new\nmore\n").unwrap();
+        let rotated = read(&file, Location::End, Some(page.stamp))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.additions(&page), None);
     }
 }
