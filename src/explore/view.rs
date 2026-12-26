@@ -95,6 +95,33 @@ fn excerpt(row: &engine::Hit, p: Palette) -> StyledText {
 }
 
 impl Workspace {
+    fn file_result_with_remove(
+        &self,
+        item: impl IntoElement + Styled,
+        index: usize,
+        source: Arc<engine::Source>,
+        cx: &mut Cx,
+    ) -> AnyElement {
+        let hint = self.tr("从结果中移除此文件", "Remove file from results");
+        h_flex()
+            .w_full()
+            .child(item.flex_1().min_w_0())
+            .child(
+                Button::new(("exclude-file", index))
+                    .small()
+                    .compact()
+                    .ghost()
+                    .icon(ui::icon("x"))
+                    .accessibility_label(format!("{hint} · {}", source.title))
+                    .tooltip(hint)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.exclude_file(index, &source, w, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn result_row(&self, index: usize, p: Palette, cx: &mut Cx) -> Option<AnyElement> {
         let panel = self.explore.panel.as_ref()?;
         let selected = index == panel.selected;
@@ -105,21 +132,49 @@ impl Workspace {
         });
         let item = *panel.rows.get(index)?;
         let hit_index = match item {
-            ResultRow::Folder(group_index) => {
-                let group = panel.report.groups.get(group_index)?;
-                let expanded = !panel.collapsed.contains(&group_index);
-                let mut count = group.matches.to_string();
-                if group.skipped > 0 {
-                    count.push_str(&format!(
-                        " · {} {}",
-                        group.skipped,
-                        self.tr("项跳过", "skipped")
-                    ));
-                }
-                let hint = menus::display_path(&group.root);
+            ResultRow::Folder(_) | ResultRow::File { .. } => {
+                let (id, label, hint, count, expanded) = match item {
+                    ResultRow::Folder(i) => {
+                        let group = panel.report.groups.get(i)?;
+                        let mut count = group.matches.to_string();
+                        if group.skipped > 0 {
+                            count.push_str(&format!(
+                                " · {} {}",
+                                group.skipped,
+                                self.tr("项跳过", "skipped")
+                            ));
+                        }
+                        (
+                            ("explore-root", i),
+                            group.label.clone(),
+                            menus::display_path(&group.root),
+                            count,
+                            !panel.collapsed.contains(&i),
+                        )
+                    }
+                    ResultRow::File { first, matches } => {
+                        let source = panel.source_at(index)?;
+                        let label = panel
+                            .report
+                            .groups
+                            .get(panel.report.groups.partition_point(|g| g.rows.end <= first))
+                            .and_then(|g| source.path.as_deref()?.strip_prefix(&g.root).ok())
+                            .map(menus::display_path)
+                            .unwrap_or_else(|| source.title.clone());
+                        (
+                            ("explore-file", first),
+                            label,
+                            source.title.clone(),
+                            matches.to_string(),
+                            !panel.folded_files.contains(&first),
+                        )
+                    }
+                    ResultRow::Hit(_) => return None,
+                };
                 let request = panel.cancelled.clone();
+                let shown = panel.source_at(index).cloned();
                 let row = h_flex()
-                    .id(("explore-root", group_index))
+                    .id(id)
                     .test_support()
                     .role(Role::ListBoxOption)
                     .aria_label(format!("{hint} · {count}"))
@@ -145,16 +200,25 @@ impl Workspace {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(group.label.clone()),
+                            .child(label),
                     )
                     .child(div().text_size(px(12.)).text_color(p.sub).child(count))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.explore.panel.as_ref().is_some_and(|p| {
-                            Arc::ptr_eq(&p.cancelled, &request) && p.rows.get(index) == Some(&item)
+                            Arc::ptr_eq(&p.cancelled, &request)
+                                && p.rows.get(index) == Some(&item)
+                                && shown.as_ref().is_none_or(|source| {
+                                    p.source_at(index).is_some_and(|h| Arc::ptr_eq(h, source))
+                                })
                         }) {
                             s.choose_result(index, w, cx);
                         }
                     }));
+                if panel.job.is_none()
+                    && let Some(source) = panel.source_at(index)
+                {
+                    return Some(self.file_result_with_remove(row, index, source.clone(), cx));
+                }
                 return Some(row.into_any_element());
             }
             ResultRow::Hit(hit_index) => hit_index,
@@ -163,6 +227,12 @@ impl Workspace {
         let path = row.source.title.clone();
         let first =
             hit_index == 0 || !Arc::ptr_eq(&row.source, &panel.report.rows[hit_index - 1].source);
+        let single = first
+            && panel
+                .report
+                .rows
+                .get(hit_index + 1)
+                .is_none_or(|next| !Arc::ptr_eq(&row.source, &next.source));
         let file_label = if row.number == 0 {
             path.clone()
         } else {
@@ -238,6 +308,10 @@ impl Workspace {
                     s.choose_result(index, w, cx);
                 }
             }));
+        if single && panel.location.is_none() && panel.scope != Scope::Lines && panel.job.is_none()
+        {
+            return Some(self.file_result_with_remove(item, index, row.source.clone(), cx));
+        }
         Some(item.into_any_element())
     }
 
@@ -346,7 +420,7 @@ impl Workspace {
         };
         let summary = if panel.rows.is_empty() {
             self.tr("Esc 关闭", "Esc to close").to_owned()
-        } else if report.limited {
+        } else if report.limited && panel.note.is_none() {
             format!("{} · {}", self.tr("部分结果", "Partial"), report.matches)
         } else {
             note.clone()
@@ -396,6 +470,29 @@ impl Workspace {
             })
             .when(choices, |row| row.child(self.tr("选择文件", "Select file")))
             .child(div().flex_1())
+            .when(!choices && self.explore.saved.is_some(), |row| {
+                row.child(
+                    tool(
+                        "explore-return",
+                        "rotate-ccw",
+                        self.tr("返回上次结果", "Return to previous results"),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.recall_explore(w, cx))),
+                )
+            })
+            .when(
+                !choices && (!options.query.is_empty() || self.explore.saved.is_some()),
+                |row| {
+                    row.child(
+                        tool(
+                            "explore-clear",
+                            "trash",
+                            self.tr("清空查找结果并关闭", "Clear search results and close"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.forget_explore(w, cx))),
+                    )
+                },
+            )
             .child(
                 tool("explore-close", "x", self.tr("关闭", "Close"))
                     .on_click(cx.listener(|s, _, w, cx| s.dismiss_explore(w, cx))),
@@ -644,6 +741,26 @@ impl Workspace {
                             .text_color(p.sub)
                             .child(summary),
                     )
+                    .when(!choices && !lines && report.matches > 0, |row| {
+                        row.child(
+                            tool(
+                                "explore-prev",
+                                "chevron-up",
+                                self.tr("上一处结果 (Shift+F4)", "Previous result (Shift+F4)"),
+                            )
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.step_explore_match(false, w, cx)),
+                            ),
+                        )
+                        .child(
+                            tool(
+                                "explore-next",
+                                "chevron-down",
+                                self.tr("下一处结果 (F4)", "Next result (F4)"),
+                            )
+                            .on_click(cx.listener(|s, _, w, cx| s.step_explore_match(true, w, cx))),
+                        )
+                    })
                     .when(!choices && !names && report.matches > 0, |row| {
                         row.child(
                             Button::new("copy-matches")

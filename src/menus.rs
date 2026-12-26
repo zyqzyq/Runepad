@@ -44,7 +44,16 @@ pub(super) fn native(layout: &Layout, cx: &App) {
         Menu::new(tr("文件", "File")).items([
             M::action(tr("新建", "New"), New),
             M::action(tr("打开…", "Open…"), Open),
-            M::action(tr("切换标签…", "Switch Tab…"), SwitchTab),
+            M::action(
+                tr("快速打开与切换标签…", "Quick Open and Switch Tab…"),
+                SwitchTab,
+            ),
+            M::action(tr("命令面板…", "Command Palette…"), RunTool),
+            M::action(
+                tr("新建同语言文档", "New with Same Language"),
+                NewSameLanguage,
+            ),
+            M::action(tr("处理磁盘冲突…", "Review Disk Conflict…"), ReviewConflict),
             M::submenu(Menu::new(tr("最近打开", "Open Recent")).items(recent)),
             M::action(tr("打开文件夹…", "Open Folder…"), Folder),
             M::action(tr("添加文件夹…", "Add Folder…"), AddFolder),
@@ -67,6 +76,20 @@ pub(super) fn native(layout: &Layout, cx: &App) {
             M::separator(),
             M::action(tr("查找", "Find"), input::Search),
             M::action(tr("跨文件查找…", "Find in Files…"), CrossSearch),
+            M::action(
+                tr("返回搜索结果", "Return to Search Results"),
+                RecallResults,
+            ),
+            M::action(tr("下一处跨文件结果", "Next Search Result"), NextResult),
+            M::action(
+                tr("上一处跨文件结果", "Previous Search Result"),
+                PreviousResult,
+            ),
+            M::action(tr("下一处未保存改动", "Next Unsaved Change"), NextChange),
+            M::action(
+                tr("上一处未保存改动", "Previous Unsaved Change"),
+                PreviousChange,
+            ),
             M::action(tr("替换", "Replace"), input::Replace),
             M::action(tr("查找下一个", "Find Next"), FindNext),
             M::action(tr("查找上一个", "Find Previous"), FindPrevious),
@@ -171,6 +194,7 @@ impl Workspace {
             let m = m.action_context(editor.focus_handle(cx));
             match panel {
                 Panel::File => {
+                    let has_conflict = weak.read_with(cx, |s, _| s.has_conflict()).unwrap_or(false);
                     let recents = layout.recent.clone();
                     let folders = layout.recent_folders.clone();
                     let folder_owner = weak.clone();
@@ -178,8 +202,24 @@ impl Workspace {
                     let clear = tr("清空记录", "Clear Recent");
                     let owner = weak.clone();
                     m.menu(tr("新建", "New"), Box::new(New))
+                        .when(has_conflict, |m| {
+                            m.item(item(
+                                tr("处理磁盘冲突…", "Review Disk Conflict…"),
+                                &weak,
+                                |s, _, cx| s.review_conflict(cx),
+                            ))
+                        })
+                        .item(item(
+                            tr("新建同语言文档", "New with Same Language"),
+                            &weak,
+                            |s, w, cx| s.new_same_language(w, cx),
+                        ))
                         .menu(tr("打开文件…", "Open…"), Box::new(Open))
-                        .menu(tr("切换标签…", "Switch Tab…"), Box::new(SwitchTab))
+                        .menu(
+                            tr("快速打开与切换标签…", "Quick Open and Switch Tab…"),
+                            Box::new(SwitchTab),
+                        )
+                        .menu(tr("命令面板…", "Command Palette…"), Box::new(RunTool))
                         .submenu(
                             tr("最近打开", "Open Recent"),
                             w,
@@ -296,6 +336,26 @@ impl Workspace {
                     .menu(tr("查找下一个", "Find Next"), Box::new(FindNext))
                     .menu(tr("查找上一个", "Find Previous"), Box::new(FindPrevious))
                     .menu(tr("跨文件查找…", "Find in Files…"), Box::new(CrossSearch))
+                    .menu(
+                        tr("返回搜索结果", "Return to Search Results"),
+                        Box::new(RecallResults),
+                    )
+                    .menu(
+                        tr("下一处跨文件结果", "Next Search Result"),
+                        Box::new(NextResult),
+                    )
+                    .menu(
+                        tr("上一处跨文件结果", "Previous Search Result"),
+                        Box::new(PreviousResult),
+                    )
+                    .menu(
+                        tr("下一处未保存改动", "Next Unsaved Change"),
+                        Box::new(NextChange),
+                    )
+                    .menu(
+                        tr("上一处未保存改动", "Previous Unsaved Change"),
+                        Box::new(PreviousChange),
+                    )
                     .item(item(
                         tr("查找所有已打开文档…", "Find in Open Documents…"),
                         &weak,

@@ -29,6 +29,9 @@ gpui_kit::actions!(
         Close,
         NextTab,
         SwitchTab,
+        RunTool,
+        NewSameLanguage,
+        ReviewConflict,
         FocusMode,
         PrevTab,
         Sidebar,
@@ -43,6 +46,11 @@ gpui_kit::actions!(
         Preferences,
         ClearRecent,
         CrossSearch,
+        RecallResults,
+        NextResult,
+        PreviousResult,
+        NextChange,
+        PreviousChange,
         ReopenClosed,
         MarkLine,
         NextMark,
@@ -73,11 +81,18 @@ pub(super) fn bind(cx: &mut App) {
     cx.bind_keys([
         primary!("n", &New),
         primary!("p", &SwitchTab),
+        primary!("shift-p", &RunTool),
         KeyBinding::new("f11", FocusMode, scope),
         primary!("o", &Open),
         primary!("shift-o", &Folder),
         primary!("shift-e", &RevealFile),
         primary!("shift-f", &CrossSearch),
+        KeyBinding::new("f4", NextResult, scope),
+        KeyBinding::new("shift-f4", PreviousResult, scope),
+        KeyBinding::new("f7", NextChange, scope),
+        KeyBinding::new("shift-f7", PreviousChange, scope),
+        KeyBinding::new("f4", NextResult, Some("RunepadExplore")),
+        KeyBinding::new("shift-f4", PreviousResult, Some("RunepadExplore")),
         primary!("shift-t", &ReopenClosed),
         primary!("f2", &MarkLine),
         KeyBinding::new("f2", NextMark, scope),
@@ -280,7 +295,7 @@ impl Workspace {
 
     // This is a transient presentation state. Never persist hidden panels
     // or rewrite the user's wrapping and gutter preferences.
-    fn toggle_focus_mode(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn toggle_focus_mode(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.native_dialog || self.composing(cx) {
             return;
         }
@@ -932,6 +947,7 @@ impl Render for Workspace {
         let p = Palette::new(cx);
         let viewport = w.viewport_size();
         self.preview_edited(cx);
+        self.refresh_changes(cx);
         let (explorer, preview_width) = self.pane_widths(viewport);
         let width = (viewport.width - explorer - preview_width).max(px(1.));
         let root = v_flex()
@@ -1008,6 +1024,8 @@ impl Render for Workspace {
             .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
                 el.child(self.search_bar(panel, width, cx))
             })
+            .children(self.conflict_banner(width, p, cx))
+            .children(self.change_details(cx))
             .when_some(
                 self.checkpoint_error
                     .clone()
@@ -1055,6 +1073,7 @@ impl Render for Workspace {
                         el.mx(((width - px(880.)) * 0.5).max(px(0.)))
                     })
                     .child(editor)
+                    .children(self.change_rail(cx))
                     .when(self.layout.whitespace, |el| {
                         el.child(desk::line_ends(tab.editor.clone(), p.sub))
                     })
@@ -1103,6 +1122,14 @@ impl Render for Workspace {
                 "Runepad"
             })
             .when(browser_focus, |root| search::guard_preedit(root, cx))
+            .when(self.navigator.is_none(), |root| {
+                root.on_action(cx.listener(|s, _: &NextResult, w, cx| {
+                    s.step_explore_match(true, w, cx);
+                }))
+                .on_action(cx.listener(|s, _: &PreviousResult, w, cx| {
+                    s.step_explore_match(false, w, cx);
+                }))
+            })
             .when(
                 !tab.placeholder()
                     && self.navigator.is_none()
@@ -1126,6 +1153,11 @@ impl Render for Workspace {
                     .on_action(cx.listener(|s, _: &CrossSearch, w, cx| {
                         s.show_explore(explore::Scope::Folders, w, cx)
                     }))
+                    .on_action(cx.listener(|s, _: &RecallResults, w, cx| s.recall_explore(w, cx)))
+                    .on_action(cx.listener(|s, _: &NextChange, w, cx| s.step_change(true, w, cx)))
+                    .on_action(
+                        cx.listener(|s, _: &PreviousChange, w, cx| s.step_change(false, w, cx)),
+                    )
                     .on_action(cx.listener(|s, _: &ReopenClosed, w, cx| s.reopen_closed(w, cx)))
                     .on_action(cx.listener(|s, _: &MarkLine, _, cx| s.toggle_bookmark(cx)))
                     .on_action(cx.listener(|s, _: &NextMark, w, cx| s.go_bookmark(true, w, cx)))
@@ -1133,6 +1165,11 @@ impl Render for Workspace {
                         cx.listener(|s, _: &PreviousMark, w, cx| s.go_bookmark(false, w, cx)),
                     )
                     .on_action(cx.listener(|s, _: &SwitchTab, w, cx| s.show_navigator(w, cx)))
+                    .on_action(cx.listener(|s, _: &RunTool, w, cx| s.show_tools(w, cx)))
+                    .on_action(
+                        cx.listener(|s, _: &NewSameLanguage, w, cx| s.new_same_language(w, cx)),
+                    )
+                    .on_action(cx.listener(|s, _: &ReviewConflict, _, cx| s.review_conflict(cx)))
                     .on_action(cx.listener(|s, _: &FocusMode, w, cx| s.toggle_focus_mode(w, cx)))
                     .on_action(cx.listener(|s, _: &Preferences, w, cx| s.settings_dialog(w, cx)))
                     .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))

@@ -35,12 +35,25 @@ const GROUPS: &[Group] = {
                 (Sort, ("升序排列", "Sort Ascending")),
                 (Descending, ("降序排列", "Sort Descending")),
                 (Natural, ("自然排序", "Natural Sort")),
+                (Reverse, ("反转行顺序", "Reverse Lines")),
                 (Dedup, ("去重并保持顺序", "Remove Duplicates in Place")),
                 (
                     Duplicates,
                     ("仅保留重复项（各一行）", "Keep Duplicates Once"),
                 ),
                 (RemoveBlank, ("删除空白行", "Remove Blank Lines")),
+                (
+                    CollapseBlank,
+                    ("合并连续空白行", "Collapse Repeated Blank Lines"),
+                ),
+                (
+                    IndentTabs,
+                    ("行首缩进转为制表符", "Convert Indentation to Tabs"),
+                ),
+                (
+                    IndentSpaces,
+                    ("行首缩进转为空格", "Convert Indentation to Spaces"),
+                ),
                 (Trim, ("清除行首尾空白", "Trim Both Ends")),
                 (TrimEnd, ("清除行尾空白", "Trim Trailing Whitespace")),
                 (Affix, ("添加前后缀…", "Add Prefix and Suffix…")),
@@ -72,6 +85,12 @@ const GROUPS: &[Group] = {
         ),
     ]
 };
+
+pub(super) fn tool_labels() -> impl Iterator<Item = Label> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, items)| items.iter().map(|(_, label)| *label))
+}
 
 pub(super) fn menu(
     mut menu: PopupMenu,
@@ -209,6 +228,17 @@ impl Request {
 }
 
 impl Workspace {
+    pub(super) fn invoke_tool(&mut self, key: &str, w: &mut Window, cx: &mut Cx) {
+        if let Some(&(op, (zh, en))) = GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .find(|(_, (_, name))| *name == key)
+            && let Some(t) = self.tabs.get(self.layout.active)
+        {
+            self.transform((t.id, t.revision), op, self.tr(zh, en), w, cx);
+        }
+    }
+
     fn transform(
         &mut self,
         target: (usize, u64),

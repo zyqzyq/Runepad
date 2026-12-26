@@ -16,6 +16,10 @@ pub(super) enum Op {
     Sort,
     Descending,
     Natural,
+    Reverse,
+    CollapseBlank,
+    IndentTabs,
+    IndentSpaces,
     Dedup,
     Duplicates,
     RemoveBlank,
@@ -59,6 +63,10 @@ impl Op {
             Self::Sort
                 | Self::Descending
                 | Self::Natural
+                | Self::Reverse
+                | Self::CollapseBlank
+                | Self::IndentTabs
+                | Self::IndentSpaces
                 | Self::Dedup
                 | Self::Duplicates
                 | Self::RemoveBlank
@@ -71,7 +79,14 @@ impl Op {
     }
 
     pub(super) fn filters_lines(self) -> bool {
-        matches!(self, Self::Dedup | Self::Duplicates | Self::RemoveBlank)
+        matches!(
+            self,
+            Self::Dedup
+                | Self::Duplicates
+                | Self::RemoveBlank
+                | Self::CollapseBlank
+                | Self::Reverse
+        )
     }
 
     pub(super) fn apply(
@@ -151,7 +166,7 @@ impl Op {
             }
             FromUnicode => unicode_decode(input)?,
             Rectangle => return Err(Error::Rectangle),
-            _ => lines(self, input, args, marks)?,
+            _ => lines(self, input, args, indent.clamp(1, 8), marks)?,
         };
         if output.len() > LIMIT {
             return Err(Error::Size);
@@ -294,7 +309,13 @@ pub(super) fn sequence(args: &[String; 2], index: usize) -> Result<i64> {
     n.try_into().map_err(|_| Error::Sequence)
 }
 
-fn lines(op: Op, input: &str, args: &[String; 2], marks: &mut [(usize, usize)]) -> Result<String> {
+fn lines(
+    op: Op,
+    input: &str,
+    args: &[String; 2],
+    indent: usize,
+    marks: &mut [(usize, usize)],
+) -> Result<String> {
     use Op::*;
     let mut rows = input
         .split_terminator('\n')
@@ -317,6 +338,21 @@ fn lines(op: Op, input: &str, args: &[String; 2], marks: &mut [(usize, usize)]) 
     };
     match op {
         Sort => rows.sort_unstable(),
+        Reverse => {
+            for (row, target) in marks {
+                *target = rows.len().saturating_sub(*row + 1);
+            }
+            rows.reverse();
+        }
+        CollapseBlank => {
+            let mut blank = false;
+            rows.retain(|line| {
+                let now = line.trim().is_empty();
+                let keep = !blank || !now;
+                blank = now;
+                retain(keep)
+            });
+        }
         Descending => rows.sort_unstable_by(|a, b| b.cmp(a)),
         Natural => rows.sort_by(|a, b| natural(a.as_bytes(), b.as_bytes())),
         Duplicates | Dedup => {
@@ -342,6 +378,23 @@ fn lines(op: Op, input: &str, args: &[String; 2], marks: &mut [(usize, usize)]) 
             append(&mut output, if op == Join { &args[0] } else { "\n" })?;
         }
         match op {
+            IndentTabs | IndentSpaces => {
+                let rest = line.trim_start_matches([' ', '\t']);
+                let cols = line[..line.len() - rest.len()].bytes().fold(0, |col, b| {
+                    col + if b == b'\t' { indent - col % indent } else { 1 }
+                });
+                let (tabs, spaces) = if op == IndentTabs {
+                    (cols / indent, cols % indent)
+                } else {
+                    (0, cols)
+                };
+                if output.len() + tabs + spaces > LIMIT {
+                    return Err(Error::Size);
+                }
+                output.extend(std::iter::repeat_n('\t', tabs));
+                output.extend(std::iter::repeat_n(' ', spaces));
+                append(&mut output, rest)?;
+            }
             Trim => append(&mut output, line.trim())?,
             TrimEnd => append(&mut output, line.trim_end())?,
             Affix => {
@@ -443,6 +496,19 @@ mod tests {
             "a1\na02\na2\na12"
         );
         assert_eq!(run(RemoveBlank, "a\n \t\n\nb\n").unwrap(), "a\nb\n");
+        assert_eq!(run(Reverse, "甲\n乙\n丙\n").unwrap(), "丙\n乙\n甲\n");
+        assert_eq!(run(CollapseBlank, "a\n\n \n\nb").unwrap(), "a\n\nb");
+        let tabs = " \t    x\t3\n 中文";
+        let spaces = IndentSpaces
+            .apply(tabs, &Default::default(), 4, &mut [])
+            .unwrap();
+        assert_eq!(spaces, "        x\t3\n 中文");
+        assert_eq!(
+            IndentTabs
+                .apply(&spaces, &Default::default(), 4, &mut [])
+                .unwrap(),
+            "\t\tx\t3\n 中文"
+        );
         assert_eq!(run(Trim, " a \n\tb\n").unwrap(), "a\nb\n");
         assert_eq!(
             Join.apply("a\nb\n", &[", ".into(), "".into()], 2, &mut [])

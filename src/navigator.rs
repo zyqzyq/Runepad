@@ -1,4 +1,5 @@
-//! Switch live tabs by name or path, without opening files or copying text.
+//! Prefer live tabs. Directory and outline results are populated on demand.
+mod quick;
 use super::*;
 use component::{
     WindowExt, h_flex,
@@ -8,6 +9,7 @@ use component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use menus::display_path;
+use std::collections::HashMap;
 use ui::{Palette, icon};
 
 pub(super) fn bind(cx: &mut App) {
@@ -29,6 +31,7 @@ pub(super) struct Navigator {
     previous: Option<FocusHandle>,
     // Stable IDs only. A pending async action may change the workspace.
     results: Vec<usize>,
+    quick: quick::Quick,
     selected: usize,
     scroll: UniformListScrollHandle,
 }
@@ -38,13 +41,54 @@ impl Navigator {
         self.input.read(cx).is_composing()
     }
 
-    // A file may finish opening, closing or saving under a new name
-    // while the filter is live. Keep the highlighted document by ID.
+    // The tab list can change after ranking starts. Use the same normalized
+    // path keys as the background filter, without probing the filesystem.
+    fn remove_open_paths(&mut self, tabs: &[Tab]) -> HashMap<String, usize> {
+        if !self
+            .quick
+            .rows
+            .iter()
+            .any(|item| matches!(item.target, quick::Target::Path(..)))
+        {
+            return HashMap::new();
+        }
+        let opened: HashMap<_, _> = tabs
+            .iter()
+            .filter_map(|tab| Some((storage::path_key(tab.doc.path.as_deref()?), tab.id)))
+            .collect();
+        self.quick.rows.retain(|item| !matches!(&item.target,quick::Target::Path(path,_) if opened.contains_key(&storage::path_key(path))));
+        opened
+    }
+
+    // A file may finish opening, closing or saving under a new name while
+    // the filter is live. Follow the selection even if it became a live tab.
     pub(super) fn refresh(&mut self, tabs: &[Tab]) {
-        let id = self.results.get(self.selected).copied();
-        self.results = filter_tabs(tabs, &self.committed);
+        let extra = self
+            .selected
+            .checked_sub(self.results.len())
+            .and_then(|i| self.quick.rows.get(i))
+            .map(|item| item.target.clone());
+        let opened = self.remove_open_paths(tabs);
+        let id = self
+            .results
+            .get(self.selected)
+            .copied()
+            .or_else(|| match &extra {
+                Some(quick::Target::Path(path, _)) => opened.get(&storage::path_key(path)).copied(),
+                _ => None,
+            });
+        self.results = quick::open_tabs(tabs, &self.committed);
         self.selected = id
             .and_then(|id| self.results.iter().position(|&other| other == id))
+            .or_else(|| {
+                extra.and_then(|target| {
+                    self.quick
+                        .rows
+                        .iter()
+                        .position(|item| item.target == target)
+                        .map(|i| self.results.len() + i)
+                })
+            })
             .unwrap_or(0);
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
@@ -135,11 +179,12 @@ impl Workspace {
         {
             return;
         }
+        self.cancel_location_request();
         self.title_menu = None;
         let previous = w.focused(cx);
         let placeholder = self.tr(
-            "搜索已打开的文件名或路径",
-            "Search open tabs by name or path",
+            "文件名或路径 · :行 · @大纲 · >命令",
+            "File or path · :line · @outline · >command",
         );
         let input = cx.new(|cx| {
             InputState::new(w, cx)
@@ -157,7 +202,7 @@ impl Workspace {
                 && query != nav.committed
             {
                 nav.committed = query;
-                nav.results = filter_tabs(&s.tabs, &nav.committed);
+                nav.results = quick::open_tabs(&s.tabs, &nav.committed);
                 nav.selected = if nav.committed.trim().is_empty() {
                     s.layout.active
                 } else {
@@ -165,6 +210,7 @@ impl Workspace {
                 };
                 nav.scroll
                     .scroll_to_item(nav.selected, ScrollStrategy::Nearest);
+                s.query_quick(cx);
                 cx.notify();
             }
         });
@@ -178,17 +224,28 @@ impl Workspace {
             _change: change,
             previous,
             results: filter_tabs(&self.tabs, ""),
+            quick: Default::default(),
             selected,
             scroll,
         });
         cx.notify();
     }
 
+    pub(super) fn show_tools(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.navigator.is_some() {
+            return;
+        }
+        self.show_navigator(w, cx);
+        if let Some(n) = &self.navigator {
+            n.input.update(cx, |s, cx| s.set_value(">", w, cx));
+        }
+    }
+
     fn move_choice(&mut self, next: bool, cx: &mut Cx) {
         let Some(nav) = &mut self.navigator else {
             return;
         };
-        let count = nav.results.len();
+        let count = nav.results.len() + nav.quick.rows.len();
         if count > 0 && !nav.composing(cx) {
             nav.selected = (nav.selected + if next { 1 } else { count - 1 }) % count;
             nav.scroll
@@ -222,8 +279,20 @@ impl Workspace {
             .is_some_and(|nav| nav.results.contains(&id))
             && let Some(i) = self.tabs.iter().position(|t| t.id == id)
         {
-            self.navigator = None;
-            self.activate(i, w, cx);
+            let line = self
+                .navigator
+                .take()
+                .and_then(|nav| quick::split_at_line(&nav.committed).1);
+            if let Some((row, col)) = line {
+                if let Some(path) = self.tabs[i].doc.path.clone() {
+                    self.open_quick_path(path, line, w, cx);
+                    return;
+                }
+                self.activate(i, w, cx);
+                quick::go(&self.tabs[i], row, col, w, cx);
+            } else {
+                self.activate(i, w, cx);
+            }
         }
     }
 
@@ -236,6 +305,53 @@ impl Workspace {
         cx: &mut Cx,
     ) -> Option<AnyElement> {
         let nav = self.navigator.as_ref()?;
+        if row >= nav.results.len() {
+            let entry = nav.quick.rows.get(row - nav.results.len())?;
+            let selected = nav.selected == row;
+            let badge = match &entry.target {
+                quick::Target::Path(_, true) => self.tr("最近", "Recent"),
+                quick::Target::Path(_, false) => self.tr("目录", "Folder"),
+                quick::Target::Position(..) => self.tr("跳转", "Go to"),
+                quick::Target::Tool(..) => self.tr("命令", "Command"),
+            };
+            let tooltip = entry.detail.clone();
+            let target = entry.target.clone();
+            return Some(
+                h_flex()
+                    .id(("quick-pick", row))
+                    .test_support()
+                    .role(Role::ListBoxOption)
+                    .aria_selected(selected)
+                    .aria_label(format!("{badge} {} · {}", entry.label, entry.detail))
+                    .w_full()
+                    .h(px(34.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(p.selected).text_color(p.accent))
+                    .when(!selected, |el| el.hover(move |el| el.bg(p.hover)))
+                    .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                    .child(
+                        div()
+                            .max_w(px(if compact { 168. } else { 248. }))
+                            .truncate()
+                            .child(entry.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.sub)
+                            .text_size(px(12.))
+                            .child(tail(entry.detail.clone(), if compact { 14 } else { 30 })),
+                    )
+                    .child(div().text_size(px(11.)).text_color(p.sub).child(badge))
+                    .on_click(cx.listener(move |s, _, w, cx| s.choose_extra(target.clone(), w, cx)))
+                    .into_any_element(),
+            );
+        }
         let id = *nav.results.get(row)?;
         let tab = self.tabs.iter().find(|tab| tab.id == id)?;
         let name = tab.name();
@@ -371,12 +487,21 @@ impl Workspace {
                 cx.stop_propagation();
             }
         }));
-        let count = nav.results.len();
-        let title = self.tr("切换标签", "Switch Tab");
-        let no_matches = self.tr(
-            "没有匹配的标签，试试文件名或目录名",
-            "No matches. Try a file or folder name.",
+        let count = nav.results.len() + nav.quick.rows.len();
+        let title = self.tr(
+            "快速打开文件、跳转或执行命令",
+            "Quick Open, Go to or Run Command",
         );
+        let no_matches = if nav.quick.pending {
+            self.tr("正在查找…", "Searching…")
+        } else if nav.quick.limited {
+            self.tr(
+                "仅搜索了部分内容，未找到匹配项",
+                "Partial search · No matches",
+            )
+        } else {
+            self.tr("没有匹配项", "No matches")
+        };
         // Focus stays in the filter, a sibling of the list. Announce the
         // selected result without moving focus away from text input.
         let announcement = nav
@@ -384,7 +509,22 @@ impl Workspace {
             .get(nav.selected)
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == *id))
             .map_or_else(
-                || no_matches.to_owned(),
+                || {
+                    nav.selected
+                        .checked_sub(nav.results.len())
+                        .and_then(|i| nav.quick.rows.get(i))
+                        .map_or_else(
+                            || no_matches.to_owned(),
+                            |item| {
+                                format!(
+                                    "{} · {} · {} / {count}",
+                                    item.label,
+                                    item.detail,
+                                    nav.selected + 1
+                                )
+                            },
+                        )
+                },
                 |tab| {
                     let modified = if tab.dirty {
                         self.tr(" · 未保存", " · Modified")
@@ -433,6 +573,13 @@ impl Workspace {
                     && let Some(&id) = nav.results.get(nav.selected)
                 {
                     s.choose_tab(id, w, cx);
+                } else if let Some(nav) = &s.navigator
+                    && let Some(item) = nav
+                        .quick
+                        .rows
+                        .get(nav.selected.saturating_sub(nav.results.len()))
+                {
+                    s.choose_extra(item.target.clone(), w, cx);
                 }
             }))
             .capture_action(cx.listener(|s, _: &input::Escape, w, cx| {
@@ -516,10 +663,13 @@ impl Workspace {
                 )
                 .child(
                     footer
-                        .child(self.tr(
-                            "↑ ↓  选择      Enter  切换",
-                            "↑ ↓  Select      Enter  Switch",
-                        ))
+                        .child(if nav.quick.pending {
+                            self.tr("正在查找…", "Searching…")
+                        } else if nav.quick.limited {
+                            self.tr("部分结果", "Partial results")
+                        } else {
+                            self.tr("↑ ↓  选择      Enter  确认", "↑ ↓  Select      Enter  Open")
+                        })
                         .child(div().flex_1())
                         .child(format!("{} / {count}", nav.selected + 1)),
                 )

@@ -408,6 +408,172 @@ mod overlay {
         app.render(cx);
     }
 
+    fn recall(app: &Fixture, cx: &mut TestAppContext) {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| s.recall_explore(w, cx));
+        })
+        .unwrap();
+        app.render(cx);
+    }
+
+    #[gpui_kit::test]
+    fn recall_steps_inside_lines_across_drafts_and_back(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "hit x hit\nx\nhit");
+        app.shortcut(cx, "n");
+        app.input(cx, "second hit");
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hit");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-context", cx))
+            .unwrap();
+        wait_for_results(&app, cx);
+        let token = cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(
+                panel.rows[0],
+                ResultRow::File {
+                    first: 0,
+                    matches: 2
+                }
+            );
+            assert_eq!(panel.selected, 1);
+            panel.cancelled.clone()
+        });
+        app.key(cx, "enter");
+        assert_eq!(app.selections(cx), vec![0..3]);
+        // The next match on the same line precedes the next matching line.
+        app.key(cx, "f4");
+        assert_eq!(app.selections(cx), vec![6..9]);
+        app.key(cx, "f4");
+        assert_eq!(app.selections(cx), vec![12..15]);
+        app.key(cx, "f4");
+        assert_eq!(app.text(cx), "second hit");
+        assert_eq!(app.selections(cx), vec![7..10]);
+        app.key(cx, "f4");
+        assert_eq!(app.selections(cx), vec![0..3]);
+        app.key(cx, "shift-f4");
+        assert_eq!(app.selections(cx), vec![7..10]);
+        app.shortcut(cx, "shift-f");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-return", cx))
+            .unwrap();
+        app.render(cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&token, &panel.cancelled));
+            assert!(panel.options.context && panel.job.is_none());
+            assert_eq!(panel.options.query, "hit");
+            assert_eq!(panel.rows[panel.selected], ResultRow::Hit(3));
+        });
+        app.key(cx, "shift-f4");
+        assert_eq!(app.selections(cx), vec![12..15]);
+        recall(&app, cx);
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-clear", cx))
+            .unwrap();
+        cx.update(|cx| {
+            let search = &app.view.read(cx).explore;
+            assert!(search.saved.is_none() && !search.visible());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn recalled_file_fold_exclusion_and_refresh_do_not_modify_documents(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "hello\nhello");
+        app.shortcut(cx, "n");
+        app.input(cx, "next hello");
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hello");
+        wait_for_results(&app, cx);
+        app.key(cx, "up");
+        app.key(cx, "enter");
+        app.key(cx, "escape");
+        app.key(cx, "f4");
+        assert_eq!(app.text(cx), "next hello");
+        assert_eq!(app.selections(cx), vec![5..10]);
+        recall(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.rows.len(), 2);
+            assert!(panel.folded_files.contains(&0));
+            assert_eq!(panel.report.extract(), "hello\nhello\nnext hello");
+        });
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.click(("exclude-file", 0usize), cx)
+        })
+        .unwrap();
+        app.render(cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.report.matches, 1);
+            assert_eq!(panel.report.extract(), "next hello");
+            assert_eq!(panel.rows, [ResultRow::Hit(0)]);
+            assert_eq!(panel.visited, Some((0, 0)));
+        });
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-reload", cx))
+            .unwrap();
+        wait_for_results(&app, cx);
+        app.key(cx, "enter");
+        assert_eq!(app.text(cx), "hello\nhello");
+        app.input(cx, "edited");
+        recall(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(panel.note.is_some());
+            assert_eq!(panel.report.extract(), "next hello");
+        });
+        app.key(cx, "escape");
+        assert_eq!(app.text(cx), "edited\nhello");
+    }
+
+    #[gpui_kit::test]
+    fn removing_one_result_rebases_later_groups_and_invalidates_hidden_roots(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, app) = multi_folder_search(cx);
+        wait_for_results(&app, cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.click(("exclude-file", 1usize), cx)
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.report.groups[0].rows, 0..0);
+            assert_eq!(panel.report.groups[0].matches, 0);
+            assert_eq!(panel.report.groups[1].rows, 0..1);
+            assert_eq!(panel.report.groups[1].matches, 1);
+            assert_eq!(panel.report.extract(), "1 entry");
+        });
+        app.key(cx, "escape");
+        cx.update(|cx| app.view.update(cx, |s, cx| s.close_folder(cx)));
+        recall(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(panel.rows.is_empty() && panel.note.is_some());
+            assert!(!matches!(panel.choice, FolderChoice::All));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn quick_path_reuses_active_tab_and_one_based_utf16_positions(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "scratch");
+        let path = app
+            ._home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("position.txt");
+        fs::write(&path, "abc\n中🙂xy").unwrap();
+        for (target, expected) in [((2, 4), 11), ((1, 2), 1), ((999, 999), 13)] {
+            cx.update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.open_quick_path(path.clone(), Some(target), w, cx)
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(app.selections(cx), vec![expected..expected]);
+            cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 2));
+        }
+    }
+
     #[gpui_kit::test]
     fn all_folders_switches_modes_and_jumps_past_collapsed_matches(cx: &mut TestAppContext) {
         let (_temp, app) = multi_folder_search(cx);
@@ -576,7 +742,16 @@ mod overlay {
         })
         .unwrap();
         app.render(cx);
-        for key in ["tab", "enter", "escape", "backspace", "space", "2"] {
+        for key in [
+            "tab",
+            "enter",
+            "escape",
+            "backspace",
+            "space",
+            "2",
+            "f4",
+            "shift-f4",
+        ] {
             app.key(cx, key);
         }
         cx.update_window(app.window.into(), |_, w, cx| {

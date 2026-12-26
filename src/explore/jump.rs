@@ -123,7 +123,43 @@ pub(super) fn candidates(path: PathBuf, bases: Vec<PathBuf>, store: &Store) -> V
     found
 }
 
+// Windows recent entries and restored tabs may use ordinary paths, while
+// disk reads resolve to verbatim paths. Never probe the disk on activation.
+fn matches_path(candidate: Option<&Path>, target: &Path) -> bool {
+    candidate.is_some_and(|p| {
+        p == target || (cfg!(windows) && storage::path_key(p) == storage::path_key(target))
+    })
+}
+
 impl Workspace {
+    pub(crate) fn cancel_location_request(&mut self) {
+        self.explore.location_request += 1;
+        self.explore.jump = None;
+    }
+
+    pub(crate) fn open_quick_path(
+        &mut self,
+        path: PathBuf,
+        line: Option<(usize, usize)>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.explore.visible() || !self.can_explore(w, cx) {
+            return;
+        }
+        self.cancel_location_request();
+        let source = Arc::new(Source {
+            title: menus::display_path(&path),
+            path: Some(path),
+            version: Version::Path,
+        });
+        let location = line.map(|(line, column)| Location {
+            line: line.saturating_sub(1),
+            column: column.saturating_sub(1),
+        });
+        self.open_source(source, location, 0..0, w, cx);
+    }
+
     pub(crate) fn open_path_at_cursor(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.explore.visible() || !self.can_explore(w, cx) {
             return;
@@ -141,12 +177,12 @@ impl Workspace {
                 cx,
             );
         };
-        self.explore.location_request += 1;
-        let request = self.explore.location_request;
         let mut bases = self.root_paths();
         if let Some(dir) = tab.doc.path.as_deref().and_then(Path::parent) {
             bases.insert(0, dir.to_owned());
         }
+        self.cancel_location_request();
+        let request = self.explore.location_request;
         let store = self.store.clone();
         let job = cx.background_spawn(async move { candidates(path, bases, &store) });
         cx.spawn_in(w, async move |weak, cx| {
@@ -218,6 +254,16 @@ impl Workspace {
     }
 
     pub(super) fn choose_result(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
+        self.open_result_at(index, 0, w, cx);
+    }
+
+    pub(super) fn open_result_at(
+        &mut self,
+        index: usize,
+        occurrence: usize,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if !self.can_explore(w, cx) {
             return;
         }
@@ -227,29 +273,40 @@ impl Workspace {
         let Some(&row) = p.rows.get(index) else {
             return;
         };
-        let hit_index = match row {
-            ResultRow::Folder(group) => {
-                if !p.collapsed.remove(&group) {
-                    p.collapsed.insert(group);
-                }
-                p.rebuild_rows();
-                p.selected = index;
-                p.query.focus_handle(cx).focus(w, cx);
-                p.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
-                cx.notify();
+        let ResultRow::Hit(hit_index) = row else {
+            let (collapsed, group) = if let ResultRow::Folder(i) = row {
+                (&mut p.collapsed, i)
+            } else if let ResultRow::File { first, .. } = row {
+                (&mut p.folded_files, first)
+            } else {
                 return;
+            };
+            if !collapsed.remove(&group) {
+                collapsed.insert(group);
             }
-            ResultRow::Hit(i) => i,
+            p.rebuild_rows();
+            p.selected = index;
+            p.visited = None;
+            p.query.focus_handle(cx).focus(w, cx);
+            p.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+            return;
         };
         let Some(hit) = p.report.rows.get(hit_index) else {
             return;
         };
         let source = hit.source.clone();
-        let range = hit.spans.first().map_or(hit.start..hit.start, |(m, _)| {
-            hit.start + m.start..hit.start + m.end
-        });
+        let range = hit
+            .spans
+            .get(occurrence)
+            .map_or(hit.start..hit.start, |(m, _)| {
+                hit.start + m.start..hit.start + m.end
+            });
         let location = p.location;
-        self.explore.panel = None;
+        p.selected = index;
+        p.visited = Some((hit_index, occurrence));
+        p.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        self.explore.stash();
         cx.notify();
         self.open_source(source, location, range, w, cx);
     }
@@ -262,6 +319,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.explore.jump = None;
         let index = match source.version {
             Version::Editor(id, rev) => {
                 let Some(i) = self
@@ -284,7 +342,7 @@ impl Workspace {
             _ => source.path.as_deref().and_then(|p| {
                 self.tabs
                     .iter()
-                    .position(|t| t.doc.path.as_deref() == Some(p))
+                    .position(|t| matches_path(t.doc.path.as_deref(), p))
             }),
         };
         self.explore.jump = if location.is_some() || !matches!(source.version, Version::Path) {
@@ -301,7 +359,13 @@ impl Workspace {
             self.activate(i, w, cx);
         } else if let Some(path) = &source.path {
             self.focus_before_open(w, cx);
-            self.open(vec![path.clone()], w, cx);
+            self.open_batch(
+                vec![path.clone()],
+                Vec::new(),
+                Some(self.explore.location_request),
+                w,
+                cx,
+            );
         }
     }
 
@@ -320,7 +384,7 @@ impl Workspace {
                 .source
                 .path
                 .as_ref()
-                .is_some_and(|p| tab.doc.path.as_ref() == Some(p)),
+                .is_some_and(|p| matches_path(tab.doc.path.as_deref(), p)),
         };
         if !target || jump.when.elapsed() > Duration::from_secs(15) || self.composing(cx) {
             self.explore.jump = None;

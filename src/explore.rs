@@ -2,6 +2,7 @@
 //! Queries, excerpts and decorations stay in memory and out of checkpoints.
 mod engine;
 mod jump;
+mod recall;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -32,14 +33,18 @@ enum FolderChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResultRow {
     Folder(usize),
+    File { first: usize, matches: usize },
     Hit(usize),
 }
 
 #[derive(Default)]
 pub(super) struct Explore {
     panel: Option<Panel>,
+    // The last completed cross-file search owns the original inputs and
+    // scroll handle. A separate path chooser never replaces it.
+    saved: Option<Box<Panel>>,
     jump: Option<jump::Jump>,
-    location_request: u64,
+    pub(super) location_request: u64,
     marks: Option<(RangeDecorationCollection, Subscription)>,
 }
 
@@ -62,6 +67,9 @@ struct Panel {
     // still use all matching lines, excluding headers and context.
     rows: Vec<ResultRow>,
     collapsed: std::collections::HashSet<usize>,
+    folded_files: std::collections::HashSet<usize>,
+    // Raw report row and occurrence inside the line, independent of headings.
+    visited: Option<(usize, usize)>,
     note: Option<&'static str>,
     // When a source path is ambiguous the user must explicitly choose.
     location: Option<jump::Location>,
@@ -79,13 +87,12 @@ impl Panel {
     fn rebuild_rows(&mut self) {
         self.rows.clear();
         if self.report.groups.is_empty() {
-            self.rows
-                .extend((0..self.report.rows.len()).map(ResultRow::Hit));
+            self.add_files(0..self.report.rows.len());
         } else {
-            for (i, group) in self.report.groups.iter().enumerate() {
+            for i in 0..self.report.groups.len() {
                 self.rows.push(ResultRow::Folder(i));
                 if !self.collapsed.contains(&i) {
-                    self.rows.extend(group.rows.clone().map(ResultRow::Hit));
+                    self.add_files(self.report.groups[i].rows.clone());
                 }
             }
         }
@@ -98,6 +105,8 @@ impl Panel {
         self.report = Report::default();
         self.rows.clear();
         self.collapsed.clear();
+        self.folded_files.clear();
+        self.visited = None;
         self.note = None;
     }
 
@@ -249,6 +258,8 @@ impl Workspace {
             report: Report::default(),
             rows: Vec::new(),
             collapsed: Default::default(),
+            folded_files: Default::default(),
+            visited: None,
             note: None,
             location: None,
         });
@@ -267,15 +278,19 @@ impl Workspace {
     // A delayed drop or folder picker can commit after the overlay opens.
     // A mere expansion or collapse must not restart a running search.
     pub(crate) fn explore_roots_changed(&mut self, cx: &mut Cx) {
-        let Some(panel) = &self.explore.panel else {
-            return;
-        };
-        if panel.location.is_some()
-            || panel
-                .roots
-                .iter()
-                .map(PathBuf::as_path)
-                .eq(self.layout.root_paths())
+        if !self
+            .explore
+            .panel
+            .iter()
+            .chain(self.explore.saved.as_deref())
+            .any(|panel| {
+                panel.location.is_none()
+                    && !panel
+                        .roots
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .eq(self.layout.root_paths())
+            })
         {
             return;
         }
@@ -285,23 +300,30 @@ impl Workspace {
             "目录列表已更改，请刷新查找。",
             "Folders changed. Refresh the search.",
         );
-        let Some(panel) = &mut self.explore.panel else {
-            return;
-        };
-        let affected = match panel.choice {
-            FolderChoice::Current => panel.default_folder != default_folder,
-            FolderChoice::Custom(_) => false,
-            FolderChoice::All => true,
-        };
-        panel.roots = roots;
-        panel.default_folder = default_folder;
-        if panel.roots.len() < 2 && matches!(panel.choice, FolderChoice::All) {
-            panel.choice = FolderChoice::Current;
-        }
-        if affected && matches!(panel.scope, Scope::Folders | Scope::Names) {
-            panel.clear_results();
-            if !panel.options.query.is_empty() {
-                panel.note = Some(changed);
+        for panel in self
+            .explore
+            .panel
+            .iter_mut()
+            .chain(self.explore.saved.as_deref_mut())
+        {
+            if panel.location.is_some() || panel.roots == roots {
+                continue;
+            }
+            let affected = match panel.choice {
+                FolderChoice::Current => panel.default_folder != default_folder,
+                FolderChoice::Custom(_) => false,
+                FolderChoice::All => true,
+            };
+            panel.roots.clone_from(&roots);
+            panel.default_folder.clone_from(&default_folder);
+            if panel.roots.len() < 2 && matches!(panel.choice, FolderChoice::All) {
+                panel.choice = FolderChoice::Current;
+            }
+            if affected && matches!(panel.scope, Scope::Folders | Scope::Names) {
+                panel.clear_results();
+                if !panel.options.query.is_empty() {
+                    panel.note = Some(changed);
+                }
             }
         }
         cx.notify();
@@ -409,8 +431,10 @@ impl Workspace {
         if self.composing(cx) || self.native_dialog {
             return;
         }
-        if let Some(mut panel) = self.explore.panel.take() {
-            if let Some(focus) = panel.previous.take().filter(|f| f.is_rendered(w)) {
+        if let Some(panel) = self.explore.panel.as_mut() {
+            let previous = panel.previous.take();
+            self.explore.stash();
+            if let Some(focus) = previous.filter(|f| f.is_rendered(w)) {
                 focus.focus(w, cx);
             } else {
                 self.focus_before_open(w, cx);
@@ -427,6 +451,7 @@ impl Workspace {
             let n = p.rows.len();
             if n > 0 {
                 p.selected = (p.selected + if next { 1 } else { n - 1 }) % n;
+                p.visited = None;
                 p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
                 cx.notify();
             }
@@ -457,7 +482,8 @@ impl Workspace {
     }
 
     fn collect_lines(&mut self, open: bool, w: &mut Window, cx: &mut Cx) {
-        if !self.can_explore(w, cx) {
+        if !self.can_explore(w, cx) || self.prune_explore() {
+            cx.notify();
             return;
         }
         let copied = self.tr("已复制匹配行", "Matching lines copied");
@@ -469,7 +495,7 @@ impl Workspace {
         }
         let text = p.report.extract();
         if open {
-            self.explore.panel = None;
+            self.explore.stash();
             self.append(Document::default(), text, true, None, w, cx);
             self.activate(self.tabs.len() - 1, w, cx);
         } else {

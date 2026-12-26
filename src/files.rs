@@ -560,11 +560,27 @@ impl Workspace {
     pub(super) fn open_requested(
         &mut self,
         paths: Vec<PathBuf>,
-        mut reserved: Vec<PathBuf>,
+        reserved: Vec<PathBuf>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if paths.is_empty() || self.loading {
+        self.open_batch(paths, reserved, None, w, cx);
+    }
+
+    // A slow F4 or Quick Open request must not take focus or consume the
+    // next navigation's line and column. Normal opens are independent.
+    pub(super) fn open_batch(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut reserved: Vec<PathBuf>,
+        navigation: Option<u64>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if paths.is_empty()
+            || self.loading
+            || navigation.is_some_and(|n| n != self.explore.location_request)
+        {
             return;
         }
         // Different saves may span classification, reading and deferred
@@ -576,7 +592,7 @@ impl Workspace {
         }
         if self.file_action {
             return self.when_ui_ready(w, cx, move |s, w, cx| {
-                s.open_requested(paths, reserved, w, cx)
+                s.open_batch(paths, reserved, navigation, w, cx)
             });
         }
         let epoch = self.file_epoch;
@@ -584,6 +600,9 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let (batch, reserved) = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
+                if navigation.is_some_and(|n| n != this.explore.location_request) {
+                    return;
+                }
                 if epoch != this.file_epoch
                     || this.file_action
                     || this.native_dialog
@@ -591,8 +610,11 @@ impl Workspace {
                 {
                     let paths = batch.into_iter().map(|entry| entry.path).collect();
                     return this.when_ui_ready(w, cx, move |s, w, cx| {
-                        s.open_requested(paths, reserved, w, cx)
+                        s.open_batch(paths, reserved, navigation, w, cx)
                     });
+                }
+                if navigation.is_some() && batch.iter().all(|entry| entry.result.is_err()) {
+                    this.cancel_location_request();
                 }
                 this.accept_files(batch, w, cx);
             });

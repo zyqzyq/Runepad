@@ -2,6 +2,7 @@
 //! Disk I/O runs off the UI thread. A stale read never replaces newer input.
 use super::*;
 use component::input::RopeExt;
+mod resolve;
 use notify::{EventKind, RecursiveMode, Watcher};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{
@@ -29,7 +30,6 @@ pub(super) struct Monitor {
     // The disk fingerprint identifies the conflict shown to the user.
     // Repeated notifications for identical bytes are the same conflict.
     conflicts: HashMap<usize, Conflict>,
-    retry_conflict: bool,
     unavailable: HashSet<usize>,
 }
 
@@ -506,7 +506,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn check_conflict(&mut self, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn check_conflict(&mut self, _w: &mut Window, cx: &mut Cx) {
         let Some(tab) = self.tabs.get(self.layout.active) else {
             return;
         };
@@ -564,30 +564,11 @@ impl Workspace {
             );
             return;
         }
-        if tab.saving
-            || self.watch.reads.contains_key(&tab.id)
-            || self.watch.conflicts.get(&tab.id).is_none_or(|c| c.kept)
-        {
-            return;
+        if self.watch.conflicts.contains_key(&tab.id) {
+            // A non-modal banner belongs to the conflicting tab. It never
+            // steals keyboard focus from preedit, a picker or another tab.
+            cx.notify();
         }
-        if self.native_dialog || self.composing(cx) {
-            // Coalesce notifications while another dialog or an IME owns focus.
-            if self.watch.retry_conflict {
-                return;
-            }
-            self.watch.retry_conflict = true;
-            let delay = cx.background_executor().timer(Duration::from_millis(400));
-            cx.spawn_in(w, async move |weak, cx| {
-                delay.await;
-                let _ = weak.update_in(cx, |this, w, cx| {
-                    this.watch.retry_conflict = false;
-                    this.check_conflict(w, cx);
-                });
-            })
-            .detach();
-            return;
-        }
-        self.confirm_reload(true, None, w, cx);
     }
 
     pub(super) fn reload(&mut self, encoding: Option<&str>, w: &mut Window, cx: &mut Cx) {
@@ -605,7 +586,7 @@ impl Workspace {
             );
         }
         if tab.dirty {
-            return self.confirm_reload(false, encoding, w, cx);
+            return self.confirm_reload(encoding, w, cx);
         }
         if tab.placeholder() {
             tab.editor.focus_handle(cx).focus(w, cx);
@@ -613,32 +594,17 @@ impl Workspace {
         self.read_again(self.layout.active, true, encoding, w, cx);
     }
 
-    fn confirm_reload(
-        &mut self,
-        conflict: bool,
-        encoding: Option<&str>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
+    fn confirm_reload(&mut self, encoding: Option<&str>, w: &mut Window, cx: &mut Cx) {
         let tab = &self.tabs[self.layout.active];
         let (id, path) = (tab.id, tab.doc.path.clone());
         let shown = self.watch.conflicts.get(&id).cloned();
         let encoding = encoding.map(str::to_owned);
-        let (buttons, discard, prompt) = if conflict {
-            (MessageButtons::YesNoCancel, MessageDialogResult::No, self.tr(
-                "磁盘上的文件已更改。是否保留当前内容？\n是：保留并稍后另存。否：丢弃当前内容并重新加载磁盘版本。",
-                "File changed on disk. Keep your edits?\nYes keeps your edits for Save As. No discards them and reloads from disk."
-            ))
-        } else {
-            (
-                MessageButtons::YesNo,
-                MessageDialogResult::Yes,
-                self.tr(
-                    "丢弃所有未保存的修改，重新加载磁盘文件？",
-                    "Discard all unsaved edits and reload from disk?",
-                ),
-            )
-        };
+        let buttons = MessageButtons::YesNo;
+        let discard = MessageDialogResult::Yes;
+        let prompt = self.tr(
+            "丢弃所有未保存的修改，重新加载磁盘文件？",
+            "Discard all unsaved edits and reload from disk?",
+        );
         let dialog = AsyncMessageDialog::new()
             .set_parent(w)
             .set_title("Runepad")
@@ -662,22 +628,8 @@ impl Workspace {
                 {
                     return;
                 }
-                if answer == discard {
-                    if this.watch.reload_is_current(id, shown.as_ref()) {
-                        this.read_again(index, true, encoding.as_deref(), w, cx);
-                    }
-                } else if conflict {
-                    if let Some(current) = this.watch.conflicts.get_mut(&id) {
-                        current.kept = true;
-                    }
-                    this.warn(
-                        this.tr(
-                            "已保留当前内容，请另存到其他位置。",
-                            "Edits kept. Save As to a different location.",
-                        )
-                        .into(),
-                        cx,
-                    );
+                if answer == discard && this.watch.reload_is_current(id, shown.as_ref()) {
+                    this.read_again(index, true, encoding.as_deref(), w, cx);
                 }
             },
         );
@@ -781,7 +733,10 @@ impl Workspace {
         // A conflict can change again after confirmation but before I/O
         // completes. Only discard for the disk version that was confirmed.
         let confirmed = if explicit {
-            self.watch.conflicts.remove(&id).and_then(|c| c.fingerprint)
+            self.watch
+                .conflicts
+                .get(&id)
+                .and_then(|c| c.fingerprint.clone())
         } else {
             None
         };
@@ -793,6 +748,7 @@ impl Workspace {
         self.watch.reads.insert(id, request);
         let old = tab.doc.clone();
         let label = encoding.map(str::to_owned);
+        let use_previous_decoder = !explicit || (confirmed.is_some() && label.is_none());
         let store = self.store.clone();
         let work = cx.background_spawn(async move {
             let reserved = store.is_internal(&path);
@@ -803,7 +759,9 @@ impl Workspace {
                 if !explicit && (probe || !placeholder) {
                     return storage::read_changed(&old);
                 }
-                let (doc, body) = if !explicit {
+                // A conflict must decode the same way as its comparison pane.
+                // A user-selected decoder still takes priority on explicit opens.
+                let (doc, body) = if use_previous_decoder {
                     storage::restore_clean(&old)?
                 } else {
                     storage::read_as(&path, label.as_deref())?
@@ -887,7 +845,9 @@ impl Workspace {
                     Ok(Some(data)) => data,
                     Ok(None) => {
                         this.watch.unavailable.remove(&id);
-                        this.watch.conflicts.remove(&id);
+                        if this.watch.conflicts.remove(&id).is_some() {
+                            cx.notify();
+                        }
                         return;
                     }
                     Err(ReadFailure {
@@ -920,7 +880,9 @@ impl Workspace {
                                 cx,
                             );
                         } else if protect {
-                            this.watch.conflicts.remove(&id);
+                            if confirmed.is_none() {
+                                this.watch.conflicts.remove(&id);
+                            }
                             this.watch.unavailable.insert(id);
                             // A vanished file's open buffer may now be the only
                             // remaining copy. Keep it in the next checkpoint.

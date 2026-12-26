@@ -255,6 +255,7 @@ impl Workspace {
         self.layout
             .set_folder_roots(self.tree.roots.iter().map(Root::saved).collect());
         self.explore_roots_changed(cx);
+        self.quick_roots_changed(cx);
         self.schedule(cx);
     }
 

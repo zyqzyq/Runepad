@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+mod changes;
 mod desk;
 mod explore;
 mod files;
@@ -72,6 +73,7 @@ struct Tab {
     id: usize,
     header_focus: FocusHandle,
     tools: desk::TabTools,
+    changes: changes::Marks,
     transform_request: u64,
     scratch: Option<session::Scratch>,
     search: Option<search::Panel>,
@@ -546,6 +548,7 @@ impl Workspace {
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
         self.tabs.push(Tab {
             tools,
+            changes: Default::default(),
             transform_request: 0,
             scratch,
             header_focus: cx.focus_handle().tab_stop(true),
