@@ -35,6 +35,7 @@ icon_assets!(
         Save,
         Scan,
         TextWrap,
+        Trash,
         X,
     ]
 );
@@ -115,6 +116,12 @@ mod tests {
             "hash",
             "list-checks",
             "replace-all",
+            "trash",
+            "chevron-up",
+            "chevron-down",
+            "chevron-right",
+            "copy",
+            "plus",
             // Comparison, log tail, pagination and Markdown image placeholder
             "file-diff",
             "arrow-down-to-line",

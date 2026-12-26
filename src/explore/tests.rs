@@ -417,6 +417,18 @@ mod overlay {
     }
 
     #[gpui_kit::test]
+    fn enter_starts_at_first_match_after_leading_context(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "context\nhit\nend");
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hit");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-context", cx))
+            .unwrap();
+        wait_for_results(&app, cx);
+        app.key(cx, "enter");
+        assert_eq!(app.selections(cx), vec![8..11]);
+    }
+
+    #[gpui_kit::test]
     fn recall_steps_inside_lines_across_drafts_and_back(cx: &mut TestAppContext) {
         let app = Fixture::new(cx, "hit x hit\nx\nhit");
         app.shortcut(cx, "n");

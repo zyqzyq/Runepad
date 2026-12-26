@@ -417,7 +417,7 @@ impl Workspace {
                     p.selected = p
                         .rows
                         .iter()
-                        .position(|row| matches!(row, ResultRow::Hit(_)))
+                        .position(|row| matches!(row, ResultRow::Hit(i) if !p.report.rows[*i].spans.is_empty()))
                         .unwrap_or(0);
                     p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
                     p.job = None;

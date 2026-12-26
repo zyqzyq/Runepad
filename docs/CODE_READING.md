@@ -35,7 +35,7 @@
 
 查找界面从 [ui.rs](../src/ui.rs) 的 `render` 和 `bind` 进入。[menus.rs](../src/menus.rs) 组织菜单与注释命令。[search.rs](../src/search.rs) 在后台使用[同一匹配器](../src/search/engine.rs)执行普通和正则查找，返回时复核面板身份、查询、替换内容、标签、修订号、选区与输入法状态。[预览](../src/search/preview.rs)只更新标记。[编辑快捷键](../src/search/keys.rs)集中管理选区和编辑命令。
 
-多文档切换从 [navigator.rs](../src/navigator.rs) 的 `show_navigator` 进入。浮层只保存输入状态和标签 ID，文件异步打开、关闭或改名时刷新列表。键盘事件使用独立的 `RunepadNavigator` 上下文。若发现筛选内容进入正文，优先排查 `activate` 和查找完成回调中的焦点转移。专注模式属于 `Workspace` 的临时显示状态，恢复会话时沿用已保存的常规布局。
+多文档切换从 [navigator.rs](../src/navigator.rs) 的 `show_navigator` 进入。浮层用稳定 ID 跟踪标签，异步打开、关闭或改名会刷新列表。[快速打开](../src/navigator/quick.rs)按需建立临时目录清单，用独立任务处理筛选与大纲，切换根目录或关闭面板会取消旧任务。键盘事件使用独立的 `RunepadNavigator` 上下文。若发现筛选内容进入正文，优先排查 `activate` 和查找完成回调中的焦点转移。专注模式属于 `Workspace` 的临时显示状态，恢复会话时沿用已保存的常规布局。
 
 ## 3. 保存后，怎样知道磁盘上是哪一版
 
