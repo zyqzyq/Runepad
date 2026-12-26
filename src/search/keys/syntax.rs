@@ -48,7 +48,22 @@ pub(super) enum Navigation {
     Right,
 }
 
-type Resolve = dyn Fn(&Rope, Range<usize>, Navigation, Instant) -> Option<Range<usize>>;
+// A slow paragraph parse can return after its deadline. Give the first
+// short-line fallback a chance to run, with one shared grace period per command.
+struct NavigationBudget {
+    paragraph: Instant,
+    line: std::cell::OnceCell<Instant>,
+}
+
+impl NavigationBudget {
+    fn line_deadline(&self, now: Instant) -> Instant {
+        *self
+            .line
+            .get_or_init(|| self.paragraph.max(now) + Duration::from_millis(5))
+    }
+}
+
+type Resolve = dyn Fn(&Rope, Range<usize>, Navigation, &NavigationBudget) -> Option<Range<usize>>;
 pub(super) struct Structure {
     language: SharedString,
     retry: bool,
@@ -90,7 +105,7 @@ impl Structure {
         // active paragraph, reusing that tree across successive commands.
         let inline = RefCell::new(None);
         let resolve =
-            move |text: &Rope, range: Range<usize>, nav: Navigation, deadline: Instant| {
+            move |text: &Rope, range: Range<usize>, nav: Navigation, budget: &NavigationBudget| {
                 let mut cached = inline.borrow_mut();
                 let mut root = tree.as_ref().map(|tree| tree.root_node());
                 let mut paragraph = None;
@@ -118,7 +133,7 @@ impl Structure {
                         Some(span.start)
                     };
                     if root.is_none() || span.is_some() {
-                        paragraph = span.and_then(|s| load(s, deadline)).or_else(|| {
+                        paragraph = span.and_then(|s| load(s, budget.paragraph)).or_else(|| {
                             // If the host or a very long paragraph exceeded its
                             // budget, still resolve short single-line markup. The
                             // extra time is shared across all carets. Never use
@@ -128,7 +143,7 @@ impl Structure {
                             if line.len() > 4096 || range.end > line.end || range == line {
                                 return None;
                             }
-                            load(line, deadline + Duration::from_millis(5))
+                            load(line, budget.line_deadline(Instant::now()))
                         });
                         if paragraph.is_some() {
                             root = Some(cached.as_ref()?.1.root_node());
@@ -277,7 +292,7 @@ impl Structure {
         selection: &(Range<usize>, bool),
         nav: Navigation,
         extend: bool,
-        deadline: Instant,
+        budget: &NavigationBudget,
     ) -> Option<(Range<usize>, bool)> {
         let (range, reversed) = selection;
         let rules = engine::WordRules::for_language(&self.language);
@@ -287,7 +302,7 @@ impl Structure {
             (range.end, range.start)
         };
         if nav == Navigation::Parent {
-            if let Some(parent) = (self.resolve)(text, range.clone(), nav, deadline) {
+            if let Some(parent) = (self.resolve)(text, range.clone(), nav, budget) {
                 return Some((parent, true));
             }
             return range
@@ -298,7 +313,7 @@ impl Structure {
         }
         let at = if nav == Navigation::Pair {
             let index = bracket(text, cursor)?;
-            let r = (self.resolve)(text, index..index + 1, nav, deadline)?;
+            let r = (self.resolve)(text, index..index + 1, nav, budget)?;
             if cursor == r.start {
                 r.end
             } else if cursor == r.end {
@@ -308,7 +323,7 @@ impl Structure {
             } else {
                 r.start + 1
             }
-        } else if let Some(token) = (self.resolve)(text, cursor..cursor, nav, deadline) {
+        } else if let Some(token) = (self.resolve)(text, cursor..cursor, nav, budget) {
             if nav == Navigation::Right {
                 token.end
             } else {
@@ -434,13 +449,16 @@ impl Workspace {
         let Some(syntax) = syntax else {
             return;
         };
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let budget = NavigationBudget {
+            paragraph: Instant::now() + Duration::from_millis(50),
+            line: Default::default(),
+        };
         let selections: Selections = state
             .selections()
             .into_iter()
             .map(|sel| {
                 syntax
-                    .selection(state.text(), &sel, nav, extend, deadline)
+                    .selection(state.text(), &sel, nav, extend, &budget)
                     .unwrap_or(sel)
             })
             .collect();
@@ -511,5 +529,29 @@ impl Workspace {
         }
         tab.editor
             .update(cx, |s, cx| changes.apply(s, selections, w, cx));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::NavigationBudget;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn overdue_markdown_parse_still_has_one_shared_line_fallback() {
+        let paragraph = Instant::now();
+        let budget = NavigationBudget {
+            paragraph,
+            line: Default::default(),
+        };
+        // Simulate a parser that returned after the usual five milliseconds
+        // of grace were already consumed. No sleeps or scheduling assumptions.
+        let late = paragraph + Duration::from_millis(25);
+        let deadline = budget.line_deadline(late);
+        assert_eq!(deadline, late + Duration::from_millis(5));
+        assert_eq!(
+            budget.line_deadline(late + Duration::from_millis(10)),
+            deadline
+        );
     }
 }

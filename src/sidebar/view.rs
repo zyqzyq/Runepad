@@ -1,4 +1,5 @@
 use super::*;
+use crate::tree_actions::{Operation, at_or_below};
 use crate::ui::{Palette, icon, tool};
 use component::{
     h_flex,
@@ -577,19 +578,22 @@ impl Workspace {
         move |mut menu, _, cx| {
             // A delayed path tooltip can otherwise cover the first menu item.
             let popup = cx.entity_id();
-            let Ok(Some((index, count, top, expanded, en))) = weak.update(cx, |s, cx| {
-                let index = s.tree.index(id)?;
-                s.tree.menu = Some(popup);
-                cx.notify();
-                let root = &s.tree.roots[index];
-                Some((
-                    index,
-                    s.tree.roots.len(),
-                    path == root.path,
-                    root.expanded(&path),
-                    s.layout.locale == "en-US",
-                ))
-            }) else {
+            let Ok(Some((index, count, top, expanded, protected, en))) =
+                weak.update(cx, |s, cx| {
+                    let index = s.tree.index(id)?;
+                    s.tree.menu = Some(popup);
+                    cx.notify();
+                    let root = &s.tree.roots[index];
+                    Some((
+                        index,
+                        s.tree.roots.len(),
+                        path == root.path,
+                        root.expanded(&path),
+                        dir && s.layout.root_paths().any(|root| at_or_below(root, &path)),
+                        s.layout.locale == "en-US",
+                    ))
+                })
+            else {
                 return menu;
             };
             let owner = weak.clone();
@@ -640,6 +644,24 @@ impl Workspace {
                     &weak,
                     move |s, w, cx| s.open(vec![open.clone()], w, cx),
                 ));
+            }
+            menu = menu.separator();
+            for (operation, title) in [
+                (Operation::NewFile, tr("新建文件…", "New File…")),
+                (Operation::NewFolder, tr("新建文件夹…", "New Folder…")),
+                (Operation::Rename, tr("重命名…", "Rename…")),
+            ] {
+                if (operation == Operation::Rename && protected)
+                    || (operation != Operation::Rename && !dir)
+                {
+                    continue;
+                }
+                let base = path.clone();
+                menu = menu.item(item(title, &weak, move |s, w, cx| {
+                    if s.tree.index(id).is_some() {
+                        s.name_dialog(operation, base.clone(), title, w, cx);
+                    }
+                }));
             }
             let copy = display_path(&path);
             let reveal = path.clone();

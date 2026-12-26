@@ -63,6 +63,7 @@ fn native_folder_prompt_allows_multiple_and_cancel_keeps_the_current_roots(
     cx.run_until_parked();
     run(&app, cx, |s, w, cx| {
         assert!(s.layout.root_paths().eq([a.as_path(), b.as_path()]));
+        assert_eq!(s.layout.recent_folders, [a.clone(), b.clone()]);
         s.add_folder(w, cx);
         s.pick_folder(w, cx);
     });
@@ -77,12 +78,72 @@ fn native_folder_prompt_allows_multiple_and_cancel_keeps_the_current_roots(
     cx.run_until_parked();
     run(&app, cx, |s, _, _| {
         assert!(!s.native_dialog);
+        assert_eq!(s.layout.recent_folders, [b.clone(), c.clone(), a.clone()]);
         assert!(
             s.layout
                 .root_paths()
                 .eq([a.as_path(), b.as_path(), c.as_path()])
         );
     });
+}
+
+#[gpui_kit::test]
+fn file_operations_protect_nested_roots_and_refresh_each_occurrence(cx: &mut TestAppContext) {
+    use crate::tree_actions::Operation;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let parent = root.join("project");
+    let inner = parent.join("src");
+    let branch = inner.join("branch");
+    let renamed = inner.join("moved");
+    fs::create_dir_all(&branch).unwrap();
+    let mut layout = crate::Layout::default();
+    layout.set_folder_roots(vec![
+        FolderRoot {
+            path: root.clone(),
+            expanded: vec![parent.clone(), inner.clone(), branch.clone()],
+            collapsed: false,
+        },
+        FolderRoot {
+            path: inner.clone(),
+            expanded: vec![branch.clone()],
+            collapsed: true,
+        },
+    ]);
+    let app = Fixture::restore(cx, layout, crate::Document::default(), Some("draft".into()));
+    run(&app, cx, |s, w, cx| {
+        assert_eq!(s.root_paths(), [root, inner.clone()]);
+        assert!(s.layout.recent_folders.is_empty());
+        s.manage_entry(Operation::Rename, parent.clone(), "blocked".into(), w, cx);
+    });
+    run(&app, cx, |s, _, cx| {
+        assert!(parent.is_dir() && inner.is_dir());
+        assert!(s.notice.is_some());
+        s.toggle_dir(s.tree.roots[1].id, inner.clone(), cx);
+    });
+    run(&app, cx, |s, w, cx| {
+        assert!(s.tree.roots.iter().all(|r| r.entries.contains_key(&branch)));
+        s.manage_entry(Operation::Rename, branch.clone(), "moved".into(), w, cx);
+    });
+    run(&app, cx, |s, w, cx| {
+        assert!(renamed.is_dir() && !branch.exists());
+        for r in &s.tree.roots {
+            assert!(r.open.contains(&renamed) && !r.open.contains(&branch));
+            assert!(r.entries.contains_key(&renamed) && !r.entries.contains_key(&branch));
+        }
+        s.manage_entry(Operation::NewFolder, renamed.clone(), "child".into(), w, cx);
+    });
+    run(&app, cx, |s, _, _| {
+        for r in &s.tree.roots {
+            assert!(
+                r.entries[&renamed]
+                    .iter()
+                    .any(|entry| entry.dir && entry.name == "child")
+            );
+        }
+    });
+    assert_eq!(app.text(cx), "draft");
 }
 
 #[gpui_kit::test]

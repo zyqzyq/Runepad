@@ -80,6 +80,12 @@ pub struct Layout {
     pub scratch: std::collections::BTreeMap<usize, Scratch>,
     pub views: Vec<ViewState>,
     pub active: usize,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tab_tools: std::collections::BTreeMap<usize, crate::desk::SavedTools>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_folders: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whitespace: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<FolderRoot>,
     // Older native clients read the first folder through root and expanded.
@@ -111,6 +117,9 @@ impl Default for Layout {
             scratch: Default::default(),
             views: vec![],
             active: 0,
+            tab_tools: Default::default(),
+            recent_folders: vec![],
+            whitespace: false,
             roots: Vec::new(),
             root: None,
             collapsed: false,
@@ -170,6 +179,13 @@ impl Layout {
         self.font_fallbacks.retain(|name| valid_font(name));
         self.font_fallbacks.truncate(16);
         repaired |= fallback_count != self.font_fallbacks.len();
+        let before = self.recent_folders.len();
+        let mut roots = std::collections::HashSet::new();
+        self.recent_folders.retain(|p| {
+            p.is_absolute() && !p.to_string_lossy().contains('\0') && roots.insert(recent_key(p))
+        });
+        self.recent_folders.truncate(RECENT_LIMIT);
+        repaired |= before != self.recent_folders.len();
         let recent_count = self.recent.len();
         let mut seen = std::collections::HashSet::new();
         self.recent.retain(|p| {
@@ -379,6 +395,9 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
         "session.lock",
         "instance.lock",
         legacy::PENDING,
+        BACKUPS,
+        "forward",
+        crate::local_history::DIR,
     ];
     if parent == home
         && path
@@ -389,7 +408,9 @@ fn reserved(home: &Path, legacy: Option<&legacy::Source>, path: &Path) -> bool {
     }
     if let Ok(relative) = parent.strip_prefix(home)
         && let Some(first) = relative.iter().next()
-        && (first.eq_ignore_ascii_case(BACKUPS) || first.eq_ignore_ascii_case("forward"))
+        && (first.eq_ignore_ascii_case(BACKUPS)
+            || first.eq_ignore_ascii_case("forward")
+            || first.eq_ignore_ascii_case(crate::local_history::DIR))
     {
         return true;
     }
@@ -453,6 +474,9 @@ impl Store {
         })
     }
 
+    pub(super) fn data_dir(&self) -> &Path {
+        &self.home
+    }
     pub fn is_internal(&self, path: &Path) -> bool {
         reserved(&self.home, self.legacy.as_ref(), path)
     }
@@ -735,6 +759,38 @@ mod tests {
                 .get("roots")
                 .is_none()
         );
+        assert_eq!(state.tabs[0].draft.as_deref(), Some("draft"));
+    }
+
+    #[test]
+    fn folder_roots_round_trip_independently_of_recent_folders_and_tab_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let [a, b] = ["A", "B"].map(|name| dir.path().join(name));
+        let tools = serde_json::json!({"0": {"pinned": true, "language": "sql", "marks": [0]}});
+        let mut old = serde_json::to_value(snap("draft")).unwrap();
+        old["layout"] = serde_json::json!({
+            "root": a, "recent_folders": [a, b], "tab_tools": tools, "whitespace": true
+        });
+        fs::write(&store.file, old.to_string()).unwrap();
+        let mut state = store.load().unwrap();
+        assert!(store.take_notice().is_none());
+        let mut roots = state.layout.folder_roots();
+        roots.insert(
+            0,
+            FolderRoot {
+                path: b.clone(),
+                ..Default::default()
+            },
+        );
+        state.layout.set_folder_roots(roots);
+        store.commit(1, state).unwrap();
+        let state = store.load().unwrap();
+        assert!(store.take_notice().is_none());
+        assert!(state.layout.root_paths().eq([b.as_path(), a.as_path()]));
+        assert_eq!(state.layout.recent_folders, [a, b]);
+        assert_eq!(serde_json::to_value(state.layout.tab_tools).unwrap(), tools);
+        assert!(state.layout.whitespace);
         assert_eq!(state.tabs[0].draft.as_deref(), Some("draft"));
     }
 

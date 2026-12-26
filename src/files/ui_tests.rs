@@ -1020,6 +1020,50 @@ fn save_race_open_completion_waits_for_an_existing_dialog(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn save_race_drop_keeps_reservation_across_tree_operation_retries(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let reserved = root.join("reserved.txt");
+    let other = root.join("other.txt");
+    fs::write(&reserved, "saved and closed").unwrap();
+    for already_busy in [true, false] {
+        fs::write(&other, "before").unwrap();
+        let app = Fixture::new(cx, "draft");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                // A mixed drop finished classification after the save ended.
+                // Either a tree operation is active or the read is superseded.
+                s.file_action = already_busy;
+                s.open_requested(
+                    vec![reserved.clone(), other.clone()],
+                    Some(reserved.clone()),
+                    w,
+                    cx,
+                );
+                if !already_busy {
+                    s.file_epoch += 1;
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "draft");
+        fs::write(&other, "after").unwrap();
+        cx.update(|cx| app.view.update(cx, |s, _| s.file_action = false));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "after");
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.open_tab(&reserved).is_none());
+            assert_eq!(s.open_tab(&other), Some(s.layout.active));
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn save_race_open_as_defers_during_ime_and_keeps_chosen_encoding(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
     let dir = tempfile::tempdir().unwrap();

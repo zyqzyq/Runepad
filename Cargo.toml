@@ -10,6 +10,7 @@ publish = false
 gpui-kit = { version = "=1.0.0", default-features = false, features = [
   "gpui-pre", "component", "assets", "x11", "tree-sitter-tsx",
   "tree-sitter", "tree-sitter-rust", "tree-sitter-javascript", "tree-sitter-typescript",
+  "tree-sitter-sql", "tree-sitter-go", "tree-sitter-bash", "tree-sitter-java",
   "tree-sitter-python", "tree-sitter-yaml", "tree-sitter-markdown", "tree-sitter-toml",
   "tree-sitter-html", "tree-sitter-css"
 ] }
@@ -26,6 +27,14 @@ same-file = "1"
 sha2 = "0.10"
 url = "2"
 regex = "1"
+base64 = "0.22"
+percent-encoding = "2"
+similar = "2.7"
+tree-sitter-xml = "0.7"
+tree-sitter-properties = "0.3"
+tree-sitter-ini = "1.4"
+renamore = "0.3.2"
+unicode-width = "0.2"
 fancy-regex = "=0.21.0"
 unicode-segmentation = "1"
 unicode-normalization = "0.1.25"

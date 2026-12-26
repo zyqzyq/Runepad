@@ -4,6 +4,9 @@
 
 ## 渲染和编辑
 
+- 新增的 Tree-sitter 语法使用 Kit 的 SQL、Go、Bash、Java 功能和直接注册的 XML、INI、Properties 解析器。tree-sitter-sequel、go、bash、java、xml、properties 使用 MIT，tree-sitter-ini 使用 Apache-2.0。编译时使用原生 C 工具链，语法表静态链接，预计会增加构建时间和可执行文件体积，尚未做各平台同配置的体积对比。
+- renamore 0.3.2（MIT 或 Apache-2.0）用于独占重命名。不支持该操作的平台或文件系统会报告失败。文本对比使用 similar（Apache-2.0），转换和列宽使用 base64、percent-encoding、unicode-width（MIT 或 Apache-2.0）。这些文本工具复用已有锁定依赖。工具链仍为 Rust 1.100.0，没有新增 UI 运行时或常驻服务。
+
 - [GPUI 0.3.0](https://docs.rs/crate/gpui/0.3.0) 通过 [GPUI Kit 1.0.0](https://docs.rs/crate/gpui-kit/1.0.0) 的 gpui-pre 特性启用。Kit 管理 EditorState、文本布局、IME、输入事务和高亮标记。实际锁定 ropey 2.0.0-beta.1 和 tree-sitter 0.27.3。
 - notify 9.0.1 与 async-channel 2.5.0 连接系统文件事件和 GPUI。rfd 负责文件选择和确认框。保存受阻时，Windows 和 macOS 用 GPUI 原生提示，Linux 用 rfd 和 Zenity。encoding_rs、same-file、tempfile、BLAKE3 和 SHA-256 用于编码、保存与迁移验证。sys-locale 提供首次语言偏好。
 - 普通查找使用 unicode-normalization 0.1.25（MIT 或 Apache-2.0）做 NFKD 分解，兼容 Rust 1.36 及以上。复用已锁定的 tinyvec，Unicode 表静态链接到 EXE。新增依赖和本轮代码的合计体积变化见[平迁记录](GPUI-PARITY.md)。

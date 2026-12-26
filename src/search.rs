@@ -46,12 +46,6 @@ pub(super) fn bind(cx: &mut App) {
     keys::bind(cx);
 }
 
-fn word_rules(doc: &Document, scratch: Option<&session::Scratch>) -> WordRules {
-    // Large documents can run without a highlighter. A Save As may also
-    // change the extension without advancing the editor revision.
-    WordRules::for_language(syntax_language(doc.path.as_deref(), scratch))
-}
-
 pub(super) struct Panel {
     focus: FocusHandle,
     query: Entity<InputState>,
@@ -308,7 +302,7 @@ impl Workspace {
             s.close_search(cx);
             // A pending Select All Matches can finish while the user is
             // filtering tabs. Its completion must never divert typing.
-            if self.navigator.is_none() {
+            if self.navigator.is_none() && !self.explore.visible() {
                 s.focus_handle(cx).focus(w, cx);
             }
         });
@@ -320,7 +314,7 @@ impl Workspace {
             return;
         }
         let tab = &mut self.tabs[self.layout.active];
-        let words = word_rules(&tab.doc, tab.scratch.as_ref());
+        let words = WordRules::for_language(tab.syntax());
         let Some(panel) = tab
             .search
             .as_mut()
@@ -368,7 +362,7 @@ impl Workspace {
                 let Some(tab) = s.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
                 };
-                let words = word_rules(&tab.doc, tab.scratch.as_ref());
+                let words = WordRules::for_language(tab.syntax());
                 let Some(panel) = tab.search.as_mut().filter(|p| p.request == token) else {
                     return;
                 };

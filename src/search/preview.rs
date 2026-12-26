@@ -108,11 +108,12 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(self.layout.active) else {
             return;
         };
+        let lang = tab.syntax();
         let Some(p) = tab.search.as_mut().filter(|p| p.open && p.line.is_none()) else {
             return;
         };
         if p.options.word {
-            p.sync_words(word_rules(&tab.doc, tab.scratch.as_ref()), cx);
+            p.sync_words(WordRules::for_language(lang), cx);
         }
         let query = p.query.read(cx).value();
         let state = tab.editor.read(cx);

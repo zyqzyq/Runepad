@@ -214,6 +214,10 @@ impl Root {
 }
 
 impl Tree {
+    pub(super) fn adding_folders(&self) -> bool {
+        !self.batches.is_empty()
+    }
+
     fn next(&mut self) -> u64 {
         self.serial += 1;
         self.serial
@@ -278,14 +282,40 @@ impl Workspace {
     pub(super) fn refresh_visible(&mut self, path: &Path, cx: &mut Cx) {
         for i in 0..self.tree.roots.len() {
             let root = &mut self.tree.roots[i];
-            if root.entries.contains_key(path) || root.errors.contains_key(path) {
-                if root.requests.contains_key(path) {
-                    root.recheck.insert(path.to_owned());
-                } else {
-                    let id = root.id;
-                    self.list_dir(id, path.to_owned(), cx);
-                }
+            if root.requests.contains_key(path) {
+                // A tree operation may finish while an initial read is still
+                // in flight, before any listing or watcher exists.
+                root.recheck.insert(path.to_owned());
+            } else if root.entries.contains_key(path) || root.errors.contains_key(path) {
+                let id = root.id;
+                self.list_dir(id, path.to_owned(), cx);
             }
+        }
+    }
+
+    // Only our own successful rename proves the identity of the moved
+    // branch. Keep each root's expansion hints, even for collapsed roots.
+    pub(super) fn rename_branch(&mut self, before: &Path, after: &Path, cx: &mut Cx) {
+        let mut changed = false;
+        for root in &mut self.tree.roots {
+            if !root.open.iter().any(|p| p.starts_with(before)) {
+                continue;
+            }
+            root.invalidate(before);
+            root.open = std::mem::take(&mut root.open)
+                .into_iter()
+                .map(|p| match p.strip_prefix(before) {
+                    Ok(tail) if tail.as_os_str().is_empty() => after.to_owned(),
+                    Ok(tail) => after.join(tail),
+                    Err(_) => p,
+                })
+                .collect();
+            root.rebuild();
+            changed = true;
+        }
+        if changed {
+            self.save_folders(cx);
+            self.update_tree(cx);
         }
     }
 

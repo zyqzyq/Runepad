@@ -42,6 +42,11 @@ gpui_kit::actions!(
         Quit,
         Preferences,
         ClearRecent,
+        CrossSearch,
+        ReopenClosed,
+        MarkLine,
+        NextMark,
+        PreviousMark,
         CloseFolder,
         FindNext,
         FindPrevious
@@ -49,6 +54,7 @@ gpui_kit::actions!(
 );
 
 pub(super) fn bind(cx: &mut App) {
+    desk::register();
     navigator::bind(cx);
     let scope = Some("Runepad");
     macro_rules! primary {
@@ -71,6 +77,11 @@ pub(super) fn bind(cx: &mut App) {
         primary!("o", &Open),
         primary!("shift-o", &Folder),
         primary!("shift-e", &RevealFile),
+        primary!("shift-f", &CrossSearch),
+        primary!("shift-t", &ReopenClosed),
+        primary!("f2", &MarkLine),
+        KeyBinding::new("f2", NextMark, scope),
+        KeyBinding::new("shift-f2", PreviousMark, scope),
         primary!("s", &Save),
         primary!("shift-s", &SaveAs),
         primary!("alt-s", &SaveAll),
@@ -233,11 +244,37 @@ impl Workspace {
         path_hints(self.tabs.iter().filter_map(|tab| tab.doc.path.as_deref()))
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Cx) {
-        self.layout.collapsed = !self.focus_mode && !self.layout.collapsed;
+    pub(super) fn pane_widths(&self, viewport: Size<Pixels>) -> (Pixels, Pixels) {
+        let preview = self.previewer.width(viewport);
+        let tree = self.explorer_width(viewport.width);
+        if self.focus_mode || tree == px(0.) {
+            return (px(0.), preview);
+        }
+        if self.previewer.is_open() && viewport.width - preview < px(680.) {
+            if self.previewer.prefer_tree {
+                return (tree, px(0.));
+            }
+            return (px(0.), preview);
+        }
+        (tree, preview)
+    }
+
+    pub(super) fn show_sidebar(&mut self, cx: &mut Cx) {
+        self.layout.collapsed = false;
         self.focus_mode = false;
-        self.schedule(cx);
+        self.previewer.prefer_tree = true;
         cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, w: &Window, cx: &mut Cx) {
+        if self.pane_widths(w.viewport_size()).0 == px(0.) {
+            self.show_sidebar(cx);
+        } else {
+            self.layout.collapsed = true;
+            self.previewer.prefer_tree = false;
+            cx.notify();
+        }
+        self.schedule(cx);
     }
 
     // This is a transient presentation state. Never persist hidden panels
@@ -449,9 +486,9 @@ impl Workspace {
                                 self.tr("资源管理器", "Explorer"),
                                 &Sidebar,
                             ),
-                            !self.layout.collapsed,
+                            self.pane_widths(w.viewport_size()).0 > px(0.),
                         )
-                        .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx))),
                     )
                 })
                 .when(full, |bar| {
@@ -563,6 +600,9 @@ impl Workspace {
             self.tabs.iter().position(|t| t.id == source),
             self.tabs.iter().position(|t| t.id == target),
         ) {
+            if self.tabs[from].tools.pinned != self.tabs[to].tools.pinned {
+                return;
+            }
             let active = self.tabs[self.layout.active].id;
             let moved = self.tabs.remove(from);
             self.tabs.insert(to, moved);
@@ -600,6 +640,7 @@ impl Workspace {
     // async callback that could steal focus from a different document.
     pub(super) fn focus_before_open(&self, w: &mut Window, cx: &mut Cx) {
         if !self.composing(cx)
+            && !self.explore.visible()
             && let Some(tab) = self.tabs.get(self.layout.active)
         {
             tab.editor.focus_handle(cx).focus(w, cx);
@@ -873,7 +914,8 @@ impl Workspace {
             })
             .when(!compact, |el| {
                 el.child(separator(p))
-                    .child(div().text_color(p.accent).child(language))
+                    .child(button("status-language",language,self.tr("切换语言模式","Change language mode")).text_color(p.accent)
+                          .dropdown_menu_with_anchor(Anchor::BottomRight,self.menu(Panel::Language,cx)))
             })
     }
 }
@@ -882,12 +924,9 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = Palette::new(cx);
         let viewport = w.viewport_size();
-        let explorer = if self.focus_mode {
-            px(0.)
-        } else {
-            self.explorer_width(viewport.width)
-        };
-        let width = viewport.width - explorer;
+        self.preview_edited(cx);
+        let (explorer, preview_width) = self.pane_widths(viewport);
+        let width = (viewport.width - explorer - preview_width).max(px(1.));
         let root = v_flex()
             .id("runepad")
             .size_full()
@@ -1009,6 +1048,9 @@ impl Render for Workspace {
                         el.mx(((width - px(880.)) * 0.5).max(px(0.)))
                     })
                     .child(editor)
+                    .when(self.layout.whitespace, |el| {
+                        el.child(desk::line_ends(tab.editor.clone(), p.sub))
+                    })
                     .when(tab.placeholder() && !tab.awaiting_restore(), |el| {
                         let id = tab.id;
                         el.child(
@@ -1045,56 +1087,77 @@ impl Render for Workspace {
         // Kit blocks native input in read-only mode. Workspace commands can
         // also edit programmatically (line operations, comments and replace).
         let root = root
-            .key_context(if self.navigator.is_some() {
+            .key_context(if self.explore.visible() {
+                "RunepadExplore"
+            } else if self.navigator.is_some() {
                 "RunepadNavigator"
             } else {
                 "Runepad"
             })
-            .when(!tab.placeholder() && self.navigator.is_none(), |root| {
-                self.search_keys(root, cx)
-                    .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
-            })
+            .when(
+                !tab.placeholder() && self.navigator.is_none() && !self.explore.visible(),
+                |root| {
+                    self.search_keys(root, cx)
+                        .on_action(cx.listener(|s, _: &Comment, w, cx| s.comment(w, cx)))
+                },
+            )
             .on_action(cx.listener(|s, _: &Quit, w, cx| {
                 s.record_bounds(w, cx);
                 if s.flush(cx) {
                     w.remove_window()
                 }
             }));
-        let root = root.when(self.navigator.is_none(), |root| {
-            let root = root
-                .on_action(cx.listener(|s, _: &SwitchTab, w, cx| s.show_navigator(w, cx)))
-                .on_action(cx.listener(|s, _: &FocusMode, w, cx| s.toggle_focus_mode(w, cx)))
-                .on_action(cx.listener(|s, _: &Preferences, w, cx| s.settings_dialog(w, cx)))
-                .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))
-                .on_action(cx.listener(|s, _: &Appearance, w, cx| s.cycle_theme(w, cx)))
-                .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
-                .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
-                .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)));
-            root.on_action(
-                cx.listener(|s, a: &menus::OpenRecent, w, cx| s.open_recent(a.0.clone(), w, cx)),
-            )
-            .on_action(cx.listener(|s, _: &ClearRecent, _, cx| s.clear_recent(cx)))
-            .on_action(cx.listener(|s, _: &CloseFolder, _, cx| s.close_folder(cx)))
-            .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
-            .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
-            .on_action(cx.listener(|s, _: &Folder, w, cx| s.pick_folder(w, cx)))
-            .on_action(cx.listener(|s, _: &AddFolder, w, cx| s.add_folder(w, cx)))
-            .on_action(cx.listener(|s, _: &RevealFile, _, cx| s.reveal_active(cx)))
-            .on_action(
-                cx.listener(|s, _: &Save, w, cx| s.save(s.layout.active, false, false, w, cx)),
-            )
-            .on_action(
-                cx.listener(|s, _: &SaveAs, w, cx| s.save(s.layout.active, true, false, w, cx)),
-            )
-            .on_action(cx.listener(|s, _: &Close, w, cx| s.request_close(s.layout.active, w, cx)))
-            .on_action(cx.listener(|s, _: &NextTab, w, cx| s.step(true, w, cx)))
-            .on_action(cx.listener(|s, _: &PrevTab, w, cx| s.step(false, w, cx)))
-            .on_action(cx.listener(|s, _: &Sidebar, _, cx| s.toggle_sidebar(cx)))
-            .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
-                s.drop_paths(paths.paths().to_vec(), w, cx)
-            }))
-        });
+        let root = root.when(
+            self.navigator.is_none() && !self.explore.visible(),
+            |root| {
+                let root = root
+                    .on_action(cx.listener(|s, _: &CrossSearch, w, cx| {
+                        s.show_explore(explore::Scope::Folders, w, cx)
+                    }))
+                    .on_action(cx.listener(|s, _: &ReopenClosed, w, cx| s.reopen_closed(w, cx)))
+                    .on_action(cx.listener(|s, _: &MarkLine, _, cx| s.toggle_bookmark(cx)))
+                    .on_action(cx.listener(|s, _: &NextMark, w, cx| s.go_bookmark(true, w, cx)))
+                    .on_action(
+                        cx.listener(|s, _: &PreviousMark, w, cx| s.go_bookmark(false, w, cx)),
+                    )
+                    .on_action(cx.listener(|s, _: &SwitchTab, w, cx| s.show_navigator(w, cx)))
+                    .on_action(cx.listener(|s, _: &FocusMode, w, cx| s.toggle_focus_mode(w, cx)))
+                    .on_action(cx.listener(|s, _: &Preferences, w, cx| s.settings_dialog(w, cx)))
+                    .on_action(cx.listener(|s, _: &Wrap, w, cx| s.toggle_wrap(w, cx)))
+                    .on_action(cx.listener(|s, _: &Appearance, w, cx| s.cycle_theme(w, cx)))
+                    .on_action(cx.listener(|s, _: &ZoomIn, _, cx| s.zoom(1, cx)))
+                    .on_action(cx.listener(|s, _: &ZoomOut, _, cx| s.zoom(-1, cx)))
+                    .on_action(cx.listener(|s, _: &ResetZoom, _, cx| s.zoom(0, cx)));
+                root.on_action(
+                    cx.listener(|s, a: &menus::OpenRecent, w, cx| {
+                        s.open_recent(a.0.clone(), w, cx)
+                    }),
+                )
+                .on_action(cx.listener(|s, _: &ClearRecent, _, cx| s.clear_recent(cx)))
+                .on_action(cx.listener(|s, _: &CloseFolder, _, cx| s.close_folder(cx)))
+                .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
+                .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
+                .on_action(cx.listener(|s, _: &Folder, w, cx| s.pick_folder(w, cx)))
+                .on_action(cx.listener(|s, _: &AddFolder, w, cx| s.add_folder(w, cx)))
+                .on_action(cx.listener(|s, _: &RevealFile, _, cx| s.reveal_active(cx)))
+                .on_action(
+                    cx.listener(|s, _: &Save, w, cx| s.save(s.layout.active, false, false, w, cx)),
+                )
+                .on_action(
+                    cx.listener(|s, _: &SaveAs, w, cx| s.save(s.layout.active, true, false, w, cx)),
+                )
+                .on_action(
+                    cx.listener(|s, _: &Close, w, cx| s.request_close(s.layout.active, w, cx)),
+                )
+                .on_action(cx.listener(|s, _: &NextTab, w, cx| s.step(true, w, cx)))
+                .on_action(cx.listener(|s, _: &PrevTab, w, cx| s.step(false, w, cx)))
+                .on_action(cx.listener(|s, _: &Sidebar, w, cx| s.toggle_sidebar(w, cx)))
+                .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
+                .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
+                    s.drop_paths(paths.paths().to_vec(), w, cx)
+                }))
+            },
+        );
         root.child(self.title_bar(w, p, cx))
             .child(
                 h_flex()
@@ -1102,15 +1165,19 @@ impl Render for Workspace {
                     .min_h_0()
                     .flex_1()
                     .w_full()
-                    .when(!self.focus_mode && !self.layout.collapsed, |el| {
-                        el.child(self.sidebar(explorer, cx))
-                    })
-                    .child(body),
+                    .when(explorer > px(0.), |el| el.child(self.sidebar(explorer, cx)))
+                    .child(body)
+                    .when(preview_width > px(0.), |el| {
+                        el.child(self.render_preview(viewport, p, cx))
+                    }),
             )
             .when(
                 !self.focus_mode || tab.placeholder() || tab.doc.over_open_limit || tab.saving,
                 |el| el.child(self.status(viewport.width, p, cx)),
             )
+            .when(self.explore.visible(), |el| {
+                el.child(self.render_explore(viewport, p, cx))
+            })
             .when(self.navigator.is_some(), |el| {
                 el.child(self.render_navigator(viewport, p, cx))
             })

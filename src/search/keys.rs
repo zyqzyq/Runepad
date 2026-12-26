@@ -403,7 +403,7 @@ impl Workspace {
             return;
         }
         let tab = &self.tabs[self.layout.active];
-        let words = word_rules(&tab.doc, tab.scratch.as_ref());
+        let words = WordRules::for_language(tab.syntax());
         let editor = &tab.editor;
         let state = editor.read(cx);
         let text = state.text();

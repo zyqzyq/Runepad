@@ -9,6 +9,10 @@ pub(super) struct Batch {
 }
 
 impl Tree {
+    pub(crate) fn root_for_file(&self, path: &Path) -> Option<&Path> {
+        self.containing(path).map(|i| self.roots[i].path.as_path())
+    }
+
     fn begin(&mut self, replace: bool) -> u64 {
         if replace {
             self.batches.clear();
@@ -43,6 +47,12 @@ impl Workspace {
 
     pub(crate) fn add_folder(&mut self, w: &mut Window, cx: &mut Cx) {
         self.folder_dialog(false, w, cx)
+    }
+
+    pub(crate) fn open_history_root(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+        if !self.composing(cx) && !self.native_dialog {
+            self.choose_folders(vec![path], true, w, cx);
+        }
     }
 
     fn folder_dialog(&mut self, replace: bool, w: &mut Window, cx: &mut Cx) {
@@ -110,6 +120,26 @@ impl Workspace {
         }
         let token = self.tree.begin(replace);
         let pending = self.pending_save.clone();
+        // A rename in progress might invalidate a just-probed path before
+        // its root is installed. Keep the request's original position in the
+        // queue, including cancellation or removal while we wait.
+        if self.file_action {
+            return self.when_ui_ready(w, cx, move |s, w, cx| {
+                s.probe_paths(token, paths, mixed, pending, w, cx)
+            });
+        }
+        self.probe_paths(token, paths, mixed, pending, w, cx);
+    }
+
+    fn probe_paths(
+        &mut self,
+        token: u64,
+        paths: Vec<PathBuf>,
+        mixed: bool,
+        pending: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let invalid = self.invalid_folder_name();
         let task = cx.background_spawn(async move {
             let mut roots = Vec::new();
@@ -181,6 +211,11 @@ impl Workspace {
             if paths.is_empty() {
                 continue;
             }
+            // Explicit choices update history as one ordered group. Restoring
+            // a session or receiving watch events must not reorder history.
+            for path in paths.iter().take(session::RECENT_LIMIT).rev() {
+                self.remember_root(path);
+            }
             let mut old = if replace {
                 std::mem::take(&mut self.tree.roots)
             } else {
@@ -224,8 +259,7 @@ impl Workspace {
                 self.tree.roots.push(root);
             }
             self.tree.reveal = None;
-            self.layout.collapsed = false;
-            self.focus_mode = false;
+            self.show_sidebar(cx);
             for i in load {
                 let root = &self.tree.roots[i];
                 self.list_dir(root.id, root.path.clone(), cx);
@@ -317,8 +351,7 @@ impl Workspace {
             tab: tab.id,
             retried: HashSet::new(),
         });
-        self.layout.collapsed = false;
-        self.focus_mode = false;
+        self.show_sidebar(cx);
         self.schedule(cx);
         self.advance_reveal(cx);
         self.update_tree(cx);
