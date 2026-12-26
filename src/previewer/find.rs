@@ -83,7 +83,9 @@ impl Previewer {
     }
 
     pub(crate) fn composing(&self, cx: &App) -> bool {
-        matches!(&self.content, Some(Content::Browser(b)) if b.find.as_ref().is_some_and(|f| f.input.read(cx).is_composing()))
+        matches!(&self.content, Some(Content::Browser(b)) if
+            b.find.as_ref().is_some_and(|f| f.input.read(cx).is_composing())
+            || b.filter.as_ref().is_some_and(|f| f.composing(cx)))
     }
 
     pub(crate) fn browser_focused(&self, w: &Window, cx: &App) -> bool {
@@ -104,6 +106,7 @@ impl Workspace {
         let Some(Content::Browser(b)) = &mut self.previewer.content else {
             return;
         };
+        b.selection = tail::Selection::default();
         let f = b.find.get_or_insert_with(|| {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
@@ -203,6 +206,7 @@ impl Workspace {
         // A result always belongs to a fixed file, never to an advancing tail.
         self.previewer.task = None;
         self.previewer.serial = self.previewer.serial.wrapping_add(1);
+        b.filter = None;
         b.following = false;
         b.paused = false;
         b.pending = None;

@@ -1,5 +1,12 @@
 use super::*;
-use component::{Disableable, h_flex, input, text::TextView, tooltip::Tooltip, v_flex};
+use component::{
+    Disableable, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex, input,
+    text::TextView,
+    tooltip::Tooltip,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder;
 use ui::{Palette, icon, tool};
 
@@ -426,6 +433,7 @@ impl Workspace {
             .id("file-browser")
             .track_focus(&browser.focus)
             .key_context("ReadOnlyBrowser")
+            .on_key_down(cx.listener(|s, event, w, cx| s.log_key(event, w, cx)))
             .capture_action(cx.listener(|s, _: &input::Search, w, cx| {
                 cx.stop_propagation();
                 s.show_file_find(w, cx);
@@ -435,10 +443,16 @@ impl Workspace {
                 if s.composing(cx) {
                     return;
                 }
-                if matches!(&s.previewer.content, Some(Content::Browser(b)) if b.find.is_some()) {
-                    s.hide_file_find(w, cx);
-                } else {
-                    s.focus_before_open(w, cx);
+                if let Some(Content::Browser(b)) = &s.previewer.content {
+                    if b.find.is_some() {
+                        s.hide_file_find(w, cx);
+                    } else if !b.selection.rows.is_empty() {
+                        s.clear_log_selection(cx);
+                    } else if b.filter.is_some() {
+                        s.toggle_log_filter(w, cx);
+                    } else {
+                        s.focus_before_open(w, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|s, _: &ui::FindNext, w, cx| s.step_file_hit(true, w, cx)))
@@ -452,7 +466,25 @@ impl Workspace {
                     .bg(p.strip)
                     .text_size(px(12.))
                     .text_color(p.sub)
-                    .child(label("preview-path", &menus::display_path(&path), None)),
+                    .child(label("preview-path", &menus::display_path(&path), None))
+                    .when(browser.following && browser.find.is_none(), |row| {
+                        let active = browser.filter.is_some();
+                        let hint =
+                            self.tr("筛选日志，继续实时跟踪", "Filter the log while following");
+                        row.child(
+                            Button::new("tail-filter")
+                                .small()
+                                .compact()
+                                .ghost()
+                                .label(self.tr("筛选", "Filter"))
+                                .tooltip(hint)
+                                .accessibility_label(hint)
+                                .selected(active)
+                                .toggled(active)
+                                .when(active, |button| button.bg(p.selected).text_color(p.accent))
+                                .on_click(cx.listener(|s, _, w, cx| s.toggle_log_filter(w, cx))),
+                        )
+                    }),
             );
         if let Some(error) = &browser.error {
             let retry = path.clone();
@@ -478,6 +510,8 @@ impl Workspace {
         }
         if let Some(f) = &browser.find {
             panel = panel.child(self.file_find_view(f, width, height, p, cx));
+        } else if let Some(f) = &browser.filter {
+            panel = panel.child(self.log_filter_controls(browser, f, p, cx));
         }
         let Some(page) = &browser.page else {
             if browser.error.is_none() {
@@ -487,7 +521,7 @@ impl Workspace {
         };
         // Seeking by size keeps multi-gigabyte logs practical without
         // building a line index or reading the skipped pages.
-        if browser.find.is_none() && page.stamp.len > pages::BLOCK {
+        if browser.find.is_none() && browser.filter.is_none() && page.stamp.len > pages::BLOCK {
             let track = std::rc::Rc::new(std::cell::Cell::new(None));
             let measured = track.clone();
             let len = page.stamp.len;
@@ -588,6 +622,15 @@ impl Workspace {
             ("play", self.tr("跳到末尾并跟踪", "Follow from end"))
         };
         let clip = page.clone();
+        let filtered = browser.filter_view().cloned();
+        let copy = if browser.filter.is_some() {
+            self.tr(
+                "复制当前页筛选后显示的行",
+                "Copy visible lines after filtering this page",
+            )
+        } else {
+            self.tr("复制当前页", "Copy page")
+        };
         nav = nav
             .child(
                 tool("follow", glyph, hint).on_click(cx.listener(move |s, _, _, cx| {
@@ -600,18 +643,41 @@ impl Workspace {
                 })),
             )
             .child(
-                tool("copy-page", "copy", self.tr("复制当前页", "Copy page")).on_click(
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(clip.text.clone()))
-                    },
-                ),
+                tool("copy-page", "copy", copy)
+                    .disabled(
+                        browser.filter.is_some()
+                            && filtered
+                                .as_ref()
+                                .is_none_or(|index| index.visible.is_empty()),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let Some(Content::Browser(b)) = &s.previewer.content else {
+                            return;
+                        };
+                        // A rule edit or page swap may arrive after this button
+                        // was painted. Never fall back to copying hidden lines.
+                        if !b.displays(&clip, filtered.as_ref()) {
+                            return;
+                        }
+                        let text = filtered
+                            .as_ref()
+                            .map_or_else(|| clip.text.clone(), |index| index.visible_text());
+                        cx.write_to_clipboard(ClipboardItem::new_string(text))
+                    })),
             );
-        let status = if let Some(latest) = &browser.pending {
+        let status = if let Some(latest) = browser.pending.as_ref().filter(|_| browser.paused) {
             match browser.additions {
                 Some((lines, lower)) => {
                     let more = if lower { "+" } else { "" };
+                    let matches = browser.added_matches().map_or_else(String::new, |hits| {
+                        let clipped = latest.start == page.end
+                            && !page.text.is_empty()
+                            && !page.text.ends_with('\n');
+                        let more = if lower || clipped { "+" } else { "" };
+                        format!("+{hits}{more} {} · ", self.tr("命中", "hits"))
+                    });
                     format!(
-                        "+{lines}{more} {} · +{} B",
+                        "{matches}+{lines}{more} {} · +{} B",
                         self.tr("行", "lines"),
                         latest.stamp.len - total
                     )
@@ -643,16 +709,46 @@ impl Workspace {
                 .child(div().p_2().child(self.tr("文件为空", "Empty file")))
                 .into_any_element();
         }
+        let filter = if browser.find.is_none() && browser.filter.is_some() {
+            let Some(view) = browser.filter_view() else {
+                return panel.into_any_element();
+            };
+            if view.visible.is_empty() {
+                return panel
+                    .child(
+                        div()
+                            .p_2()
+                            .child(self.tr("末页暂无匹配行", "No matches on this tail page")),
+                    )
+                    .into_any_element();
+            }
+            Some(view.clone())
+        } else {
+            None
+        };
+        let count = filter
+            .as_ref()
+            .map_or(page.rows.len(), |view| view.visible.len());
+        let selected = browser.selection.rows.clone();
+        let can_select = browser.find.is_none();
+        if !selected.is_empty() {
+            panel = panel.child(self.log_selection_controls(selected.len(), p, cx));
+        }
         let font = self.editor_font.clone();
         let chunk = page.clone();
         let active = browser.find.as_ref().and_then(|f| f.highlight.clone());
         let focus = browser.focus.clone();
+        let weak = cx.weak_entity();
         panel
             .child(
-                uniform_list("page-rows", chunk.rows.len(), move |range, _, _| {
+                uniform_list("page-rows", count, move |range, _, _| {
                     range
                         .filter_map(|i| {
-                            let row = chunk.rows.get(i)?;
+                            let index = match &filter {
+                                Some(view) => *view.visible.get(i)?,
+                                None => i,
+                            };
+                            let row = chunk.rows.get(index)?;
                             let line = &chunk.text[row.clone()];
                             let offset = chunk.start + row.start as u64;
                             let span = active.as_ref().and_then(|hit| {
@@ -660,16 +756,26 @@ impl Workspace {
                                 let end = hit.end.saturating_sub(offset).min(line.len() as u64);
                                 (start < end).then_some(start as usize..end as usize)
                             });
-                            let color = if line.contains("ERROR") {
+                            let color = if filter.is_some() {
+                                p.ink
+                            } else if line.contains("ERROR") {
                                 Hsla::from(rgb(0xdc5361))
                             } else if line.contains("WARN") {
                                 p.folder
                             } else {
                                 p.ink
                             };
+                            let highlight = span.is_some()
+                                || tail::Selection::selected(&selected, &chunk, index);
+                            let styled = if let Some(filter) = &filter {
+                                filter.styled(line, offset, p)
+                            } else {
+                                super::find::marked(line, span, p)
+                            };
                             Some(
                                 div()
                                     .id(("page-line", i))
+                                    .test_support()
                                     .h(px(23.))
                                     .px_2()
                                     .w_full()
@@ -678,8 +784,27 @@ impl Workspace {
                                     .text_color(color)
                                     .whitespace_nowrap()
                                     .overflow_x_scroll()
-                                    .when(span.is_some(), |el| el.bg(p.selected))
-                                    .child(super::find::marked(line, span, p)),
+                                    .when(highlight, |el| el.bg(p.selected))
+                                    .when(can_select, |el| {
+                                        let weak = weak.clone();
+                                        let page = chunk.clone();
+                                        let filter = filter.clone();
+                                        el.cursor_pointer()
+                                            .role(Role::ListBoxOption)
+                                            .aria_selected(highlight)
+                                            .on_click(move |event, _, cx| {
+                                                let _ = weak.update(cx, |s, cx| {
+                                                    s.select_log_line(
+                                                        &page,
+                                                        filter.as_ref(),
+                                                        i,
+                                                        event.modifiers().shift,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                    })
+                                    .child(styled),
                             )
                         })
                         .collect::<Vec<_>>()

@@ -8,6 +8,7 @@ mod find;
 mod pages;
 mod render;
 mod search;
+mod tail;
 
 const MAX_DIFF_BYTES: usize = storage::OPEN_LIMIT as usize;
 
@@ -71,6 +72,8 @@ struct Browser {
     path: PathBuf,
     focus: FocusHandle,
     find: Option<Box<find::FileFind>>,
+    filter: Option<Box<tail::Panel>>,
+    selection: tail::Selection,
     following: bool,
     paused: bool,
     page: Option<Arc<pages::Page>>,
@@ -100,6 +103,8 @@ pub(super) struct Previewer {
     content: Option<Content>,
     task: Option<Task<()>>,
     scroll: UniformListScrollHandle,
+    // Explicitly saved log filters live only for this window's lifetime.
+    tail_rules: Vec<tail::Rule>,
 }
 
 impl Previewer {
@@ -135,12 +140,25 @@ impl Previewer {
         match result {
             Ok(Some(page)) => {
                 b.error = None;
-                if b.paused
+                // Keep the displayed snapshot until its replacement has a
+                // matching filter index. A click can still freeze this page.
+                if (b.paused || b.filter.is_some())
                     && let Some(visible) = &b.page
                 {
-                    b.additions = page.additions(visible);
+                    // Once a truncation/rotation has been observed, subsequent
+                    // growth cannot safely be counted against the frozen page.
+                    let replaced = b.pending.as_ref().is_some_and(|prior| {
+                        b.additions.is_none()
+                            || (page.stamp != prior.stamp && page.additions(prior).is_none())
+                    });
+                    b.additions = if replaced {
+                        None
+                    } else {
+                        page.additions(visible)
+                    };
                     b.pending = Some(Arc::new(page));
                 } else {
+                    b.selection = tail::Selection::default();
                     b.page = Some(Arc::new(page));
                     if b.following {
                         self.scroll.scroll_to_bottom();
@@ -165,10 +183,8 @@ impl Previewer {
         {
             b.paused = paused;
             if !paused {
-                if let Some(latest) = b.pending.take() {
-                    b.page = Some(latest);
-                    b.additions = None;
-                }
+                b.selection = tail::Selection::default();
+                b.advance_tail();
                 self.scroll.scroll_to_bottom();
             }
         }
@@ -433,6 +449,8 @@ impl Workspace {
             path: path.clone(),
             focus,
             find: None,
+            filter: None,
+            selection: tail::Selection::default(),
             following,
             paused: false,
             page: None,
@@ -467,6 +485,7 @@ impl Workspace {
                         return false;
                     }
                     if s.previewer.receive_page(result) {
+                        s.refresh_log_filter(cx);
                         cx.notify();
                     }
                     following

@@ -467,6 +467,286 @@ fn markdown_preview_tracks_active_revisions_and_does_not_enter_snapshots(cx: &mu
 }
 
 #[gpui_kit::test]
+fn live_tail_filters_pause_count_resume_and_keep_selected_snapshot(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "unsaved left");
+    let path = app._home.path().join("live.log");
+    let original = "info\nERROR 1\nERROR heartbeat\n超时 2\nER";
+    fs::write(&path, original).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open_read_only(path.clone(), true, w, cx));
+    })
+    .unwrap();
+    let render = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        app.render(cx);
+        app.render(cx);
+    };
+    render(cx);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(app.window.into(), |_, w, cx| w.click(id, cx))
+            .unwrap();
+        render(cx);
+    };
+    click(cx, "tail-filter");
+    app.input(cx, "error|超时");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let Some(Content::Browser(b)) = &app.view.read(cx).previewer.content else {
+            panic!()
+        };
+        let field = b.filter.as_ref().unwrap().exclude.clone();
+        field.update(cx, |q, cx| q.set_value("heartbeat", w, cx));
+    })
+    .unwrap();
+    render(cx);
+    browser(cx, &app, |b| {
+        assert!(b.following && !b.paused);
+        assert_eq!(b.filter_view().unwrap().visible_text(), "ERROR 1\n超时 2");
+    });
+    click(cx, "tail-save");
+    click(cx, "tail-case");
+    browser(cx, &app, |b| {
+        assert_eq!(b.filter_view().unwrap().visible_text(), "超时 2")
+    });
+    click(cx, "tail-next-rule");
+    click(cx, "tail-only");
+    browser(cx, &app, |b| {
+        assert_eq!(
+            b.filter_view().unwrap().visible_text(),
+            "info\nERROR 1\n超时 2\nER"
+        )
+    });
+    click(cx, "tail-only");
+    click(cx, "follow");
+    fs::write(&path, format!("{original}ROR 3\ninfo\n超时 4\n")).unwrap();
+    cx.executor().advance_clock(Duration::from_millis(900));
+    render(cx);
+    browser(cx, &app, |b| {
+        assert!(b.paused);
+        assert_eq!(b.filter_view().unwrap().visible_text(), "ERROR 1\n超时 2");
+        assert_eq!(b.added_matches(), Some(2));
+    });
+    click(cx, "follow");
+    browser(cx, &app, |b| {
+        assert!(!b.paused);
+        assert_eq!(
+            b.filter_view().unwrap().visible_text(),
+            "ERROR 1\n超时 2\nERROR 3\n超时 4"
+        );
+    });
+    for row in [0usize, 2] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.click(("page-line", row), cx)
+        })
+        .unwrap();
+        render(cx);
+    }
+    browser(cx, &app, |b| {
+        assert!(b.paused && b.selection.rows.len() == 2)
+    });
+    fs::write(&path, "new\n").unwrap();
+    cx.executor().advance_clock(Duration::from_millis(900));
+    render(cx);
+    browser(cx, &app, |b| {
+        assert!(b.pending.is_some() && b.added_matches().is_none())
+    });
+    click(cx, "extract-page-selection");
+    assert_eq!(app.text(cx), "ERROR 1\nERROR 3");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "unsaved left");
+    click(cx, "follow");
+    browser(cx, &app, |b| {
+        assert!(b.filter_view().unwrap().visible.is_empty());
+        assert!(b.selection.rows.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn tail_advances_only_with_its_index_and_coalesces_polls_while_filtering(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("busy.log");
+    fs::write(&path, "info\nERROR 1\n").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), true, w, cx);
+            s.toggle_log_filter(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "ERROR");
+    cx.run_until_parked();
+    let poll = |count: usize| {
+        let mut text = "info\n".to_owned();
+        for n in 1..=count {
+            text.push_str(&format!("ERROR {n}\n"));
+        }
+        fs::write(&path, text).unwrap();
+        pages::read(&path, pages::Location::End, None).unwrap()
+    };
+    let (page, index) = cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            let Some(Content::Browser(b)) = &s.previewer.content else {
+                panic!()
+            };
+            let page = b.page.clone().unwrap();
+            let index = b.filter_view().unwrap().clone();
+            assert_eq!(index.visible_text(), "ERROR 1");
+            for n in 2..=3 {
+                assert!(s.previewer.receive_page(Ok(poll(n))));
+                s.refresh_log_filter(cx);
+                let Some(Content::Browser(b)) = &s.previewer.content else {
+                    panic!()
+                };
+                assert!(b.displays(&page, Some(&index)));
+                assert!(!b.displays(&page, None));
+            }
+            // Freeze the still-visible snapshot before either worker can publish.
+            s.select_log_line(&page, Some(&index), 0, false, cx);
+            (page, index)
+        })
+    });
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert!(b.paused && b.displays(&page, Some(&index)));
+        assert_eq!(b.selection.rows.len(), 1);
+        assert_eq!(b.added_matches(), Some(2));
+    });
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.previewer.receive_page(Ok(poll(4))));
+            s.refresh_log_filter(cx);
+            s.previewer.pause(false);
+            let Some(Content::Browser(b)) = &s.previewer.content else {
+                panic!()
+            };
+            assert!(b.displays(&page, Some(&index)) && b.selection.rows.is_empty());
+            assert!(s.previewer.receive_page(Ok(poll(5))));
+            s.refresh_log_filter(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            // Discard a delayed click from the previous rendered page.
+            s.select_log_line(&page, Some(&index), 0, false, cx);
+            let Some(Content::Browser(b)) = &s.previewer.content else {
+                panic!()
+            };
+            assert!(!b.paused && b.pending.is_none() && b.selection.rows.is_empty());
+            assert_eq!(b.filter_view().unwrap().visible.len(), 5);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn log_filter_composition_blocks_mode_changes_and_rule_is_reusable(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("filter.log");
+    fs::write(&path, "错误\ninfo\n").unwrap();
+    let open = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.open_read_only(path.clone(), true, w, cx);
+                s.toggle_log_filter(w, cx);
+                let Some(Content::Browser(b)) = &s.previewer.content else {
+                    panic!()
+                };
+                b.filter.as_ref().unwrap().include.clone()
+            })
+        })
+        .unwrap()
+    };
+    let field = open(cx);
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        field.update(cx, |q, cx| {
+            q.replace_and_mark_text_in_range(None, "cuo", Some(3..3), w, cx)
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    app.key(cx, "escape");
+    app.shortcut(cx, "f");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(app.view.read(cx).composing(cx));
+        assert!(field.focus_handle(cx).is_focused(w));
+        field.update(cx, |q, cx| q.replace_text_in_range(None, "错误", w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("tail-save", cx))
+        .unwrap();
+    cx.update(|cx| app.view.update(cx, |s, _| s.previewer.reset(None)));
+    let next = open(cx);
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("tail-next-rule", cx))
+        .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update(|cx| assert_eq!(next.read(cx).value().as_ref(), "错误"));
+    browser(cx, &app, |b| {
+        assert_eq!(b.filter_view().unwrap().visible_text(), "错误")
+    });
+    for width in [400., 640., 1100.] {
+        cx.simulate_window_resize(app.window.into(), size(px(width), px(420.)));
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, _| {
+            let pane = w.find("preview-pane").bounds();
+            for id in [
+                "tail-filter",
+                "tail-case",
+                "tail-only",
+                "tail-save",
+                "tail-next-rule",
+                "follow",
+            ] {
+                assert!(pane.contains(&w.find(id).bounds().center()), "{id} {width}");
+            }
+        })
+        .unwrap();
+    }
+    app.shortcut(cx, "f");
+    app.input(cx, "info");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert!(!b.following && b.filter.is_none());
+        assert_eq!(b.find.as_ref().unwrap().selected, Some(0));
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_selection_expands_in_the_frozen_page(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("keys.log");
+    fs::write(&path, "first\nsecond\nthird\n").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open_read_only(path, true, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.key(cx, "up");
+    app.key(cx, "shift-up");
+    browser(cx, &app, |b| {
+        assert!(b.paused);
+        assert_eq!(b.selection.rows.iter().copied().collect::<Vec<_>>(), [1, 2]);
+    });
+    app.key(cx, "shift-down");
+    browser(cx, &app, |b| assert_eq!(b.selection.rows.len(), 1));
+    app.key(cx, "escape");
+    browser(cx, &app, |b| assert!(b.selection.rows.is_empty()));
+    assert_eq!(app.text(cx), "draft");
+}
+
+#[gpui_kit::test]
 fn paused_follow_preserves_last_view_until_resume_then_closes(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "editing");
     let path = app._home.path().join("growing.log");
