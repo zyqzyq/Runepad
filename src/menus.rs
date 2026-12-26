@@ -47,7 +47,8 @@ pub(super) fn native(layout: &Layout, cx: &App) {
             M::action(tr("切换标签…", "Switch Tab…"), SwitchTab),
             M::submenu(Menu::new(tr("最近打开", "Open Recent")).items(recent)),
             M::action(tr("打开文件夹…", "Open Folder…"), Folder),
-            M::action(tr("关闭文件夹", "Close Folder"), CloseFolder),
+            M::action(tr("添加文件夹…", "Add Folder…"), AddFolder),
+            M::action(tr("关闭所有文件夹", "Close All Folders"), CloseFolder),
             M::separator(),
             M::action(tr("保存", "Save"), Save),
             M::action(tr("另存为…", "Save As…"), SaveAs),
@@ -71,12 +72,13 @@ pub(super) fn native(layout: &Layout, cx: &App) {
         Menu::new(tr("视图", "View")).items([
             M::action(tr("专注模式", "Focus Mode"), FocusMode),
             M::action(tr("资源管理器", "Explorer"), Sidebar),
+            M::action(tr("定位当前文件", "Reveal Active File"), RevealFile),
             M::action(tr("自动换行", "Word Wrap"), Wrap),
         ]),
     ]);
 }
 
-fn item(
+pub(super) fn item(
     label: impl Into<SharedString>,
     weak: &WeakEntity<Workspace>,
     f: impl Fn(&mut Workspace, &mut Window, &mut Cx) + 'static,
@@ -164,10 +166,13 @@ impl Workspace {
                             },
                         )
                         .menu(tr("打开文件夹…", "Open Folder…"), Box::new(Folder))
+                        .menu(tr("添加文件夹…", "Add Folder…"), Box::new(AddFolder))
                         .item(
-                            item(tr("关闭文件夹", "Close Folder"), &weak, |s, _, cx| {
-                                s.close_folder(cx)
-                            })
+                            item(
+                                tr("关闭所有文件夹", "Close All Folders"),
+                                &weak,
+                                |s, _, cx| s.close_folder(cx),
+                            )
                             .disabled(layout.root.is_none()),
                         )
                         .separator()
@@ -221,6 +226,10 @@ impl Workspace {
                         tr("资源管理器", "Explorer"),
                         !layout.collapsed,
                         Box::new(Sidebar),
+                    )
+                    .menu(
+                        tr("定位当前文件", "Reveal Active File"),
+                        Box::new(RevealFile),
                     )
                     .menu_with_check(tr("自动换行", "Word Wrap"), layout.wrap, Box::new(Wrap))
                     .item(
@@ -299,7 +308,19 @@ impl Workspace {
                         return m;
                     };
                     let mut m = m.when_some(path, |m, path| {
-                        m.item(Item::new(tr("复制文件路径", "Copy File Path")).on_click(
+                        m.item(item(
+                            tr("在文件树中定位", "Reveal in File Tree"),
+                            &weak,
+                            move |s, w, cx| {
+                                if let Some(index) = s.tabs.iter().position(|t| t.id == id)
+                                    && !s.composing(cx)
+                                {
+                                    s.activate(index, w, cx);
+                                    s.reveal_active(cx);
+                                }
+                            },
+                        ))
+                        .item(Item::new(tr("复制文件路径", "Copy File Path")).on_click(
                             move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(display_path(
                                     &path,

@@ -1,5 +1,5 @@
 use super::{
-    super::{BACKUPS, Store},
+    super::{BACKUPS, FolderRoot, Store},
     *,
 };
 use serde_json::json;
@@ -73,6 +73,15 @@ fn migrates_primary_drafts_not_preview_and_preserves_source() {
     assert_eq!(imported.layout.sidebar_width, 277);
     assert_eq!(imported.layout.root.as_deref(), Some(src.path()));
     assert_eq!(imported.layout.expanded, [src.path().to_owned()]);
+    assert!(imported.layout.root_paths().eq([src.path()]));
+    assert_eq!(
+        imported.layout.folder_roots(),
+        [FolderRoot {
+            path: src.path().to_owned(),
+            expanded: vec![src.path().to_owned()],
+            collapsed: false,
+        }]
+    );
     let window = imported.layout.window.unwrap();
     assert!(window.physical && window.maximized);
     assert_eq!(window.x, -42);

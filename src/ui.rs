@@ -10,8 +10,10 @@ use component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
+mod paths;
 mod tabs;
 mod title_menu;
+pub(crate) use paths::path_hints;
 pub(super) use title_menu::TitleMenu;
 
 gpui_kit::actions!(
@@ -20,6 +22,8 @@ gpui_kit::actions!(
         New,
         Open,
         Folder,
+        AddFolder,
+        RevealFile,
         Save,
         SaveAs,
         Close,
@@ -66,6 +70,7 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new("f11", FocusMode, scope),
         primary!("o", &Open),
         primary!("shift-o", &Folder),
+        primary!("shift-e", &RevealFile),
         primary!("s", &Save),
         primary!("shift-s", &SaveAs),
         primary!("alt-s", &SaveAll),
@@ -223,17 +228,11 @@ fn wide_picker(width: Pixels) -> bool {
         })
 }
 
-// Only duplicate names need a folder hint. Group borrowed names in one
-// pass rather than comparing every pair of tabs on each keystroke.
-fn duplicate_names(tabs: &[Tab]) -> std::collections::HashSet<&std::ffi::OsStr> {
-    let mut seen = std::collections::HashSet::with_capacity(tabs.len());
-    tabs.iter()
-        .filter_map(|t| t.doc.path.as_deref()?.file_name())
-        .filter(|name| !seen.insert(*name))
-        .collect()
-}
-
 impl Workspace {
+    pub(super) fn tab_hints(&self) -> std::collections::HashMap<&Path, String> {
+        path_hints(self.tabs.iter().filter_map(|tab| tab.doc.path.as_deref()))
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Cx) {
         self.layout.collapsed = !self.focus_mode && !self.layout.collapsed;
         self.focus_mode = false;
@@ -368,17 +367,11 @@ impl Workspace {
             .border_color(p.rule);
         if self.focus_mode {
             let exit = self.tr("退出专注", "Exit Focus");
-            let mut title = active.name();
-            if let Some(path) = &active.doc.path
-                && self.tabs.iter().any(|t| {
-                    t.id != active.id
-                        && t.doc.path.as_deref().and_then(Path::file_name) == path.file_name()
-                })
-                && let Some(folder) = path.parent().and_then(Path::file_name)
-            {
-                title.push_str("  ·  ");
-                title.push_str(&folder.to_string_lossy());
-            }
+            let hint = active
+                .doc
+                .path
+                .as_deref()
+                .and_then(|path| self.tab_hints().remove(path));
             return frame.child(
                 h_flex()
                     .flex_1()
@@ -390,7 +383,7 @@ impl Workspace {
                         el.child(div().size(px(7.)).rounded_full().bg(p.accent))
                     })
                     .child(
-                        div()
+                        h_flex()
                             .id("focus-title")
                             .test_support()
                             .aria_label(active.display_location())
@@ -401,9 +394,14 @@ impl Workspace {
                             })
                             .text_size(px(13.))
                             .text_color(p.sub)
-                            .truncate()
+                            .min_w_0()
                             .max_w(width * 0.35)
-                            .child(title),
+                            .child(div().min_w_0().truncate().child(active.name()))
+                            .when_some(hint, |el, hint| {
+                                el.gap_1p5()
+                                    .child("·")
+                                    .child(div().min_w_0().truncate().child(hint))
+                            }),
                     )
                     .child(div().flex_1())
                     .when(width >= px(690.) && !active.placeholder(), |el| {
@@ -1080,6 +1078,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &New, w, cx| s.new_tab(w, cx)))
             .on_action(cx.listener(|s, _: &Open, w, cx| s.pick(w, cx)))
             .on_action(cx.listener(|s, _: &Folder, w, cx| s.pick_folder(w, cx)))
+            .on_action(cx.listener(|s, _: &AddFolder, w, cx| s.add_folder(w, cx)))
+            .on_action(cx.listener(|s, _: &RevealFile, _, cx| s.reveal_active(cx)))
             .on_action(
                 cx.listener(|s, _: &Save, w, cx| s.save(s.layout.active, false, false, w, cx)),
             )
@@ -1091,11 +1091,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &PrevTab, w, cx| s.step(false, w, cx)))
             .on_action(cx.listener(|s, _: &Sidebar, _, cx| s.toggle_sidebar(cx)))
             .on_action(cx.listener(|s, _: &SaveAll, w, cx| s.save_all(w, cx)))
-            .on_drop(
-                cx.listener(|s, paths: &ExternalPaths, w, cx| {
-                    s.open(paths.paths().to_vec(), w, cx)
-                }),
-            )
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
+                s.drop_paths(paths.paths().to_vec(), w, cx)
+            }))
         });
         root.child(self.title_bar(w, p, cx))
             .child(

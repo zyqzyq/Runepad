@@ -9,16 +9,13 @@ const FOLDER_LIMIT: f32 = 104.;
 struct Caption {
     name: String,
     folder: Option<String>,
+    folder_limit: Pixels,
     slot: Pixels,
 }
 
 impl Caption {
-    fn measure(tab: &Tab, duplicate: bool, limit: Pixels, font: &Font, w: &Window) -> Self {
+    fn measure(tab: &Tab, folder: Option<String>, limit: Pixels, font: &Font, w: &Window) -> Self {
         let name = tab.name();
-        let folder = duplicate
-            .then(|| tab.doc.path.as_deref()?.parent()?.file_name())
-            .flatten()
-            .map(|n| n.to_string_lossy().into_owned());
         // Reserve the active weight up front. Switching must not shift the
         // neighbours or change the hit target under a stationary pointer.
         let width = |value: &str, size, limit| {
@@ -31,14 +28,20 @@ impl Caption {
                 .min(px(limit))
         };
         // Horizontal padding 11+7, icon 16, close 20, two gaps of 6.
-        let mut slot = px(66.) + width(&name, 13., NAME_LIMIT);
+        let name_width = width(&name, 13., NAME_LIMIT);
+        let mut slot = px(66.) + name_width;
         if let Some(folder) = &folder {
             slot += px(6.) + width(folder, 12., FOLDER_LIMIT);
         }
+        let slot = slot.clamp(px(92.), limit);
+        // Let a short filename leave room for a longer distinguishing suffix.
+        // When constrained, reserve up to half the text area for the name.
+        let room = slot - px(72.);
         Self {
             name,
             folder,
-            slot: slot.clamp(px(92.), limit),
+            folder_limit: (room - name_width.min(room * 0.5)).min(px(FOLDER_LIMIT)),
+            slot,
         }
     }
 }
@@ -46,7 +49,12 @@ impl Caption {
 impl Workspace {
     fn tab_button(&self, i: usize, caption: Caption, p: Palette, cx: &mut Cx) -> AnyElement {
         let tab = &self.tabs[i];
-        let Caption { name, folder, slot } = caption;
+        let Caption {
+            name,
+            folder,
+            folder_limit,
+            slot,
+        } = caption;
         let active = i == self.layout.active;
         let id = tab.id;
         let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
@@ -121,7 +129,7 @@ impl Workspace {
                         .text_size(px(12.))
                         .text_color(p.sub)
                         .flex_shrink_0()
-                        .max_w(((slot - px(72.)) * 0.4).min(px(FOLDER_LIMIT)))
+                        .max_w(folder_limit)
                         .truncate()
                         .child(folder),
                 )
@@ -174,7 +182,7 @@ impl Workspace {
         w: &Window,
         cx: &mut Cx,
     ) -> impl IntoElement {
-        let duplicates = duplicate_names(&self.tabs);
+        let mut hints = self.tab_hints();
         let mut font = ui_font(cx.theme().font_family.clone());
         font.weight = FontWeight::SEMIBOLD;
         let current = &self.tabs[self.layout.active];
@@ -208,14 +216,8 @@ impl Workspace {
             .h_full()
             .min_w_0()
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                let duplicate = !duplicates.is_empty()
-                    && tab
-                        .doc
-                        .path
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| duplicates.contains(name));
-                let caption = Caption::measure(tab, duplicate, limit, &font, w);
+                let folder = tab.doc.path.as_deref().and_then(|path| hints.remove(path));
+                let caption = Caption::measure(tab, folder, limit, &font, w);
                 if !clip {
                     return self.tab_button(i, caption, p, cx);
                 }

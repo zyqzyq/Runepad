@@ -2,7 +2,11 @@
 
 **[下载 Runepad v0.7.0](https://github.com/zyqzyq/Runepad/releases/tag/v0.7.0)** · [更新日志](CHANGELOG.md) · [验收记录](docs/VALIDATION.md) · [历史版本](https://github.com/zyqzyq/Runepad/releases)
 
-面向日常写作、日志、配置和代码片段的轻量桌面文本编辑器。Runepad 使用 Rust、GPUI 和 GPUI Kit，可直接打开文件或一个文件夹。每个标签都有独立的编辑器、撤销记录和滚动位置。
+面向日常写作、日志、配置和代码片段的轻量桌面文本编辑器。Runepad 使用 Rust、GPUI 和 GPUI Kit。每个标签都有独立的编辑器、撤销记录和滚动位置。
+
+**主线预览 · [单窗口多目录](docs/UI.md#在一个窗口里使用多个文件夹)**。从源码构建后可同时浏览多个文件夹，重启自动恢复顺序和展开状态。此功能尚未包含在上方的 v0.7.0 下载中。
+
+[多目录实拍](docs/screenshots/multi-root/multi.png) · [目录菜单](docs/screenshots/multi-root/menu.png) · [同名文件切换](docs/screenshots/multi-root/switcher.png) · [单目录深色模式](docs/screenshots/multi-root/single.png)
 
 ![Runepad 浅色模式](docs/screenshots/ux-audit/after-light.jpeg)
 
@@ -54,7 +58,7 @@ cargo run --release --locked -- README.md CHANGELOG.md
 
 ## 常用操作
 
-- 用 Ctrl+O 打开文件，Ctrl+Shift+O 打开目录，Ctrl+B 切换文件树。拖动标签排序，右键批量关闭。
+- 用 Ctrl+O 打开文件，Ctrl+Shift+O 选择一个或多个目录替换当前目录列表。用「文件 → 添加文件夹」或拖入目录追加。Ctrl+B 切换文件树，Ctrl+Shift+E 定位当前文件。拖动根目录或标签可分别排序。
 - 用 Ctrl+P 按文件名或路径切换已打开的标签。F11 暂时收起工具栏和侧栏，便于专注写作。
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。
 - Ctrl+S 保存，Ctrl+Shift+S 另存，Ctrl+Alt+S 全部保存。关闭一个有改动的标签会询问如何处理。退出窗口会写入恢复会话，原文件保持上次手动保存的状态。

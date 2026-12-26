@@ -60,9 +60,16 @@ $exe = Join-Path $native 'release/runepad.exe'
 Get-FileHash -LiteralPath $exe
 ./scripts/windows/workflow.ps1 -Exe $exe
 ./scripts/windows/workflow.ps1 -Exe $exe -CrashRecovery
+./scripts/windows/multi-root.ps1 -Exe $exe -Menus
 ./scripts/windows/data-safety.ps1 -Exe $exe
 ./scripts/windows/close-uia.ps1 -Exe $exe -Rounds 20 -MiB 5
 ```
+
+[多目录脚本](../scripts/windows/multi-root.ps1)在隔离目录生成三个根和两个同名文件，核对重启后的顺序、独立折叠、展开记录、首根兼容字段及旧版单根恢复。默认保存多根浅色和单根深色的客户区截图。`-Menus` 通过测试子窗口的句柄打开目录菜单和切换器并截图，需至少 1040 逻辑像素的窗口。视觉结果需查看输出的 PNG，检查路径提示是否遮挡菜单。
+
+复测原生多选时，在同一测试父目录内创建两个目录，进入父目录后在列表内选中两行，点击「打开文件夹」。确认两个根都显示后重开选择器并取消。只在名称输入框里键入两个名字不能验证多选。复测读取回调的不同顺序时，在独立终端设置环境变量 `SEED=0` 和 `ITERATIONS=32`，执行 `cargo test --release --locked --features ui-tests -- sidebar::ui_tests watch::ui_tests switcher_distinguishes unavailable_folder`。
+
+用 `cargo test --release --locked --features ui-tests -- sidebar:: watch::ui_tests ui::paths:: folder_ switcher_distinguishes unavailable_folder` 复测目录批次、混合拖入、折叠与重排、离线恢复、旧版布局修复、后台标签撤销和同名路径。另在目标平台用原生选择器多选目录，取消一次，再从系统文件管理器混合拖入。核对「打开文件夹」替换、「添加文件夹」追加、同名目录消歧、拖动根排序和主键+Shift+E 定位。移除根后外部改写干净标签，确认仍能收到文件变更。
 
 [工作流脚本](../scripts/windows/workflow.ps1)生成旧版主会话、预览、偏好和文件，核对导入、第二实例转发、中文空格路径去重、后台文件替换和删除、重启恢复、备份及原件哈希。它通过进程、窗口标题和磁盘状态观察结果。`-CrashRecovery` 在确认检查点后才强制终止本轮测试进程，验证已提交的内容。两种模式仅管理脚本启动的子进程。通过时查看脚本输出目录内的 `results.json`。
 

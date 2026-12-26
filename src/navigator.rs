@@ -92,17 +92,24 @@ fn filter_tabs(tabs: &[Tab], query: &str) -> Vec<usize> {
 
 // Windows can mix canonical verbatim paths and ordinary paths while
 // restoring a session. Compare their display forms without touching disk.
-fn folder_label(folder: &Path, root: Option<&Path>) -> String {
+fn folder_label<'a>(folder: &Path, roots: impl IntoIterator<Item = &'a Path>) -> String {
     let folder = display_path(folder);
-    if let Some(root) = root {
-        let root = display_path(root);
-        let root = Path::new(&root);
-        if let Some(parent) = root.parent()
-            && Path::new(&folder).starts_with(root)
-            && let Ok(short) = Path::new(&folder).strip_prefix(parent)
-        {
-            return short.to_string_lossy().into_owned();
-        }
+    let path = Path::new(&folder);
+    // The deepest matching root gives the shortest relative label, even
+    // when roots are nested and their order changes.
+    if let Some(short) = roots
+        .into_iter()
+        .filter_map(|root| {
+            let root = display_path(root);
+            let root = Path::new(&root);
+            if !path.starts_with(root) {
+                return None;
+            }
+            path.strip_prefix(root.parent()?).ok()
+        })
+        .min_by_key(|suffix| suffix.as_os_str().len())
+    {
+        return short.to_string_lossy().into_owned();
     }
     folder
 }
@@ -219,18 +226,28 @@ impl Workspace {
         }
     }
 
-    fn choice_row(&self, row: usize, compact: bool, p: Palette, cx: &mut Cx) -> Option<AnyElement> {
+    fn choice_row(
+        &self,
+        row: usize,
+        hints: &std::collections::HashMap<&Path, String>,
+        compact: bool,
+        p: Palette,
+        cx: &mut Cx,
+    ) -> Option<AnyElement> {
         let nav = self.navigator.as_ref()?;
         let id = *nav.results.get(row)?;
         let tab = self.tabs.iter().find(|tab| tab.id == id)?;
         let name = tab.name();
         let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
         let selected = row == nav.selected;
-        let folder = path.parent().map(|parent| {
-            tail(
-                folder_label(parent, self.layout.root.as_deref()),
-                if compact { 14 } else { 32 },
-            )
+        // Keep the distinguishing prefix of a duplicate's hint visible.
+        let folder = hints.get(path).cloned().or_else(|| {
+            path.parent().map(|parent| {
+                tail(
+                    folder_label(parent, self.layout.root_paths()),
+                    if compact { 14 } else { 32 },
+                )
+            })
         });
         let full = tab.doc.path.as_deref().map(display_path);
         let mut label = full.clone().unwrap_or_else(|| name.clone());
@@ -476,8 +493,10 @@ impl Workspace {
             let weak = cx.weak_entity();
             let list = uniform_list("tab-choices", count, move |range, _, cx| {
                 weak.update(cx, |this, cx| {
+                    // Filtering the list must not change a tab's caption.
+                    let hints = this.tab_hints();
                     range
-                        .filter_map(|row| this.choice_row(row, compact, p, cx))
+                        .filter_map(|row| this.choice_row(row, &hints, compact, p, cx))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
@@ -515,6 +534,13 @@ mod tests {
     #[test]
     fn folder_hints_show_the_workspace_and_only_its_descendants() {
         let root = Path::new("projects/Atlas");
+        let nested = Path::new("projects/Atlas/archive");
+        for roots in [[root, nested], [nested, root]] {
+            assert_eq!(
+                folder_label(Path::new("projects/Atlas/archive/2026"), roots),
+                "archive/2026"
+            );
+        }
         assert_eq!(folder_label(root, Some(root)), "Atlas");
         assert_eq!(
             folder_label(Path::new("projects/Atlas/archive"), Some(root)),
@@ -607,7 +633,7 @@ mod ui_tests {
                     .into_iter()
                     .map(|folder| Saved {
                         doc: Document {
-                            path: Some(format!("{folder}/todo.txt").into()),
+                            path: Some(format!("projects/{folder}/src/todo.txt").into()),
                             ..Document::default()
                         },
                         draft: Some(folder.to_owned()),
@@ -619,11 +645,18 @@ mod ui_tests {
         cx.simulate_window_resize(app.window.into(), size(px(400.), px(300.)));
         app.render(cx);
         app.shortcut(cx, "p");
-        app.input(cx, "BETA/to");
+        app.input(cx, "BETA/src/to");
         cx.update_window(app.window.into(), |_, w, cx| {
             let state = app.view.read(cx);
             let id = state.tabs[1].id;
             assert_eq!(state.navigator.as_ref().unwrap().results, vec![id]);
+            let hints = state.tab_hints();
+            assert_eq!(hints[Path::new("projects/alpha/src/todo.txt")], "alpha/src");
+            assert_eq!(hints[Path::new("projects/beta/src/todo.txt")], "beta/src");
+            assert_eq!(
+                w.find(("pick-tab", id)).label(),
+                Some("projects/beta/src/todo.txt · Modified")
+            );
             assert!(w.find("tab-picker").bounds().right() < px(400.));
             w.click(("pick-tab", id), cx);
         })
@@ -632,6 +665,14 @@ mod ui_tests {
         assert_eq!(app.text(cx), "beta");
         app.input(cx, "!");
         assert_eq!(app.text(cx), "!beta");
+        app.key(cx, "f11");
+        cx.update_window(app.window.into(), |_, w, _| {
+            assert_eq!(
+                w.find("focus-title").label(),
+                Some("projects/beta/src/todo.txt")
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

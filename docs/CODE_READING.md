@@ -47,7 +47,9 @@
 4. 成功后由 `complete_write` 更新保存基线。写入期间又有输入时，已写的快照与当前内容属于不同修订，标签继续显示修改状态。`run_batch` 用稳定 ID 串行处理全部保存和批量关闭。
 5. `save_failed` 处理权限和文件占用错误。`SaveAttempt` 保存目标路径和原操作的标签、修订、关闭及批量任务信息。另存与重试都重新进入 `write_to`，没有成功写入就不推进批量任务。
 
-外部改动走 [watch.rs](../src/watch.rs) 的 `sync_watch → changed → read_again → decide`。监听覆盖打开文件的父目录与文件树可见目录。事件合并后重新核对字节。读取期间发生输入、本地已有修改或非空文件被截空时，重点看 `check_conflict` 的保留与重载分支。[sidebar.rs](../src/sidebar.rs) 按需展开目录，异步加载后重建可见行。
+外部改动走 [watch.rs](../src/watch.rs) 的 `sync_watch → changed → read_again → decide`。监听覆盖打开文件的父目录、文件树已加载的可见目录与暂不可用目录的直接父目录。事件合并后重新核对字节。读取期间发生输入、本地已有修改或非空文件被截空时，重点看 `check_conflict` 的保留与重载分支。
+
+多根文件树从 [folders.rs](../src/sidebar/folders.rs) 的 `receive_paths → apply_folders` 或 [sidebar.rs](../src/sidebar.rs) 的 `restore_folders` 开始。检查 `list_dir → finish_listing` 的根 ID 和读取令牌，定位看 `advance_reveal`，菜单和可见行看 [view.rs](../src/sidebar/view.rs)。新旧字段兼容在[会话目录模块](../src/session/folders.rs)。
 
 ## 4. 关闭一个标签与退出整个窗口
 

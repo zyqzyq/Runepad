@@ -444,10 +444,7 @@ fn unavailable_folder_retains_expansion_until_refresh(cx: &mut TestAppContext) {
         });
     });
     std::fs::create_dir_all(&nested).unwrap();
-    cx.update(|cx| {
-        app.view
-            .update(cx, |s, cx| s.load_dir(root.clone(), true, cx))
-    });
+    cx.update(|cx| app.view.update(cx, |s, cx| s.refresh_visible(&root, cx)));
     cx.run_until_parked();
     let dirs = [root, child, nested].map(|p| p.canonicalize().unwrap());
     let visible = |cx: &mut TestAppContext| {
@@ -461,21 +458,15 @@ fn unavailable_folder_retains_expansion_until_refresh(cx: &mut TestAppContext) {
     std::fs::rename(&dirs[1], &hidden).unwrap();
     cx.update(|cx| {
         app.view.update(cx, |s, cx| {
-            s.load_dir(dirs[1].clone(), false, cx);
-            s.load_dir(dirs[0].clone(), false, cx);
+            s.refresh_visible(&dirs[1], cx);
+            s.refresh_visible(&dirs[0], cx);
         })
     });
     assert_eq!(visible(cx), dirs[..1]);
     std::fs::rename(hidden, &dirs[1]).unwrap();
-    cx.update(|cx| {
-        app.view
-            .update(cx, |s, cx| s.load_dir(dirs[0].clone(), false, cx))
-    });
+    cx.update(|cx| app.view.update(cx, |s, cx| s.refresh_visible(&dirs[0], cx)));
     assert_eq!(visible(cx), dirs);
-    cx.update(|cx| {
-        app.view
-            .update(cx, |s, cx| s.load_dir(dirs[0].clone(), true, cx))
-    });
+    cx.update(|cx| app.view.update(cx, |s, cx| s.refresh_visible(&dirs[0], cx)));
     assert_eq!(visible(cx), dirs);
     cx.update(|cx| {
         app.view.update(cx, |s, cx| {

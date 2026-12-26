@@ -327,9 +327,7 @@ impl Workspace {
                 if this.tabs.is_empty() {
                     this.new_tab(w, cx);
                 }
-                if let Some(path) = this.layout.root.clone() {
-                    this.load_dir(path, true, cx);
-                }
+                this.restore_folders(cx);
                 if !cfg!(test) {
                     this.start_watch(w, cx);
                 }
@@ -480,19 +478,33 @@ impl Workspace {
     }
 
     pub(super) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
+        self.open_requested(paths, self.pending_save.clone(), w, cx);
+    }
+
+    // A mixed drop may have waited for directory classification. Keep the
+    // original save reservation until the files reach the normal open path.
+    pub(super) fn open_requested(
+        &mut self,
+        paths: Vec<PathBuf>,
+        pending: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if paths.is_empty() || self.loading {
             return;
         }
         // Also check the reservation as of the request. A save-and-close
         // could otherwise finish before an old read reaches accept_files.
-        let pending = self.pending_save.clone();
-        let work = cx.background_spawn(async move { Opened::batch(paths, pending.as_deref()) });
+        let work =
+            cx.background_spawn(async move { (Opened::batch(paths, pending.as_deref()), pending) });
         cx.spawn_in(w, async move |weak, cx| {
-            let batch = work.await;
+            let (batch, pending) = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this.native_dialog || this.composing(cx) {
                     let paths = batch.into_iter().map(|entry| entry.path).collect();
-                    return this.when_ui_ready(w, cx, move |s, w, cx| s.open(paths, w, cx));
+                    return this.when_ui_ready(w, cx, move |s, w, cx| {
+                        s.open_requested(paths, pending, w, cx)
+                    });
                 }
                 this.accept_files(batch, w, cx);
             });

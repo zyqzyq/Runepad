@@ -5,13 +5,21 @@ use component::input::RopeExt;
 use notify::{EventKind, RecursiveMode, Watcher};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
 };
 
+struct Registration {
+    dirs: HashSet<PathBuf>,
+    // A removed directory may have been recreated at the same path before
+    // the event batch arrives. Its former OS watch is no longer usable.
+    rearm: HashSet<PathBuf>,
+}
+
 #[derive(Default)]
 pub(super) struct Monitor {
-    registrations: Option<async_channel::Sender<HashSet<PathBuf>>>,
+    registrations: Option<async_channel::Sender<Registration>>,
     subscribed: HashSet<PathBuf>,
     next_read: u64,
     reads: HashMap<usize, ReadRequest>,
@@ -110,7 +118,7 @@ pub(super) enum Probe {
 }
 
 async fn listen(
-    dirs: async_channel::Receiver<HashSet<PathBuf>>,
+    dirs: async_channel::Receiver<Registration>,
     events: async_channel::Sender<Event>,
     overflow: Arc<AtomicBool>,
     registered: async_channel::Sender<()>,
@@ -131,16 +139,17 @@ async fn listen(
     let mut ready = Some(registered);
     while let Ok(mut next) = dirs.recv().await {
         while let Ok(newer) = dirs.try_recv() {
-            next = newer;
+            next.dirs = newer.dirs;
+            next.rearm.extend(newer.rearm);
         }
         active.retain(|path| {
-            if next.contains(path) {
+            if next.dirs.contains(path) && !next.rearm.contains(path) {
                 return true;
             }
             let _ = watcher.unwatch(path);
             false
         });
-        for path in next {
+        for path in next.dirs {
             if active.contains(&path) {
                 continue;
             }
@@ -162,6 +171,7 @@ struct Changes {
     all: bool,
     paths: HashSet<PathBuf>,
     folders: HashSet<PathBuf>,
+    replaced: HashSet<PathBuf>,
     warning: Option<String>,
 }
 
@@ -180,33 +190,48 @@ impl Changes {
             event.kind,
             EventKind::Modify(notify::event::ModifyKind::Data(_))
         );
+        let replaced = matches!(
+            event.kind,
+            EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
         for path in event.paths {
+            #[cfg(windows)]
+            let path = event_key(&path).into_owned();
             if listing_changed && let Some(parent) = path.parent() {
                 self.folders.insert(parent.to_owned());
+            }
+            if replaced {
+                self.replaced.insert(path.clone());
             }
             self.paths.insert(path);
         }
     }
 
     fn matches(&self, path: &Path) -> bool {
-        if self.all || self.paths.contains(path) {
-            return true;
-        }
-        // Backends can report paths without Windows' verbatim prefix, even
-        // though watch registrations and document paths are canonicalized.
-        #[cfg(windows)]
-        {
-            let key = path_key(path);
-            self.paths.iter().any(|p| path_key(p) == key)
-        }
-        #[cfg(not(windows))]
-        false
+        self.all || self.paths.contains(event_key(path).as_ref())
+    }
+
+    fn listing_changed(&self, path: &Path) -> bool {
+        let key = event_key(path);
+        self.all || self.paths.contains(key.as_ref()) || self.folders.contains(key.as_ref())
+    }
+
+    fn replaced(&self, path: &Path) -> bool {
+        !self.replaced.is_empty() && self.replaced.contains(event_key(path).as_ref())
     }
 }
 
-#[cfg(windows)]
-fn path_key(path: &Path) -> String {
-    session::recent_key(path)
+// Backends can report paths without Windows' verbatim prefix. Normalize
+// event keys once per path, not once per pair of event and expanded folder.
+fn event_key(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        Cow::Owned(session::recent_key(path).into())
+    }
+    #[cfg(not(windows))]
+    Cow::Borrowed(path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -306,34 +331,50 @@ impl Workspace {
             .filter_map(|tab| tab.doc.path.as_deref()?.parent().map(Path::to_owned))
             .collect();
         dirs.extend(self.tree.visible_dirs());
+        // If an expanded root disappeared, its parent can report the new
+        // directory even though watching the missing path itself would fail.
+        dirs.extend(
+            self.tree
+                .unavailable_dirs()
+                .filter_map(|p| p.parent().map(Path::to_owned)),
+        );
         if dirs != self.watch.subscribed {
             self.watch.subscribed.clone_from(&dirs);
-            let _ = tx.try_send(dirs);
+            let _ = tx.try_send(Registration {
+                dirs,
+                rearm: HashSet::new(),
+            });
         }
     }
 
     fn changed(&mut self, changes: Changes, w: &mut Window, cx: &mut Cx) {
+        if let Some(tx) = &self.watch.registrations
+            && !changes.replaced.is_empty()
+        {
+            let rearm: HashSet<_> = self
+                .watch
+                .subscribed
+                .iter()
+                .filter(|p| changes.replaced(p))
+                .cloned()
+                .collect();
+            if !rearm.is_empty() {
+                let _ = tx.try_send(Registration {
+                    dirs: self.watch.subscribed.clone(),
+                    rearm,
+                });
+            }
+        }
+        // The same path can be both an expanded subfolder and a separate
+        // root. One refresh dispatch updates every visible occurrence.
         let visible = self
             .tree
             .visible_dirs()
-            .filter(|p| {
-                changes.matches(p) || changes.folders.contains(p) || {
-                    #[cfg(windows)]
-                    {
-                        changes
-                            .folders
-                            .iter()
-                            .any(|folder| path_key(folder) == path_key(p))
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        false
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
+            .chain(self.tree.unavailable_dirs())
+            .filter(|p| changes.listing_changed(p))
+            .collect::<HashSet<_>>();
         for path in visible {
-            self.load_dir(path, false, cx);
+            self.refresh_visible(&path, cx);
         }
         if let Some(e) = &changes.warning {
             self.warn(
@@ -342,12 +383,9 @@ impl Workspace {
             );
         }
         for i in 0..self.tabs.len() {
-            if self.tabs[i]
-                .doc
-                .path
-                .as_deref()
-                .is_some_and(|path| changes.matches(path))
-            {
+            if self.tabs[i].doc.path.as_deref().is_some_and(|path| {
+                changes.matches(path) || path.parent().is_some_and(|p| changes.replaced(p))
+            }) {
                 self.read_again(i, false, None, w, cx);
             }
         }
@@ -872,6 +910,9 @@ impl Workspace {
     }
 }
 
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,11 +922,14 @@ mod tests {
     #[test]
     fn watch_event_matches_canonical_unc_path() {
         let mut changes = Changes::default();
-        changes
-            .paths
-            .insert(PathBuf::from(r"\\server\share\notes.txt"));
+        changes.add(Event::Disk(
+            notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                .add_path(PathBuf::from(r"\\SERVER\share\Notes.txt")),
+        ));
         assert!(changes.matches(Path::new(r"\\?\UNC\server\share\notes.txt")));
         assert!(!changes.matches(Path::new(r"\\?\UNC\server\other\notes.txt")));
+        assert!(changes.listing_changed(Path::new(r"\\?\UNC\server\share\")));
+        assert!(changes.replaced(Path::new(r"\\?\UNC\server\share\notes.txt")));
     }
 
     #[cfg(windows)]
@@ -946,6 +990,24 @@ mod tests {
         assert!(!changes.matches(Path::new("b/other")));
         assert!(changes.folders.contains(Path::new("a")));
         assert!(changes.folders.contains(Path::new("b")));
+        assert!(changes.replaced(Path::new("a/old")));
+        assert!(changes.replaced(Path::new("b/new")));
+        assert!(!changes.replaced(Path::new("b")));
+    }
+
+    #[test]
+    fn content_writes_skip_directory_listings_and_siblings() {
+        let mut changes = Changes::default();
+        let event = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path("a/b/file.txt".into());
+        changes.add(Event::Disk(event));
+        assert!(changes.matches(Path::new("a/b/file.txt")));
+        assert!(!changes.matches(Path::new("a/file.txt")));
+        assert!(!changes.listing_changed(Path::new("a/b")));
+        assert!(!changes.listing_changed(Path::new("a")));
+        assert!(changes.replaced.is_empty());
     }
 
     #[test]

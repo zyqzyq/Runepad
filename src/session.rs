@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+mod folders;
+pub use folders::FolderRoot;
 #[path = "legacy.rs"]
 mod legacy;
 mod recovery;
@@ -78,6 +80,9 @@ pub struct Layout {
     pub scratch: std::collections::BTreeMap<usize, Scratch>,
     pub views: Vec<ViewState>,
     pub active: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<FolderRoot>,
+    // Older native clients read the first folder through root and expanded.
     pub root: Option<PathBuf>,
     pub collapsed: bool,
     pub mode: Mode,
@@ -106,6 +111,7 @@ impl Default for Layout {
             scratch: Default::default(),
             views: vec![],
             active: 0,
+            roots: Vec::new(),
             root: None,
             collapsed: false,
             mode: Mode::System,
@@ -146,7 +152,7 @@ impl Default for Layout {
 
 impl Layout {
     fn sanitize(&mut self) -> bool {
-        let mut repaired = false;
+        let mut repaired = self.sanitize_folders();
         self.scratch.retain(|_, meta| {
             let valid = meta.valid();
             repaired |= !valid;
@@ -459,7 +465,7 @@ impl Store {
             if s.version != 1 {
                 return Err("Unsupported recovery file version".into());
             }
-            let (mut layout, damaged) = preferences::<Layout>(s.layout);
+            let (mut layout, damaged) = Layout::decode(s.layout);
             let repaired = layout.sanitize() || damaged;
             if repaired {
                 let backup = new_backup(&self.home, "gpui-")?;
@@ -662,6 +668,135 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn single_root_v1_round_trips_as_ordered_independent_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let parent = dir.path().join("项目");
+        let nested = parent.join("src");
+        let child = nested.join("lib");
+        let mut old = serde_json::to_value(snap("draft")).unwrap();
+        old["layout"] = serde_json::json!({
+            "root": parent, "expanded": [nested], "collapsed": true
+        });
+        let original = old.to_string();
+        fs::write(&store.file, &original).unwrap();
+        let mut state = store.load().unwrap();
+        assert!(store.take_notice().is_none());
+        assert_eq!(fs::read_to_string(&store.file).unwrap(), original);
+        assert!(state.layout.collapsed);
+        assert!(state.layout.root_paths().eq([parent.as_path()]));
+        let mut roots = state.layout.folder_roots();
+        assert_eq!(
+            roots,
+            [FolderRoot {
+                path: parent.clone(),
+                expanded: vec![nested.clone()],
+                collapsed: false,
+            }]
+        );
+        roots.insert(
+            0,
+            FolderRoot {
+                path: nested.clone(),
+                expanded: vec![child.clone()],
+                collapsed: true,
+            },
+        );
+        state.layout.set_folder_roots(roots.clone());
+        store.commit(1, state).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(PREVIOUS)).unwrap(),
+            original
+        );
+        let mut state = store.load().unwrap();
+        assert_eq!(state.version, 1);
+        assert!(store.take_notice().is_none());
+        assert_eq!(state.layout.folder_roots(), roots);
+        assert!(
+            state
+                .layout
+                .root_paths()
+                .eq([nested.as_path(), parent.as_path()])
+        );
+        assert_eq!(state.layout.root.as_ref(), Some(&nested));
+        assert_eq!(state.layout.expanded, [child]);
+        state.layout.set_folder_roots(Vec::new());
+        store.commit(2, state).unwrap();
+        let state = store.load().unwrap();
+        assert!(state.layout.folder_roots().is_empty());
+        assert!(state.layout.root.is_none());
+        assert!(state.layout.expanded.is_empty());
+        assert!(
+            serde_json::to_value(state.layout)
+                .unwrap()
+                .get("roots")
+                .is_none()
+        );
+        assert_eq!(state.tabs[0].draft.as_deref(), Some("draft"));
+    }
+
+    #[test]
+    fn damaged_folders_are_recovered_individually_with_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let a = dir.path().join("offline");
+        let b = dir.path().join("more");
+        let mut value = serde_json::to_value(snap("draft")).unwrap();
+        value["layout"]["roots"] = serde_json::json!([
+            {"path": a, "expanded": [a.join("src"), "../other"], "collapsed": true},
+            {"path": a},
+            {"path": ""},
+            {"path": 12},
+            {"path": b, "collapsed": "yes"},
+            null
+        ]);
+        let original = value.to_string();
+        fs::write(&store.file, &original).unwrap();
+        let state = store.load().unwrap();
+        assert!(store.take_notice().is_some());
+        assert!(state.layout.root_paths().eq([a.as_path(), b.as_path()]));
+        assert!(state.layout.roots[0].collapsed);
+        assert!(!state.layout.roots[1].collapsed);
+        assert_eq!(state.layout.expanded, [a.join("src")]);
+        assert_eq!(state.tabs[0].draft.as_deref(), Some("draft"));
+        assert_eq!(state.tabs[1].draft.as_deref(), Some(""));
+        let backup = fs::read_dir(dir.path().join(BACKUPS))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(backup.join(CURRENT)).unwrap(), original);
+        store.commit(1, state).unwrap();
+        let layout = store.load().unwrap().layout;
+        assert!(store.take_notice().is_none());
+        assert!(layout.root_paths().eq([a.as_path(), b.as_path()]));
+    }
+
+    #[test]
+    fn invalid_root_list_falls_back_to_the_mirror_only_after_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let path = dir.path().join("offline");
+        let mut value = serde_json::to_value(snap("keep")).unwrap();
+        value["layout"] = serde_json::json!({
+            "roots": 2, "root": path, "expanded": [path.join("src")]
+        });
+        let original = value.to_string();
+        fs::write(&store.file, &original).unwrap();
+        let backups = dir.path().join(BACKUPS);
+        fs::write(&backups, "blocked").unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(fs::read_to_string(&store.file).unwrap(), original);
+        fs::remove_file(backups).unwrap();
+        let state = store.load().unwrap();
+        assert!(store.take_notice().is_some());
+        assert!(state.layout.root_paths().eq([path.as_path()]));
+        assert_eq!(state.layout.folder_roots()[0].expanded, [path.join("src")]);
+        assert_eq!(state.tabs[0].draft.as_deref(), Some("keep"));
     }
 
     #[test]
