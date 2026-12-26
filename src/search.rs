@@ -1,6 +1,7 @@
 //! One panel per tab. Every command and preview reads the same source ranges.
 //! Preview marks never replace the editor selection or change the undo history.
 mod engine;
+mod history;
 #[cfg(all(test, feature = "ui-tests"))]
 mod ime_tests;
 mod keys;
@@ -10,20 +11,41 @@ use component::{
     Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{self, Input, InputState, RopeExt},
+    input::{self, Input, InputState, RopeExt, TextareaState},
     v_flex,
 };
 use engine::{Error, MAX_PATTERN, Operation, Options, Outcome, WordRules};
 use gpui_kit::prelude::FluentBuilder;
+pub(super) use history::FindHistory;
+use history::{Field, Selection};
 pub(crate) use keys::{Commands, guard_preedit};
 use std::ops::Range;
 
-gpui_kit::actions!(runepad, [RegexFind, SelectMatches, GoToLine]);
+gpui_kit::actions!(
+    runepad,
+    [
+        RegexFind,
+        SelectMatches,
+        GoToLine,
+        QueryHistory,
+        InsertFindTab
+    ]
+);
 
 pub(super) fn bind(cx: &mut App) {
     let mac = cfg!(target_os = "macos");
     cx.bind_keys([
         KeyBinding::new("escape", input::Escape, Some("RunepadSearch")),
+        KeyBinding::new("alt-down", QueryHistory, Some("RunepadSearch > Input")),
+        KeyBinding::new(
+            if mac {
+                "cmd-shift-space"
+            } else {
+                "ctrl-shift-space"
+            },
+            InsertFindTab,
+            Some("RunepadSearch > Input"),
+        ),
         KeyBinding::new(
             if mac { "cmd-alt-f" } else { "ctrl-alt-f" },
             RegexFind,
@@ -49,8 +71,9 @@ pub(super) fn bind(cx: &mut App) {
 
 pub(super) struct Panel {
     focus: FocusHandle,
-    query: Entity<InputState>,
-    replacement: Entity<InputState>,
+    query: Entity<TextareaState>,
+    replacement: Entity<TextareaState>,
+    history: Option<Selection>,
     line: Option<Entity<InputState>>,
     options: Options,
     // Keep the original bounds separate from the editor selection: navigating
@@ -61,7 +84,7 @@ pub(super) struct Panel {
     request: u64,
     running: Option<SharedString>,
     preview: preview::Preview,
-    _events: [Subscription; 3],
+    _events: [Subscription; 4],
 }
 
 struct Scope {
@@ -75,7 +98,7 @@ impl Panel {
     }
 
     #[cfg(all(test, feature = "ui-tests"))]
-    pub(crate) fn query_input(&self) -> Entity<InputState> {
+    pub(crate) fn query_input(&self) -> Entity<TextareaState> {
         self.query.clone()
     }
 
@@ -98,6 +121,7 @@ impl Panel {
     }
 
     pub(super) fn deactivate(&mut self, cx: &mut Cx) {
+        self.history = None;
         self.cancel();
         self.preview.reset(cx);
     }
@@ -143,19 +167,36 @@ impl Workspace {
         let tab = &mut self.tabs[self.layout.active];
         let id = tab.id;
         tab.search.get_or_insert_with(|| {
-            let query = cx.new(|cx| InputState::new(w, cx));
-            let replacement = cx.new(|cx| InputState::new(w, cx));
-            let changed = cx.subscribe(&query, move |s, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && s.tabs.get(s.layout.active).is_some_and(|t| t.id == id)
-                {
-                    s.highlight(cx);
-                }
-            });
+            let query = history::field(w, cx);
+            let replacement = history::field(w, cx);
+            let mut watch = |input: &Entity<TextareaState>, field| {
+                cx.subscribe(input, move |s, _, event: &InputEvent, cx| {
+                    let Some(panel) = s
+                        .tabs
+                        .get(s.layout.active)
+                        .filter(|t| t.id == id)
+                        .and_then(|t| t.search.as_ref())
+                    else {
+                        return;
+                    };
+                    if matches!(event, InputEvent::Change) {
+                        s.dismiss_history(cx);
+                        if field == Field::Query {
+                            s.highlight(cx);
+                        }
+                    } else if matches!(event, InputEvent::Focus)
+                        && panel.history.as_ref().is_some_and(|h| h.field != field)
+                    {
+                        s.dismiss_history(cx);
+                    }
+                })
+            };
+            let changed = watch(&query, Field::Query);
+            let typed = watch(&replacement, Field::Replacement);
             // Marking and clearing a preedit can both happen without Change.
             // Suspend old matches while the IME owns a field and resume even
             // when cancelling leaves the committed query unchanged.
-            let mut observe_preedit = |field: &Entity<InputState>| {
+            let mut observe_preedit = |field: &Entity<TextareaState>| {
                 let mut preediting = false;
                 cx.observe(field, move |s, field, cx| {
                     let composing = field.read(cx).is_composing();
@@ -170,6 +211,7 @@ impl Workspace {
                         .filter(|p| p.open)
                     {
                         if composing {
+                            panel.history = None;
                             panel.cancel();
                         }
                         s.refresh_preview(cx);
@@ -179,6 +221,7 @@ impl Workspace {
             };
             let events = [
                 changed,
+                typed,
                 observe_preedit(&query),
                 observe_preedit(&replacement),
             ];
@@ -187,6 +230,7 @@ impl Workspace {
                 focus: cx.focus_handle(),
                 query,
                 replacement,
+                history: None,
                 options: Options::default(),
                 scope: None,
                 line: None,
@@ -280,6 +324,7 @@ impl Workspace {
         let p = self.panel(w, cx);
         p.cancel();
         p.open = true;
+        p.history = None;
         p.replace_open = replace || regex;
         p.line = None;
         if regex {
@@ -288,12 +333,11 @@ impl Workspace {
         if let Some(seed) = seed {
             let value = if p.options.regex {
                 regex::escape(&seed)
+            } else if seed.contains(['\n', '\r', '\t']) {
+                seed
             } else {
                 seed.replace('\\', "\\\\")
             };
-            // Single-line inputs discard raw line breaks and tabs. Escape them
-            // after escaping the selection's own backslashes.
-            let value = value.replace('\n', "\\n").replace('\t', "\\t");
             p.query.update(cx, |s, cx| s.set_value(value, w, cx));
         }
         let field = if replace { &p.replacement } else { &p.query };
@@ -321,6 +365,7 @@ impl Workspace {
         });
         let panel = self.panel(w, cx);
         panel.set_scope(None, cx);
+        panel.history = None;
         panel.line = Some(input);
         panel.open = true;
         self.highlight(cx);
@@ -359,6 +404,7 @@ impl Workspace {
         let tab = &mut self.tabs[self.layout.active];
         if let Some(p) = tab.search.as_mut() {
             p.open = false;
+            p.history = None;
             p.preview.reset(cx);
             p.line = None;
             p.set_scope(None, cx);
@@ -425,6 +471,7 @@ impl Workspace {
         } else {
             Vec::new()
         };
+        panel.history = None;
         panel.running = Some(query.clone());
         cx.notify();
         let work_query = query.clone();
@@ -477,6 +524,14 @@ impl Workspace {
                     return;
                 }
                 s.notice = None;
+                // A preview, partial IME input or an obsolete request must
+                // never end up in the history of explicitly submitted terms.
+                if result.is_ok() {
+                    s.find_history.remember(Field::Query, query);
+                    if matches!(op, Operation::Replace | Operation::ReplaceAll) {
+                        s.find_history.remember(Field::Replacement, replacement);
+                    }
+                }
                 let replacing = matches!(
                     &result,
                     Ok(Some(Outcome::Replace(..) | Outcome::ReplaceAll(..)))
@@ -629,7 +684,9 @@ impl Workspace {
             root.capture_action(cx.listener(|s, _: &input::Escape, w, cx| {
                 if !s.composing(cx) {
                     cx.stop_propagation();
-                    s.hide_search(w, cx);
+                    if !s.dismiss_history(cx) {
+                        s.hide_search(w, cx);
+                    }
                 }
             }))
         } else {
@@ -652,6 +709,7 @@ impl Workspace {
         if self.composing(cx) {
             return;
         }
+        self.dismiss_history(cx);
         if let Some(p) = &mut self.tabs[self.layout.active].search
             && !p.replace_open
             && p.query.focus_handle(cx).is_focused(w)
@@ -709,6 +767,12 @@ impl Workspace {
                 };
                 if p.line.is_some() {
                     return s.jump(w, cx);
+                }
+                if action.secondary {
+                    return s.insert_find_character("\n", w, cx);
+                }
+                if let Some(h) = &p.history {
+                    return s.choose_history(h.index, false, w, cx);
                 }
                 let op = if p.replacement.focus_handle(cx).is_focused(w) {
                     Operation::Replace
@@ -880,7 +944,36 @@ impl Workspace {
         };
         let find = self.tr("查找", "Find");
         let replace = self.tr("替换", "Replace");
-        bar.capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
+        bar.on_mouse_down_out(cx.listener(|s, _, _, cx| {
+            s.dismiss_history(cx);
+        }))
+        .capture_action(cx.listener(|s, _: &QueryHistory, w, cx| {
+            cx.stop_propagation();
+            if let Some(field) = s.focused_find_field(w, cx) {
+                s.toggle_history(field, w, cx);
+            }
+        }))
+        .capture_action(cx.listener(|s, _: &InsertFindTab, w, cx| {
+            cx.stop_propagation();
+            s.insert_find_character("\t", w, cx);
+        }))
+        .capture_action(cx.listener(|s, _: &input::MoveUp, w, cx| {
+            s.move_history(false, w, cx);
+        }))
+        .capture_action(cx.listener(|s, _: &input::MoveDown, w, cx| {
+            s.move_history(true, w, cx);
+        }))
+        .capture_action(cx.listener(|s, _: &input::Delete, w, cx| {
+            if let Some(h) = s.tabs[s.layout.active]
+                .search
+                .as_ref()
+                .and_then(|p| p.history.as_ref())
+            {
+                cx.stop_propagation();
+                s.choose_history(h.index, true, w, cx);
+            }
+        }))
+        .capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
             cx.stop_propagation();
             s.cycle_search(false, w, cx);
         }))
@@ -893,7 +986,7 @@ impl Workspace {
                 .gap_1()
                 .child(disclosure)
                 .when(!compact, |el| el.child(caption(find)))
-                .child(field("rx-query", &panel.query, find, "search"))
+                .child(self.find_field(panel, Field::Query, compact, cx))
                 .child(
                     actions()
                         .when(!compact, |el| el.child(options()))
@@ -921,12 +1014,7 @@ impl Workspace {
                     .gap_1()
                     .pl_7()
                     .when(!compact, |el| el.child(caption(replace)))
-                    .child(field(
-                        "rx-replacement",
-                        &panel.replacement,
-                        self.tr("替换为", "Replace with"),
-                        "replace",
-                    ))
+                    .child(self.find_field(panel, Field::Replacement, compact, cx))
                     .child(
                         actions()
                             .child(
@@ -939,6 +1027,9 @@ impl Workspace {
                             ),
                     ),
             )
+        })
+        .when_some(panel.history.as_ref(), |bar, selected| {
+            bar.child(self.history_view(selected, cx))
         })
     }
 }

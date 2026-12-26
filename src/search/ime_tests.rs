@@ -191,6 +191,17 @@ fn search_preedit_keeps_its_field_and_prevents_focus_transfer(cx: &mut TestAppCo
         "shift-tab",
         "enter",
         "escape",
+        "alt-down",
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        },
+        if cfg!(target_os = "macos") {
+            "cmd-shift-space"
+        } else {
+            "ctrl-shift-space"
+        },
         "ctrl-tab",
         "space",
         "2",
@@ -199,6 +210,7 @@ fn search_preedit_keeps_its_field_and_prevents_focus_transfer(cx: &mut TestAppCo
         cx.update_window(app.window.into(), |_, w, cx| {
             assert!(query.read(cx).is_composing(), "{key}");
             assert!(query.focus_handle(cx).is_focused(w), "{key}");
+            assert!(w.try_find("rx-history-close").is_none(), "{key}");
             assert_eq!(query.read(cx).value().as_ref(), "wen");
         })
         .unwrap();

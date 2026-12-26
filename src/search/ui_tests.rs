@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::px;
 use std::{ops::Range, time::Duration};
 
 fn preview(app: &Fixture, cx: &mut TestAppContext) -> Vec<Range<usize>> {
@@ -145,6 +146,95 @@ fn click(app: &Fixture, cx: &mut TestAppContext, id: &'static str) {
         .unwrap();
     cx.run_until_parked();
     app.render(cx);
+}
+
+#[gpui_kit::test]
+fn real_multiline_search_grows_preserves_paths_and_replaces_only_in_scope(cx: &mut TestAppContext) {
+    let block = "目录\tC:\\new\n下一行";
+    let body = format!("{block}\n{block}");
+    let app = Fixture::new(cx, &body);
+    select_body(&app, cx, 0..block.len());
+    app.shortcut(cx, "f");
+    click(&app, cx, "rx-scope");
+    assert_eq!(preview(&app, cx), vec![0..block.len()]);
+    app.shortcut(cx, "r");
+    app.input(cx, "root");
+    app.shortcut(cx, "shift-space");
+    app.input(cx, r"C:\temp");
+    app.shortcut(cx, "enter");
+    app.input(cx, "完成");
+    cx.update_window(app.window.into(), |_, w, _| {
+        let find = w.find("rx-query");
+        let replacement = w.find("rx-replacement");
+        assert_eq!(find.value(), Some(block));
+        assert_eq!(replacement.value(), Some("root\tC:\\temp\n完成"));
+        assert!(find.bounds().size.height > px(34.));
+        assert!(replacement.bounds().size.height > px(34.));
+    })
+    .unwrap();
+    click(&app, cx, "rx-all");
+    assert_eq!(app.text(cx), format!("root\tC:\\temp\n完成\n{block}"));
+    app.key(cx, "escape");
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), body);
+}
+
+#[gpui_kit::test]
+fn history_recalls_complete_submissions_across_tabs_and_forgets_individual_items(
+    cx: &mut TestAppContext,
+) {
+    let app = Fixture::new(cx, "a\nb");
+    app.shortcut(cx, "f");
+    app.input(cx, "missing");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.shortcut(cx, "a");
+    app.input(cx, "a\nb");
+    app.key(cx, "tab");
+    app.input(cx, "A\nB");
+    click(&app, cx, "rx-all");
+    assert_eq!(app.text(cx), "A\nB");
+    app.shortcut(cx, "n");
+    app.shortcut(cx, "f");
+    app.input(cx, "not submitted");
+    app.key(cx, "alt-down");
+    app.key(cx, "down");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("rx-query").value(), Some("missing"));
+        assert!(w.try_find("rx-history-clear").is_none());
+    })
+    .unwrap();
+    click(&app, cx, "rx-query-history");
+    app.key(cx, "down");
+    app.key(cx, "delete");
+    app.key(cx, "enter");
+    app.key(cx, "tab");
+    click(&app, cx, "rx-replacement-history");
+    app.key(cx, "enter");
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert_eq!(w.find("rx-query").value(), Some("a\nb"));
+        assert_eq!(w.find("rx-replacement").value(), Some("A\nB"));
+    })
+    .unwrap();
+    click(&app, cx, "rx-query-history");
+    click(&app, cx, "rx-history-clear");
+    click(&app, cx, "rx-query-history");
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert!(w.try_find("rx-history-clear").is_none());
+        assert_eq!(w.find("rx-query").value(), Some("a\nb"));
+    })
+    .unwrap();
+    app.key(cx, "escape");
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert!(w.try_find("rx-query").is_some());
+    })
+    .unwrap();
+    assert_eq!(app.text(cx), "");
 }
 
 #[gpui_kit::test]

@@ -75,9 +75,13 @@ pub(super) enum Error {
     Matches,
 }
 
-// CodeMirror unquotes these four escapes for literal search and both
-// replacement modes. The editor stores normalized logical line breaks.
+// Preserve the compact field's escape syntax. Pasted blocks and literal
+// tabs already contain their separators; decoding backslashes as well
+// would corrupt paths such as C:\new\tools inside the pasted text.
 pub(super) fn unquote(raw: &str) -> String {
+    if raw.contains(['\r', '\n', '\t']) {
+        return normalize_breaks(raw).into_owned();
+    }
     let mut chars = raw.chars();
     let mut result = String::new();
     while let Some(ch) = chars.next() {
@@ -96,7 +100,19 @@ pub(super) fn unquote(raw: &str) -> String {
             result.push(ch);
         }
     }
-    result.replace("\r\n", "\n").replace('\r', "\n")
+    if result.contains('\r') {
+        normalize_breaks(&result).into_owned()
+    } else {
+        result
+    }
+}
+
+fn normalize_breaks(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
 }
 
 enum Capture<'a> {
@@ -350,6 +366,7 @@ pub(super) fn run_mapped(
     if query.len() > MAX_PATTERN {
         return Err(Error::Pattern("8192 bytes".into()));
     }
+    let normalized;
     let linear;
     let extended;
     let names: Vec<_>;
@@ -358,6 +375,8 @@ pub(super) fn run_mapped(
         names = Vec::new();
         matches = Box::new(literal::matches(source, &unquote(query), options, op));
     } else {
+        normalized = normalize_breaks(query);
+        let query = normalized.as_ref();
         let separators = text.contains(['\r', '\u{2028}', '\u{2029}']);
         // A scoped (?i:...) can enable case folding even with Match Case on.
         let folded = (!options.case || query.contains("(?")) && text.contains(['ſ', 'K']);
@@ -549,6 +568,38 @@ mod tests {
         word: false,
         words: WordRules::Standard,
     };
+
+    #[test]
+    fn actual_line_breaks_and_tabs_keep_literal_paths_and_regex_captures() {
+        assert_eq!(unquote(r"a\nb\tc"), "a\nb\tc");
+        assert_eq!(unquote("a\tC:\\temp\\new"), "a\tC:\\temp\\new");
+        let original = "a\nC:\\new\\tools";
+        let changed = "b\nC:\\test\\next";
+        assert_eq!(
+            run(
+                original,
+                "a\r\nC:\\new\\tools",
+                "b\rC:\\test\\next",
+                0..0,
+                ReplaceAll,
+                Options::default()
+            )
+            .unwrap(),
+            Some(Outcome::ReplaceAll(changed.to_string(), 1)),
+        );
+        assert_eq!(
+            run(
+                "A\nB",
+                "(.)\r\n(.)",
+                "$2\r\n$1\tC:\\new",
+                0..0,
+                ReplaceAll,
+                RX
+            )
+            .unwrap(),
+            Some(Outcome::ReplaceAll("B\nA\tC:\\new".into(), 1)),
+        );
+    }
 
     #[test]
     fn scoped_matches_use_document_offsets_and_never_replace_an_outside_selection() {
