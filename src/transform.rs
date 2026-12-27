@@ -374,8 +374,8 @@ fn error(s: &Workspace, e: Error) -> String {
         Error::Url => s.tr("URL 百分号转义无效。", "Invalid percent escape."),
         Error::Unicode => s.tr("Unicode 转义无效。", "Invalid Unicode escape."),
         Error::Binary => s.tr(
-            "解码结果不是有效 UTF-8 文本或包含空字符。",
-            "Decoded text is not UTF-8 or contains NUL.",
+            "解码结果含有无效的 UTF-8 字节或无法保存的控制字符。",
+            "Decoded text contains invalid UTF-8 or unsupported control characters.",
         ),
         Error::Rectangle => s.tr(
             "请跨行选择矩形的两个对角。",

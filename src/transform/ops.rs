@@ -172,13 +172,8 @@ impl Op {
             return Err(Error::Size);
         }
         if matches!(self, FromBase64 | FromUrl | FromUnicode) {
-            if output.contains('\0') {
-                return Err(Error::Binary);
-            }
-            // The editor stores LF internally, independently of the disk encoding.
-            if output.contains('\r') {
-                return Ok(output.replace("\r\n", "\n").replace('\r', "\n"));
-            }
+            crate::storage::validate_text(&output).map_err(|_| Error::Binary)?;
+            return Ok(crate::storage::normalize_lines(output));
         }
         Ok(output)
     }
@@ -541,5 +536,21 @@ mod tests {
         assert_eq!(offset(s, 5, 4), 2);
         assert_eq!(&s[offset(s, 6, 4)..offset(s, 7, 4)], "e\u{301}");
         assert_eq!(offset(s, 40, 4), s.len());
+    }
+
+    #[test]
+    fn decoders_reject_unsavable_controls_but_keep_log_escapes() {
+        for (op, source) in [
+            (FromBase64, "AQ=="),
+            (FromUrl, "%01"),
+            (FromUnicode, r"\u0001"),
+            (FromUrl, "start%1Fend"),
+            (FromUnicode, r"\u0000"),
+        ] {
+            assert_eq!(run(op, source), Err(Error::Binary), "{op:?}");
+        }
+        let log = run(FromUrl, "%1B%5B31m%07%08%09%0D%0Aline%0D").unwrap();
+        assert_eq!(log, "\x1b[31m\x07\x08\t\nline\n");
+        assert!(crate::storage::encoded_document(&crate::Document::default(), &log).is_ok());
     }
 }

@@ -120,12 +120,19 @@ pub fn detect_line_ending(content: &str) -> String {
     eol.unwrap_or("LF").into()
 }
 
+fn replace_cr(content: &str) -> Option<String> {
+    content
+        .contains('\r')
+        .then(|| content.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Text entering an editor from a conversion, extraction or preview.
+pub fn normalize_lines(content: String) -> String {
+    replace_cr(&content).unwrap_or(content)
+}
+
 pub fn normalize_line_endings(content: &str, line_ending: Option<&str>) -> String {
-    let text = if content.contains('\r') {
-        content.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        content.to_owned()
-    };
+    let text = replace_cr(content).unwrap_or_else(|| content.to_owned());
     match line_ending {
         Some("CRLF") => text.replace('\n', "\r\n"),
         Some("CR") => text.replace('\n', "\r"),

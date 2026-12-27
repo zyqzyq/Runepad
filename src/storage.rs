@@ -14,7 +14,7 @@ mod encoding;
 mod paths;
 pub use encoding::ENCODINGS;
 use encoding::encode_file_content as encode;
-pub(super) use paths::{path_key, same_entry};
+pub(super) use paths::{normalize_lines, path_key, same_entry};
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
@@ -179,7 +179,7 @@ fn disk_fingerprint(path: &Path) -> io::Result<(String, Handle)> {
     hash_file(path, |_| {})
 }
 
-fn validate_text(text: &str) -> Result<(), String> {
+pub(super) fn validate_text(text: &str) -> Result<(), String> {
     // Console logs contain ANSI escape sequences, bell-terminated OSC
     // titles and backspace progress indicators. Keep these as literal text.
     if text.bytes().any(|b| matches!(b, 0..=6 | 14..=26 | 28..=31)) {
