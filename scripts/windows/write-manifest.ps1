@@ -3,9 +3,13 @@ param(
     [string]$Publisher,
     [string]$PreviousManifest,
     [switch]$Store,
-    [ValidateSet("x64","arm64")][string]$Architecture = "x64"
+    [ValidateSet("x64","arm64")][string]$Architecture = "x64",
+    [switch]$LegacyStoreVersion
 )
 $ErrorActionPreference = "Stop"
+if ($LegacyStoreVersion -and (!$Store -or !$PreviousManifest)) {
+    throw 'Legacy Store numbering requires -Store and -PreviousManifest.'
+}
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $Publisher = ([string]$Publisher).Trim()
 if ($Store -and !$Publisher) {
@@ -56,6 +60,15 @@ if ($PreviousManifest) {
     }
     if ($prior.Package.Applications.Application.Id -cne $manifest.Package.Applications.Application.Id) {
         throw 'MSIX upgrade mismatch: application ID.'
+    }
+    # v0.7.0 could produce Store 1.7.0.0. Only continue that numbering
+    # when explicitly requested for a verified installation on that track.
+    if ($LegacyStoreVersion) {
+        if ([version]$old.Version -lt [version]'1.7.0.0') {
+            throw 'Legacy Store numbering requires a previous package at or above 1.7.0.0.'
+        }
+        if ($product.Major -ge 65535) { throw 'Legacy Store major version out of range.' }
+        $new.Version = "$($product.Major + 1).$($product.Minor).$($product.Build).0"
     }
     if (!$old.Version -or [version]$new.Version -le [version]$old.Version) {
         throw 'MSIX upgrade requires a strictly higher package version.'

@@ -41,9 +41,9 @@ function Assert-DesktopManifest([xml]$Manifest) {
     }
 }
 
-function Assert-UpgradeRejected([string]$Reason, [switch]$Development) {
+function Assert-UpgradeRejected([string]$Reason, [switch]$Development, [switch]$Legacy) {
     try {
-        & $scriptPath -Destination $new -Publisher $publisher -Store:(!$Development) -PreviousManifest $old
+        & $scriptPath -Destination $new -Publisher $publisher -Store:(!$Development) -PreviousManifest $old -LegacyStoreVersion:$Legacy
     } catch {
         if ($_.Exception.Message -notlike "*$Reason*") { throw }
         return
@@ -57,6 +57,8 @@ $baseline.Save($old)
 Assert-UpgradeRejected 'higher package version' -Development
 $baseline.Package.Identity.Version = '0.6.4.0'
 $baseline.Save($old)
+Assert-UpgradeRejected 'requires -Store' -Legacy -Development
+Assert-UpgradeRejected 'previous package at or above' -Legacy
 & $scriptPath -Destination $new -Publisher $publisher -PreviousManifest $old
 & $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old
 [xml]$candidate = Get-Content -LiteralPath $new -Raw
@@ -91,4 +93,41 @@ Assert-UpgradeRejected 'PublisherDisplayName'
 $baseline.Package.Applications.Application.Id = 'different'
 $baseline.Save($old)
 Assert-UpgradeRejected 'application ID'
+
+# Exercise a fixed pair of releases independently of the checkout's version.
+# Keep the synthetic Cargo project isolated from the real package and lock.
+$fixture = Join-Path $temp 'scripts/windows'
+$packaging = Join-Path $temp 'packaging/windows'
+[void][IO.Directory]::CreateDirectory($fixture)
+[void][IO.Directory]::CreateDirectory($packaging)
+Copy-Item -LiteralPath $scriptPath -Destination $fixture
+$scriptPath = Join-Path $fixture 'write-manifest.ps1'
+[xml]$template = Get-Content -Raw -LiteralPath "$root/packaging/windows/Package.appxmanifest"
+$template.Package.Identity.Version = '0.7.1.0'
+$template.Save((Join-Path $packaging 'Package.appxmanifest'))
+@'
+[workspace]
+[package]
+name = "runepad"
+version = "0.7.1"
+edition = "2021"
+[[bin]]
+name = "runepad"
+path = "main.rs"
+'@ | Set-Content -Encoding ascii -LiteralPath "$temp/Cargo.toml"
+$candidate.Package.Identity.Version = '1.7.0.0'
+$candidate.Save($old)
+Assert-UpgradeRejected 'higher package version'
+& $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old -LegacyStoreVersion
+[xml]$next = Get-Content -LiteralPath $new -Raw
+Assert-DesktopManifest $next
+if ($next.Package.Identity.Version -cne '1.7.1.0') { throw 'Legacy Store upgrade version mismatch.' }
+$next.Save($old)
+Assert-UpgradeRejected 'higher package version' -Legacy
+$next.Package.Identity.Version = '1.8.0.0'
+$next.Save($old)
+Assert-UpgradeRejected 'higher package version' -Legacy
+$candidate.Package.Identity.Name = 'other'
+$candidate.Save($old)
+Assert-UpgradeRejected 'Name' -Legacy
 Write-Output 'MSIX capability, file association and upgrade checks passed.'

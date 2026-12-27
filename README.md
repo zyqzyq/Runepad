@@ -21,11 +21,11 @@ v0.7.0 将桌面客户端迁移至 Rust 原生界面。升级前请退出旧版�
 <details>
 <summary>开发测试用的候选构建</summary>
 
-## 试用 v0.7.0 RC
+## 试用候选构建
 
 在 GitHub Actions 的 **Release Candidate → Run workflow** 选择待测分支。默认 `windows`，选择 `all` 可同时构建 Linux 和两种架构的 macOS 包。测试包保留 14 天，详见[打包指南](docs/PACKAGING.md)。
 
-Windows 推荐从 `runepad-rc-windows-latest` 工件中解压 `Runepad-windows-x64.zip`。在解压目录打开新的 PowerShell，使用隔离会话体验，避免导入日常草稿。
+Windows 推荐从 `runepad-rc-windows-latest` 工件中解压 `Runepad-<版本>-windows-x64.zip`，版本号以本次构建为准。在解压目录打开新的 PowerShell，使用隔离会话体验，避免导入日常草稿。
 
 ```powershell
 $env:RUNEPAD_LEGACY_DIR = $null
@@ -39,7 +39,7 @@ $files = '示例 A.txt','示例 B.txt' | ForEach-Object {
 ./Runepad.exe @files
 ```
 
-退出后在同一终端执行 `./Runepad.exe` 可检查恢复。建议按[RC 体验清单](docs/TESTING.md#v070-rc-体验)复核全部保存、中文选词和外部修改。测试文件和明文草稿留在该临时目录。测试安装包与正式版使用相同的产品版本，安装升级请使用隔离系统。
+退出后在同一终端执行 `./Runepad.exe` 可检查恢复。建议按[RC 体验清单](docs/TESTING.md#候选构建体验)复核全部保存、中文选词和外部修改。测试文件和明文草稿留在该临时目录。测试安装包与正式版使用相同的产品版本，安装升级请使用隔离系统。
 
 </details>
 
@@ -64,13 +64,14 @@ cargo run --release --locked -- README.md CHANGELOG.md
 - 「格式」提供 [JSON、行操作、编码转换和列编辑](docs/TEXT-TOOLS.md)。
 - 「视图 → 比较与预览」可[比较两个版本、预览 Markdown、追踪日志、只读浏览大文件](docs/PREVIEWS.md)。直接打开超过 10 MiB 的 UTF-8 文件时会转到只读预览，在右侧按 Ctrl+F 可[查找整个文件](docs/PREVIEWS.md#在只读文件中查找)。
 - 「文件 → 本地历史」可为当前路径开启[本地明文版本](docs/MIGRATION.md#本地文本历史)，默认关闭。
+- Ctrl+P [快速打开](docs/UI.md#多文档与专注书写)已打开、最近使用和目录内的文件。输入 `main.rs:42` 直接到第 42 行，输入 `@` 查大纲、`>` 查命令。Ctrl+Shift+P 直接打开命令面板。
+- [多行查找替换](docs/FIND.md)支持粘贴、Ctrl+Enter 插入换行和 Alt+↓ 调用历史。跨文件查找后可用 F4 / Shift+F4 连续跳转，或返回结果列表移除文件。
+- F7 / Shift+F7 浏览未保存的改动，点击行旁的色条可查看原文和还原一处。遇到外部改写时可查看差异并保留两份。跟踪日志时可高亮、筛选、暂停、复制和提取选中的行。
 
 以下操作适用于 v0.7.0 和当前源码。
 
 - 用 Ctrl+O 打开文件，Ctrl+Shift+O 打开目录，Ctrl+B 切换文件树。拖动标签排序，右键批量关闭。
-- Ctrl+P [快速打开](docs/UI.md#多文档与专注书写)已打开、最近使用和目录内的文件。输入 `main.rs:42` 直接到第 42 行，输入 `@` 查大纲、`>` 查命令。Ctrl+Shift+P 直接打开命令面板。F11 切换专注模式。
-- [多行查找替换](docs/FIND.md)支持粘贴、Ctrl+Enter 插入换行和 Alt+↓ 调用历史。跨文件查找后可用 F4 / Shift+F4 连续跳转，或返回结果列表移除文件。
-- F7 / Shift+F7 浏览未保存的改动，点击行旁的色条可查看原文和还原一处。遇到外部改写时可查看差异并保留两份。跟踪日志时可高亮、筛选、暂停、复制和提取选中的行。
+- Ctrl+P 按文件名或路径切换已打开的标签。F11 切换专注模式。
 - Ctrl+F 查找，Ctrl+R 替换，Alt+Z 切换自动换行。可在视图或设置菜单调节行号、缩进、折叠、字体、配色和语言。macOS 的主修饰键为 Command。
 - Ctrl+S 保存，Ctrl+Shift+S 另存，Ctrl+Alt+S 全部保存。关闭一个有改动的标签会询问如何处理。退出窗口会写入恢复会话，原文件保持上次手动保存的状态。
 - 文件只读、没有写入权限或文件被占用时，可[另存为、重试或继续编辑](docs/UI.md#无法保存文件)。Microsoft Store 版、GitHub 安装版和便携版都使用当前进程的权限保存。

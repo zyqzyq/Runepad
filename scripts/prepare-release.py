@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import re
 import tomllib
+import xml.etree.ElementTree as ET
 
 
 def check_package(path: Path) -> None:
@@ -29,12 +30,23 @@ def check_package(path: Path) -> None:
 
 
 def check_metadata(tag: str | None) -> tuple[str, str]:
-    version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-    extension = Path("packaging/windows/shell-ext/Cargo.toml")
-    if tomllib.loads(extension.read_text(encoding="utf-8"))["package"]["version"] != version:
-        raise SystemExit("Explorer extension version differs from Runepad")
+    windows = Path("packaging/windows")
+    manifests = [Path("Cargo.toml"), windows / "shell-ext/Cargo.toml"]
+    app, extension = [tomllib.loads(path.read_text(encoding="utf-8"))["package"] for path in manifests]
+    version = app["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("Expected a numeric X.Y.Z package version")
+    if extension["version"] != version:
+        raise SystemExit("Explorer extension version differs from Runepad")
+    for manifest, package in zip(manifests, (app, extension)):
+        lock = manifest.with_name("Cargo.lock")
+        entries = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+        versions = [p["version"] for p in entries if p["name"] == package["name"] and "source" not in p]
+        if versions != [version]:
+            raise SystemExit(f"{lock} does not match {package['name']} {version}")
+    identity = ET.parse(windows / "Package.appxmanifest").find("{*}Identity")
+    if identity is None or identity.get("Version") != f"{version}.0":
+        raise SystemExit("MSIX template version differs from Runepad")
     if tag is not None and tag != f"v{version}":
         raise SystemExit(f"Expected tag v{version}")
     changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
@@ -42,6 +54,9 @@ def check_metadata(tag: str | None) -> tuple[str, str]:
     section = re.search(heading, changelog, re.MULTILINE | re.DOTALL)
     if not section or not section[1].strip():
         raise SystemExit(f"No release notes for {version}")
+    pending = re.search(r"^## \[未发布\]\s*\n(.*?)(?=^## |\Z)", changelog, re.MULTILINE | re.DOTALL)
+    if pending and re.search(r"^[-*] ", pending[1], re.MULTILINE):
+        print(f"Warning: checking v{version} only. Unreleased changes are not in these release notes.")
     return version, section[1].strip()
 
 
