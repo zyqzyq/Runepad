@@ -2,6 +2,8 @@
 
 ## v0.8.0 RC
 
+[GitHub Actions 候选构建 #3](https://github.com/zyqzyq/Runepad/actions/runs/52125050369) 在提交 `a4f2c1e` 上通过。仅运行 Windows x64，完成元数据预检、编译、Clippy、普通与内存窗口测试、Explorer 扩展和 MSIX 清单检查、打包及 `runepad-rc-windows-latest` 工件上传。
+
 在 `0dd375e` 基础上更新版本与文档。Windows x64、Rust 1.100.0，普通 Release 主程序为 44,456,960 字节，ProductVersion 和 FileVersion 均为 `0.8.0`，SHA-256 为 `837B6B0FB05501B76971460BB282C56A7DC2E70340892FEB26FAD863E1DAA527`。
 
 | 范围 | 本轮结果 |
@@ -11,7 +13,7 @@
 | [发版预检](PACKAGING.md#github-actions) | 无标签和指定 `v0.8.0` 的元数据检查均通过。主程序、Explorer 扩展和两份锁文件版本一致，更新日志已归入候选版本。 |
 | Windows 打包 | 便携 ZIP 和未签名开发 MSIX 已解包核对。MSIX 版本为 `0.8.0.0`，校验 8 个文件和 34 项关联。清单测试通过，另用 `v0.7.0` 模板分别代入开发及合成 Store 发布者，验证同身份从 `0.7.0.0` 升级到 `0.8.0.0` 的清单条件。 |
 
-本地测试包和 `SHA256SUMS.txt` 位于 `dist/rc-0.8.0/`。本轮未测真实窗口、系统输入法、读屏、NSIS、MSI、签名安装和商店升级，未核实 Partner Center 最高已分发版本。未运行 Windows ARM64、macOS、Linux 或远端工作流。下方记录对应切版前的各次构建。
+本地测试包和 `SHA256SUMS.txt` 位于 `dist/rc-0.8.0/`。本地验证未覆盖真实窗口、系统输入法、读屏、NSIS、MSI、签名安装和商店升级，未核实 Partner Center 最高已分发版本。本次 RC 未覆盖 Windows ARM64、macOS 和 Linux。下方记录对应切版前的各次构建。
 
 ## 第二轮发版审查回归（未发布）
 

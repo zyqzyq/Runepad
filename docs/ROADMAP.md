@@ -1,8 +1,8 @@
 # Runepad 路线图
 
-Runepad 面向快速查看和编辑文本、日志、配置文件与代码片段。当前正式版为 [v0.7.0](https://github.com/zyqzyq/Runepad/releases/tag/v0.7.0)。[v0.8.0 发布候选版](../CHANGELOG.md)重点改进多目录浏览、跨文件查找和大文件只读预览。[验收记录](VALIDATION.md)按构建区分通过项与未测项。
+Runepad 面向快速查看和编辑文本、日志、配置文件与代码片段。[正式版 v0.8.0](https://github.com/zyqzyq/Runepad/releases/tag/v0.8.0) 重点改进多目录浏览、跨文件查找和大文件只读预览。[验收记录](VALIDATION.md)按构建区分通过项与未测项。
 
-## v0.8.0 RC 已实现的功能
+## v0.8.0 已实现的功能
 
 本版新增[快速打开、命令面板、修改行标记与冲突处理](UI.md)、[多行查找与历史](FIND.md)、[日志跟踪筛选](PREVIEWS.md#跟踪时筛选)、[选区内查找替换](UI.md#查找与替换)、[多目录与标签查找](SEARCH-TOOLS.md)、[文本转换和列编辑](TEXT-TOOLS.md)、[比较与只读预览](PREVIEWS.md)、[标签与文件工具](UI.md#标签与文件工具)以及[本地文本历史](MIGRATION.md#本地文本历史)。
 
@@ -31,7 +31,7 @@ Runepad 面向快速查看和编辑文本、日志、配置文件与代码片段
 
 验收结果只对应记录中的构建、数据和环境。复测前请核对[工件摘要](validation/artifacts.json)。普通 Release、插桩构建和历史原型的结果分开记录。
 
-## 正式发行前
+## 后续发版检查
 
 按下列顺序收集证据。数据丢失、错误覆盖、无法恢复、崩溃或升级破坏应用身份的情形都应阻止发布。
 
