@@ -540,10 +540,20 @@ pub fn atomic_write_checked(
     bytes: &[u8],
     verify: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    atomic_stage_checked(path, |file| file.write_all(bytes), verify)
+}
+
+/// A recovery backup can come from a bounded stream instead of a second
+/// in-memory copy. Keep the same staging, sync and replacement checks.
+pub(super) fn atomic_stage_checked(
+    path: &Path,
+    stage: impl FnOnce(&mut File) -> io::Result<()>,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    replace(path, bytes, &mut Expected::Recovery, verify).map_err(|e| e.to_string())
+    replace_with(path, &mut Expected::Recovery, stage, verify).map_err(|e| e.to_string())
 }
 
 fn replace(

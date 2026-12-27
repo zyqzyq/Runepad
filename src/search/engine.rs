@@ -7,33 +7,66 @@ use super::Rope;
 pub(super) use positions::Map;
 use std::ops::Range;
 
-// Only materialize the requested part of the snapshot. Matchers use local
-// offsets, but selections, bookmarks and returned ranges are document-relative.
-#[derive(Default)]
-pub(super) struct Source {
-    text: String,
-    base: usize,
+// Matchers use local offsets, but selections, bookmarks and returned ranges
+// are document-relative. Literal navigation can stream the requested slice.
+pub(super) struct Source<'a> {
+    rope: &'a Rope,
+    span: Range<usize>,
     left: Option<char>,
     right: Option<char>,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
-impl Source {
-    pub(super) fn slice(rope: &Rope, span: Range<usize>) -> Self {
+impl<'a> Source<'a> {
+    pub(super) fn slice(rope: &'a Rope, span: Range<usize>) -> Self {
         Self {
-            text: rope.slice(span.clone()).to_string(),
-            base: span.start,
+            rope,
             left: rope.chars_at(span.start).prev(),
             right: rope.chars_at(span.end).next(),
+            span,
+            cancelled: &|| false,
         }
     }
 
-    // A selection or dense preview can start or end in the middle of a word.
-    fn whole_word(&self, words: WordRules, range: &Range<usize>) -> bool {
+    pub(super) fn with_cancel(mut self, cancelled: &'a dyn Fn() -> bool) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if (self.cancelled)() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    pub(super) fn preview_literals(
+        &self,
+        query: &str,
+        options: Options,
+        mut visit: impl FnMut(Range<usize>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let slice = self.rope.slice(self.span.clone());
+        for range in literal::ranges(
+            self,
+            slice.chars(),
+            &unquote(query),
+            options,
+            Operation::Preview,
+        ) {
+            let r = range?;
+            visit(self.span.start + r.start..self.span.start + r.end)?;
+        }
+        Ok(())
+    }
+
+    // A selection can start or end in the middle of a word.
+    fn whole_word(&self, text: &str, words: WordRules, range: &Range<usize>) -> bool {
         range.is_empty()
-            || (words.whole_word(&self.text, range)
-                && (range.start != 0 || words.boundary(self.left, self.text.chars().next()))
-                && (range.end != self.text.len()
-                    || words.boundary(self.text.chars().next_back(), self.right)))
+            || (words.whole_word(text, range)
+                && (range.start != 0 || words.boundary(self.left, text.chars().next()))
+                && (range.end != text.len()
+                    || words.boundary(text.chars().next_back(), self.right)))
     }
 }
 
@@ -64,10 +97,12 @@ pub(super) enum Outcome {
 
 pub(super) const MAX_SELECTIONS: usize = 1024;
 pub(super) const MAX_PATTERN: usize = 8192;
+pub(super) const MAX_MATCHES: usize = 200_000;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) enum Error {
+    Cancelled,
     Pattern(String),
     Group,
     Output,
@@ -206,6 +241,36 @@ fn append(out: &mut String, part: &str) -> Result<(), Error> {
     Ok(())
 }
 
+// Replace All visits non-overlapping matches in order. Keep a forward cursor
+// for the gaps so dense literal hits need neither a flattened source nor a
+// fresh tree lookup per match. Regex already has the contiguous slice.
+fn copy_gaps<'a>(
+    source: &'a Source<'_>,
+    contiguous: Option<&'a str>,
+) -> impl FnMut(&mut String, Range<usize>) -> Result<(), Error> + 'a {
+    let mut chunks = source.rope.slice(source.span.clone()).chunks();
+    let mut chunk = "";
+    let mut offset = 0;
+    move |output, gap| {
+        if let Some(text) = contiguous {
+            return append(output, &text[gap]);
+        }
+        let mut at = gap.start;
+        while at < gap.end {
+            if at >= offset + chunk.len() {
+                source.check()?;
+                offset += chunk.len();
+                chunk = chunks.next().ok_or(Error::Output)?;
+                continue;
+            }
+            let end = gap.end.min(offset + chunk.len());
+            append(output, &chunk[at - offset..end - offset])?;
+            at = end;
+        }
+        Ok(())
+    }
+}
+
 fn expand(
     out: &mut String,
     text: &str,
@@ -335,10 +400,7 @@ fn run(
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
     run_mapped(
-        &Source {
-            text: text.into(),
-            ..Default::default()
-        },
+        &Source::slice(&Rope::from(text), 0..text.len()),
         query,
         replacement,
         &mut [(cursor, false)],
@@ -349,7 +411,7 @@ fn run(
 }
 
 pub(super) fn run_mapped(
-    source: &Source,
+    source: &Source<'_>,
     query: &str,
     replacement: &str,
     selections: &mut [(Range<usize>, bool)],
@@ -357,8 +419,8 @@ pub(super) fn run_mapped(
     op: Operation,
     options: Options,
 ) -> Result<Option<Outcome>, Error> {
-    let text = source.text.as_str();
-    let base = source.base;
+    source.check()?;
+    let base = source.span.start;
     let cursor = selections.first().map_or(0..0, |(r, _)| r.clone());
     if query.is_empty() {
         return Ok(None);
@@ -366,6 +428,17 @@ pub(super) fn run_mapped(
     if query.len() > MAX_PATTERN {
         return Err(Error::Pattern("8192 bytes".into()));
     }
+    let slice = source.rope.slice(source.span.clone());
+    let mut contiguous = String::new();
+    // Regex assertions require their complete source.
+    if options.regex {
+        contiguous.reserve(source.span.len());
+        for chunk in slice.chunks() {
+            source.check()?;
+            contiguous.push_str(chunk);
+        }
+    }
+    let text = contiguous.as_str();
     let normalized;
     let linear;
     let extended;
@@ -373,7 +446,10 @@ pub(super) fn run_mapped(
     let matches: Box<dyn Iterator<Item = Result<Capture<'_>, Error>> + '_>;
     if !options.regex {
         names = Vec::new();
-        matches = Box::new(literal::matches(source, &unquote(query), options, op));
+        matches = Box::new(
+            literal::ranges(source, slice.chars(), &unquote(query), options, op)
+                .map(|r| r.map(Capture::Literal)),
+        );
     } else {
         normalized = normalize_breaks(query);
         let query = normalized.as_ref();
@@ -395,6 +471,7 @@ pub(super) fn run_mapped(
                 offset.min(text.len())
             }
         });
+        source.check()?;
         let mut groups = pattern::GroupNames::default();
         let pattern = pattern::translate(query, false, separators, folded, &mut groups);
         match regex::RegexBuilder::new(&pattern)
@@ -410,8 +487,9 @@ pub(super) fn run_mapped(
                     .map(|n| n.map(|name| groups.original(name)))
                     .collect();
                 matches = if let Some(start) = seek {
-                    Box::new(navigation(text, start, op, |source, at| {
-                        Ok(linear.captures_at(source, at).map(Capture::Linear))
+                    Box::new(navigation(text, start, op, |text, at| {
+                        source.check()?;
+                        Ok(linear.captures_at(text, at).map(Capture::Linear))
                     }))
                 } else {
                     Box::new(linear.captures_iter(text).map(|c| Ok(Capture::Linear(c))))
@@ -443,9 +521,10 @@ pub(super) fn run_mapped(
                     .map(|n| n.map(|name| groups.original(name)))
                     .collect();
                 matches = if let Some(start) = seek {
-                    Box::new(navigation(text, start, op, |source, at| {
+                    Box::new(navigation(text, start, op, |text, at| {
+                        source.check()?;
                         extended
-                            .captures_from_pos(source, at)
+                            .captures_from_pos(text, at)
                             .map(|c| c.map(Capture::Extended))
                             .map_err(|e| Error::Pattern(e.to_string()))
                     }))
@@ -460,6 +539,7 @@ pub(super) fn run_mapped(
         }
     }
 
+    source.check()?;
     let replacement = if matches!(op, Operation::Replace | Operation::ReplaceAll) {
         if replacement.len() > MAX_OUTPUT {
             return Err(Error::Output);
@@ -477,6 +557,7 @@ pub(super) fn run_mapped(
     let mut positions = (op == Operation::ReplaceAll).then(|| Map::new(selections, false));
     let mut bookmarks = (!anchors.is_empty()).then(|| Map::new(anchors, true));
     let mut output = String::new();
+    let mut copy_gap = copy_gaps(source, options.regex.then_some(text));
     let mut last = 0;
     let mut total = 0;
     let mut first = None;
@@ -485,12 +566,17 @@ pub(super) fn run_mapped(
     for cap in matches {
         let cap = cap?;
         let Some(local) = cap.range(0) else { continue };
-        if options.regex && options.word && !source.whole_word(options.words, &local) {
-            continue;
+        if options.regex {
+            // Do not split a pattern at arbitrary byte boundaries. Check
+            // between captures, including those rejected by word filtering.
+            source.check()?;
+            if options.word && !source.whole_word(text, options.words, &local) {
+                continue;
+            }
         }
         let range = base + local.start..base + local.end;
         total += 1;
-        if total > 200_000 && (options.regex || op == Operation::Preview) {
+        if total > MAX_MATCHES && (options.regex || op == Operation::Preview) {
             return Err(Error::Matches);
         }
         match op {
@@ -502,7 +588,7 @@ pub(super) fn run_mapped(
                 selected.push(range);
             }
             Operation::ReplaceAll => {
-                append(&mut output, &text[last..local.start])?;
+                copy_gap(&mut output, last..local.start)?;
                 let start = base + output.len();
                 expand(&mut output, text, &cap, &template)?;
                 if let Some(map) = &mut positions {
@@ -539,13 +625,14 @@ pub(super) fn run_mapped(
             }
         }
     }
+    source.check()?;
     if total == 0 {
         return Ok(None);
     }
     Ok(match op {
         Operation::Preview | Operation::Select => Some(Outcome::Select(selected)),
         Operation::ReplaceAll => {
-            append(&mut output, &text[last..])?;
+            copy_gap(&mut output, last..source.span.len())?;
             if let Some(map) = positions {
                 map.finish(selections);
             }
@@ -568,6 +655,88 @@ mod tests {
         word: false,
         words: WordRules::Standard,
     };
+
+    #[test]
+    fn literal_commands_check_for_cancellation_even_without_a_hit() {
+        let rope = Rope::from("a".repeat(32_768).as_str());
+        for op in [Prev, Next, Replace, ReplaceAll, Select] {
+            let checks = std::cell::Cell::new(0);
+            let stop = || {
+                checks.set(checks.get() + 1);
+                checks.get() == 5
+            };
+            let source = Source::slice(&rope, 0..rope.len()).with_cancel(&stop);
+            let result = run_mapped(
+                &source,
+                "absent",
+                "",
+                &mut [],
+                &mut [],
+                op,
+                Options::default(),
+            );
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(checks.get(), 5);
+        }
+    }
+
+    #[test]
+    fn cancellation_discards_partial_replacements_and_position_maps() {
+        let rope = Rope::from("a".repeat(32_768).as_str());
+        for (query, options) in [("a", Options::default()), ("(a)", RX), ("a(?=a)", RX)] {
+            let checks = std::cell::Cell::new(0);
+            // Only regex needs to copy the entire source before matching.
+            let limit = if options.regex {
+                rope.chunks().count() + 7
+            } else {
+                5
+            };
+            let stop = || {
+                checks.set(checks.get() + 1);
+                checks.get() >= limit
+            };
+            let source = Source::slice(&rope, 0..rope.len()).with_cancel(&stop);
+            let mut selections = [(1..5, true)];
+            let mut anchors = [(2..2, false)];
+            let result = run_mapped(
+                &source,
+                query,
+                "longer",
+                &mut selections,
+                &mut anchors,
+                ReplaceAll,
+                options,
+            );
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(selections, [(1..5, true)]);
+            assert_eq!(anchors, [(2..2, false)]);
+        }
+    }
+
+    #[test]
+    fn literal_replacement_copies_cross_chunk_gaps_inside_the_scope() {
+        let head = "ab🙂";
+        let scope = format!("{}ababa中ab{}", "长\n".repeat(4096), "🙂".repeat(4096));
+        let rope = Rope::from(format!("{head}{scope}ab").as_str());
+        let source = Source::slice(&rope, head.len()..head.len() + scope.len());
+        let mut positions = [(rope.len()..rope.len(), false)];
+        let result = run_mapped(
+            &source,
+            "ab",
+            "界",
+            &mut positions,
+            &mut [],
+            ReplaceAll,
+            Options::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            Some(Outcome::ReplaceAll(scope.replace("ab", "界"), 3))
+        );
+        let end = rope.len() + 3;
+        assert_eq!(positions, [(end..end, false)]);
+    }
 
     #[test]
     fn actual_line_breaks_and_tabs_keep_literal_paths_and_regex_captures() {
@@ -646,7 +815,8 @@ mod tests {
 
     #[test]
     fn scoped_regex_wraps_from_outside_but_keeps_the_exact_end_searchable() {
-        let source = Source::slice(&Rope::from("XaY"), 1..2);
+        let rope = Rope::from("XaY");
+        let source = Source::slice(&rope, 1..2);
         let search = |op, cursor| {
             run_mapped(&source, "a|$", "!", &mut [(cursor, false)], &mut [], op, RX).unwrap()
         };
@@ -666,7 +836,8 @@ mod tests {
 
     #[test]
     fn scoped_captures_map_bookmarks_and_reversed_selections_across_the_edit() {
-        let source = Source::slice(&Rope::from("前a1\na2后"), 3..8);
+        let rope = Rope::from("前a1\na2后");
+        let source = Source::slice(&rope, 3..8);
         let mut selections = [(3..8, true), (8..11, false)];
         let mut anchors = [(0..0, false), (6..6, false), (8..8, false)];
         assert_eq!(

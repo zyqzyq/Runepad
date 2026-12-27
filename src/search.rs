@@ -19,7 +19,10 @@ use gpui_kit::prelude::FluentBuilder;
 pub(super) use history::FindHistory;
 use history::{Field, Selection};
 pub(crate) use keys::{Commands, guard_preedit};
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 gpui_kit::actions!(
     runepad,
@@ -82,9 +85,28 @@ pub(super) struct Panel {
     open: bool,
     replace_open: bool,
     request: u64,
-    running: Option<SharedString>,
+    running: Option<Command>,
     preview: preview::Preview,
     _events: [Subscription; 4],
+}
+
+// Cancelling a foreground task alone cannot interrupt synchronous matching
+// that is already running on a worker. Both previews and commands own a guard.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Command {
+    query: SharedString,
+    replacement: SharedString,
+    revision: u64,
+    selections: Vec<(Range<usize>, bool)>,
+    _stop: CancelOnDrop,
 }
 
 struct Scope {
@@ -114,6 +136,10 @@ impl Panel {
 
     pub(super) fn visible(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn needs_refresh(&self) -> bool {
+        self.open || self.running.is_some()
     }
 
     pub(super) fn showing_search(&self, replace: bool) -> bool {
@@ -173,13 +199,21 @@ impl Workspace {
                 cx.subscribe(input, move |s, _, event: &InputEvent, cx| {
                     let Some(panel) = s
                         .tabs
-                        .get(s.layout.active)
+                        .get_mut(s.layout.active)
                         .filter(|t| t.id == id)
-                        .and_then(|t| t.search.as_ref())
+                        .and_then(|t| t.search.as_mut())
                     else {
                         return;
                     };
                     if matches!(event, InputEvent::Change) {
+                        if field == Field::Replacement
+                            && panel.running.as_ref().is_some_and(|job| {
+                                job.replacement != panel.replacement.read(cx).value()
+                            })
+                        {
+                            panel.cancel();
+                            cx.notify();
+                        }
                         s.dismiss_history(cx);
                         if field == Field::Query {
                             s.highlight(cx);
@@ -192,7 +226,7 @@ impl Workspace {
                 })
             };
             let changed = watch(&query, Field::Query);
-            let typed = watch(&replacement, Field::Replacement);
+            let replacement_changed = watch(&replacement, Field::Replacement);
             // Marking and clearing a preedit can both happen without Change.
             // Suspend old matches while the IME owns a field and resume even
             // when cancelling leaves the committed query unchanged.
@@ -221,7 +255,7 @@ impl Workspace {
             };
             let events = [
                 changed,
-                typed,
+                replacement_changed,
                 observe_preedit(&query),
                 observe_preedit(&replacement),
             ];
@@ -285,7 +319,7 @@ impl Workspace {
         if panel
             .running
             .as_ref()
-            .is_some_and(|q| *q != panel.query.read(cx).value())
+            .is_some_and(|job| job.query != panel.query.read(cx).value())
         {
             panel.cancel();
         }
@@ -472,10 +506,16 @@ impl Workspace {
             Vec::new()
         };
         panel.history = None;
-        panel.running = Some(query.clone());
+        let stop = CancelOnDrop::default();
+        let stopped = stop.0.clone();
+        panel.running = Some(Command {
+            query: query.clone(),
+            replacement: replacement.clone(),
+            revision: rev,
+            selections,
+            _stop: stop,
+        });
         cx.notify();
-        let work_query = query.clone();
-        let work_replacement = replacement.clone();
         let work = cx.background_spawn(async move {
             // Map sparse line starts alongside the selection endpoints. Keep
             // them out of the editor's real selection list and its limits.
@@ -487,9 +527,10 @@ impl Workspace {
                 })
                 .collect::<Vec<_>>();
             let result = engine::run_mapped(
-                &engine::Source::slice(&rope, work_span),
-                &work_query,
-                &work_replacement,
+                &engine::Source::slice(&rope, work_span)
+                    .with_cancel(&|| stopped.load(Ordering::Relaxed)),
+                &query,
+                &replacement,
                 &mut mapped,
                 &mut anchors,
                 op,
@@ -507,15 +548,17 @@ impl Workspace {
                 let Some(panel) = tab.search.as_mut().filter(|p| p.request == token) else {
                     return;
                 };
-                panel.running = None;
+                let Some(job) = panel.running.take() else {
+                    return;
+                };
                 cx.notify();
-                if panel.query.read(cx).value() != query
-                    || panel.replacement.read(cx).value() != replacement
+                if panel.query.read(cx).value() != job.query
+                    || panel.replacement.read(cx).value() != job.replacement
                     || panel.options != options
                     || (options.word && options.words != words)
                     || tab.revision != rev
                     || tab.editor.read(cx).text().len() != old_len
-                    || tab.editor.read(cx).selections() != selections
+                    || tab.editor.read(cx).selections() != job.selections
                 {
                     return;
                 }
@@ -527,9 +570,9 @@ impl Workspace {
                 // A preview, partial IME input or an obsolete request must
                 // never end up in the history of explicitly submitted terms.
                 if result.is_ok() {
-                    s.find_history.remember(Field::Query, query);
+                    s.find_history.remember(Field::Query, job.query);
                     if matches!(op, Operation::Replace | Operation::ReplaceAll) {
-                        s.find_history.remember(Field::Replacement, replacement);
+                        s.find_history.remember(Field::Replacement, job.replacement);
                     }
                 }
                 let replacing = matches!(
@@ -539,6 +582,7 @@ impl Workspace {
                 match result {
                     Err(e) => {
                         let msg = match e {
+                            Error::Cancelled => return,
                             Error::Pattern(reason) => {
                                 format!("{} · {reason}", s.tr("无法执行查询", "Cannot run search"))
                             }
@@ -1068,6 +1112,53 @@ fn line_offset(text: &Rope, cursor: usize, input: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{Rope, line_offset};
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn closing_search_and_moving_a_hidden_search_cursor_signal_workers(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Operation, Ordering, Workspace};
+        use crate::ui_tests::Fixture;
+        use gpui_kit::AppContext;
+        let app = Fixture::new(cx, "a a a");
+        app.shortcut(cx, "f");
+        app.input(cx, "a");
+        app.key(cx, "tab");
+        app.input(cx, "b");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let token = |s: &Workspace| {
+                    s.tabs[0]
+                        .search
+                        .as_ref()
+                        .unwrap()
+                        .running
+                        .as_ref()
+                        .unwrap()
+                        ._stop
+                        .0
+                        .clone()
+                };
+                s.search_action(Operation::ReplaceAll, w, cx);
+                let first = token(s);
+                s.hide_search(w, cx);
+                assert!(first.load(Ordering::Relaxed));
+                s.search_action(Operation::Next, w, cx);
+                let next = token(s);
+                s.tabs[0]
+                    .editor
+                    .update(cx, |state, cx| state.set_selected_range(1..3, cx));
+                s.refresh_preview(cx);
+                assert!(next.load(Ordering::Relaxed));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "a a a");
+        assert_eq!(app.selections(cx), vec![1..3]);
+    }
+
     #[test]
     fn jump_relative_percent_and_utf16() {
         assert_eq!(

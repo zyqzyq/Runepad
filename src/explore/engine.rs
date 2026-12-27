@@ -3,6 +3,7 @@
 use super::*;
 use regex::{Regex, RegexBuilder};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fs,
     ops::Range,
@@ -12,6 +13,7 @@ const MAX_ROWS: usize = 5000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_MARKS: usize = 16_384;
+const BATCH_INTERVAL: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -71,6 +73,7 @@ pub(super) struct Hit {
 
 /// Rows from each root stay contiguous. Context lines belong to the same
 /// group but do not contribute to its match count.
+#[derive(Clone)]
 pub(super) struct Group {
     pub root: PathBuf,
     pub label: String,
@@ -87,32 +90,26 @@ pub(super) struct Report {
     pub skipped: usize,
     pub limited: bool,
     pub marks_limited: bool,
-    marks: usize,
-    bytes: usize,
 }
 
 impl Report {
+    pub fn append(&mut self, batch: Batch) {
+        let part = batch.report;
+        self.rows.extend(part.rows);
+        // Only the last group can have grown since the previous batch.
+        self.groups.truncate(batch.first_group);
+        self.groups.extend(part.groups);
+        self.matches = part.matches;
+        self.skipped = part.skipped;
+        self.limited = part.limited;
+        self.marks_limited = part.marks_limited;
+    }
+
     fn skip(&mut self) {
         self.skipped += 1;
         if let Some(group) = self.groups.last_mut() {
             group.skipped += 1;
         }
-    }
-
-    fn push(&mut self, hit: Hit) -> bool {
-        self.bytes += hit.line.len();
-        if self.rows.len() >= MAX_ROWS || self.bytes > MAX_BYTES {
-            self.limited = true;
-            return false;
-        }
-        let matched = usize::from(!hit.spans.is_empty());
-        self.matches += matched;
-        if let Some(group) = self.groups.last_mut() {
-            group.rows.end += 1;
-            group.matches += matched;
-        }
-        self.rows.push(hit);
-        true
     }
 
     pub fn extract(&self) -> String {
@@ -122,6 +119,74 @@ impl Report {
             .map(|h| h.line.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+// Each row is moved to the foreground exactly once. Row offsets, counts
+// and budgets remain global across all batches and all folder roots.
+pub(super) struct Batch {
+    first_group: usize,
+    report: Report,
+}
+
+struct Output<'a> {
+    progress: &'a mut dyn FnMut(Batch),
+    last_sent: Option<Instant>,
+    first_group: usize,
+    sent_rows: usize,
+    marks: usize,
+    bytes: usize,
+    report: Report,
+}
+
+impl Output<'_> {
+    fn len(&self) -> usize {
+        self.sent_rows + self.report.rows.len()
+    }
+
+    fn push(&mut self, hit: Hit) -> bool {
+        self.bytes += hit.line.len();
+        if self.len() >= MAX_ROWS || self.bytes > MAX_BYTES {
+            self.report.limited = true;
+            return false;
+        }
+        let matched = usize::from(!hit.spans.is_empty());
+        self.report.matches += matched;
+        if let Some(group) = self.report.groups.last_mut() {
+            group.rows.end += 1;
+            group.matches += matched;
+        }
+        self.report.rows.push(hit);
+        if matched != 0 {
+            self.publish();
+        }
+        true
+    }
+
+    fn publish(&mut self) {
+        if self.report.rows.is_empty()
+            || self.last_sent.is_some_and(|t| t.elapsed() < BATCH_INTERVAL)
+        {
+            return;
+        }
+        let first_group = self.first_group;
+        let mut next = Report {
+            matches: self.report.matches,
+            skipped: self.report.skipped,
+            limited: self.report.limited,
+            marks_limited: self.report.marks_limited,
+            ..Default::default()
+        };
+        if let Some(active) = self.report.groups.last() {
+            self.first_group += self.report.groups.len() - 1;
+            next.groups.push(active.clone());
+        }
+        self.sent_rows += self.report.rows.len();
+        self.last_sent = Some(Instant::now());
+        (self.progress)(Batch {
+            first_group,
+            report: std::mem::replace(&mut self.report, next),
+        });
     }
 }
 
@@ -137,6 +202,37 @@ struct Matcher {
     keywords: bool,
     include: Vec<Regex>,
     exclude: Vec<Regex>,
+}
+
+// Equivalent to split_terminator('\n') on the joined text. A chunk boundary
+// is never a regex boundary. Keep a single fragment borrowed even at EOF.
+pub(super) fn lines<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    stop: &AtomicBool,
+) -> impl Iterator<Item = Cow<'a, str>> {
+    let mut fragments = chunks.flat_map(|chunk| chunk.split_inclusive('\n'));
+    std::iter::from_fn(move || {
+        let mut line = Cow::Borrowed("");
+        while !stop.load(Ordering::Relaxed) {
+            let Some(fragment) = fragments.next() else {
+                return (!line.is_empty()).then_some(line);
+            };
+            let complete = fragment.strip_suffix('\n');
+            let part = complete.unwrap_or(fragment);
+            if line.is_empty() {
+                line = Cow::Borrowed(part);
+            } else if stop.load(Ordering::Relaxed) {
+                return None;
+            } else if !part.is_empty() {
+                line += part;
+            }
+            if complete.is_some() {
+                return Some(line);
+            }
+        }
+        // Never treat the partial line of a cancelled scan as the last line.
+        None
+    })
 }
 
 impl Matcher {
@@ -208,14 +304,14 @@ impl Matcher {
             && (dir || self.include.is_empty() || self.include.iter().any(|re| re.is_match(path)))
     }
 
-    fn matches(&self, text: &str, report: &mut Report) -> Vec<(Range<usize>, usize)> {
+    fn matches(&self, text: &str, out: &mut Output<'_>) -> Vec<(Range<usize>, usize)> {
         let mut ranges = vec![];
         let mut record = |range, color| {
-            if ranges.len() >= 128 || (report.marks >= MAX_MARKS && !ranges.is_empty()) {
-                report.marks_limited = true;
+            if ranges.len() >= 128 || (out.marks >= MAX_MARKS && !ranges.is_empty()) {
+                out.report.marks_limited = true;
                 return false;
             }
-            report.marks += 1;
+            out.marks += 1;
             ranges.push((range, color));
             true
         };
@@ -238,39 +334,40 @@ impl Matcher {
         ranges
     }
 
-    fn scan(
+    fn scan<'a>(
         &self,
-        text: &str,
+        chunks: impl IntoIterator<Item = &'a str>,
         source: Arc<Source>,
         options: &Options,
         stop: &AtomicBool,
-        report: &mut Report,
+        out: &mut Output<'_>,
     ) {
         let context = if options.context { 2 } else { 0 };
-        // Borrow preceding lines until a nearby hit actually needs them.
-        let mut before = VecDeque::<(usize, usize, &str)>::new();
+        // Keep borrowed context lines borrowed until a nearby hit needs them.
+        let mut before = VecDeque::<(usize, usize, Cow<'a, str>)>::new();
         let mut after = 0;
         let mut start = 0;
-        for (i, line) in text.split_terminator('\n').enumerate() {
+        for (i, line) in lines(chunks.into_iter(), stop).enumerate() {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let spans = self.matches(line, report);
+            let next = start + line.len() + 1;
+            let spans = self.matches(&line, out);
             if !spans.is_empty() || after > 0 {
                 let hit = Hit {
                     source: source.clone(),
                     number: i + 1,
                     start,
-                    line: line.to_owned(),
+                    line: line.into_owned(),
                     spans,
                 };
                 if !hit.spans.is_empty() {
                     while let Some((number, start, line)) = before.pop_front() {
-                        if !report.push(Hit {
+                        if !out.push(Hit {
                             source: source.clone(),
                             number,
                             start,
-                            line: line.to_owned(),
+                            line: line.into_owned(),
                             spans: vec![],
                         }) {
                             return;
@@ -280,7 +377,7 @@ impl Matcher {
                 } else {
                     after -= 1;
                 }
-                if !report.push(hit) {
+                if !out.push(hit) {
                     return;
                 }
             } else if context != 0 {
@@ -289,7 +386,7 @@ impl Matcher {
                 }
                 before.push_back((i + 1, start, line));
             }
-            start += line.len() + 1;
+            start = next;
         }
     }
 }
@@ -319,14 +416,38 @@ fn read_disk(store: &Store, path: &Path, doc: Option<&Document>) -> Option<(Arc<
 }
 
 impl Request {
+    #[cfg(test)]
     pub fn run(self) -> Result<Report, Invalid> {
-        let matcher = Matcher::new(&self.options)?;
         let mut report = Report::default();
+        let tail = self.stream(|batch| report.append(batch))?;
+        report.append(tail);
+        Ok(report)
+    }
+
+    pub fn stream(self, mut progress: impl FnMut(Batch)) -> Result<Batch, Invalid> {
+        let matcher = Matcher::new(&self.options)?;
+        let mut out = Output {
+            progress: &mut progress,
+            last_sent: None,
+            first_group: 0,
+            sent_rows: 0,
+            bytes: 0,
+            marks: 0,
+            report: Report::default(),
+        };
+        self.search(&matcher, &mut out);
+        Ok(Batch {
+            first_group: out.first_group,
+            report: out.report,
+        })
+    }
+
+    fn search(&self, matcher: &Matcher, out: &mut Output<'_>) {
         let stopped = || self.cancelled.load(Ordering::Relaxed);
-        let scan = |buffer: &Buffer, report: &mut Report| {
-            let input = if let Some(rope) = &buffer.body {
+        let scan = |buffer: &Buffer, out: &mut Output<'_>| {
+            if let Some(rope) = &buffer.body {
                 if rope.len() > MAX_BYTES {
-                    report.skip();
+                    out.report.skip();
                     return;
                 }
                 let source = Arc::new(Source {
@@ -334,30 +455,32 @@ impl Request {
                     path: buffer.doc.path.clone(),
                     version: Version::Editor(buffer.id, buffer.revision),
                 });
-                Some((source, rope.to_string()))
+                matcher.scan(rope.chunks(), source, &self.options, &self.cancelled, out);
+            } else if let Some((source, text)) = buffer
+                .doc
+                .path
+                .as_deref()
+                .and_then(|path| read_disk(&self.store, path, Some(&buffer.doc)))
+            {
+                matcher.scan([text.as_str()], source, &self.options, &self.cancelled, out);
             } else {
-                buffer
-                    .doc
-                    .path
-                    .as_deref()
-                    .and_then(|path| read_disk(&self.store, path, Some(&buffer.doc)))
-            };
-            if let Some((source, text)) = input {
-                matcher.scan(&text, source, &self.options, &self.cancelled, report);
-            } else {
-                report.skip();
+                out.report.skip();
             }
         };
         if matches!(self.scope, Scope::Lines | Scope::Open) {
             for buffer in &self.buffers {
-                if stopped() || report.limited {
+                if stopped() || out.report.limited {
                     break;
                 }
+                out.publish();
+                if stopped() {
+                    return;
+                }
                 if matcher.allowed(&buffer.name.replace('\\', "/"), false) {
-                    scan(buffer, &mut report);
+                    scan(buffer, out);
                 }
             }
-            return Ok(report);
+            return;
         }
 
         let live = self
@@ -380,7 +503,8 @@ impl Request {
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
         let mut budget = MAX_ENTRIES;
-        while !stopped() && !report.limited {
+        while !stopped() && !out.report.limited {
+            out.publish();
             let (folder, explicit) = if let Some(path) = pending.pop() {
                 (path, false)
             } else {
@@ -393,8 +517,8 @@ impl Request {
                     if let Some(hint) = hints.get(root.as_path()) {
                         label = format!("{hint} · {label}");
                     }
-                    let start = report.rows.len();
-                    report.groups.push(Group {
+                    let start = out.len();
+                    out.report.groups.push(Group {
                         root: root.clone(),
                         label,
                         rows: start..start,
@@ -405,39 +529,39 @@ impl Request {
                 (root.clone(), true)
             };
             let Ok(dir) = storage::canonical(&folder) else {
-                report.skip();
+                out.report.skip();
                 continue;
             };
             // An explicitly selected root may be a link. An enumerated child
             // must still resolve to itself when we reach it in the traversal.
             if !explicit && dir != folder {
-                report.skip();
+                out.report.skip();
                 continue;
             }
             if !seen.insert(dir.clone()) {
                 continue;
             }
             let Ok(entries) = fs::read_dir(&dir) else {
-                report.skip();
+                out.report.skip();
                 continue;
             };
             let child_start = pending.len();
             let mut files = vec![];
             for entry in entries {
                 if stopped() {
-                    return Ok(report);
+                    return;
                 }
                 if budget == 0 {
-                    report.limited = true;
+                    out.report.limited = true;
                     break;
                 }
                 budget -= 1;
                 let Ok(entry) = entry else {
-                    report.skip();
+                    out.report.skip();
                     continue;
                 };
                 let Ok(kind) = entry.file_type() else {
-                    report.skip();
+                    out.report.skip();
                     continue;
                 };
                 if kind.is_symlink() || !(kind.is_file() || kind.is_dir()) {
@@ -451,7 +575,7 @@ impl Request {
                         .metadata()
                         .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
                     {
-                        report.skip();
+                        out.report.skip();
                         continue;
                     }
                 }
@@ -477,11 +601,15 @@ impl Request {
             pending[child_start..].sort_unstable_by(|a, b| b.cmp(a));
             files.sort_unstable();
             for path in files {
-                if stopped() || report.rows.len() >= MAX_ROWS || report.bytes > MAX_BYTES {
+                if stopped() || out.len() >= MAX_ROWS || out.bytes > MAX_BYTES {
                     if !stopped() {
-                        report.limited = true;
+                        out.report.limited = true;
                     }
                     break;
+                }
+                out.publish();
+                if stopped() {
+                    return;
                 }
                 if self.scope == Scope::Names {
                     let line = menus::display_path(&path).replace('\\', "/");
@@ -490,7 +618,7 @@ impl Request {
                     } else {
                         line.rfind('/').map_or(0, |sep| sep + 1)
                     };
-                    let mut spans = matcher.matches(&line[offset..], &mut report);
+                    let mut spans = matcher.matches(&line[offset..], out);
                     for (span, _) in &mut spans {
                         span.start += offset;
                         span.end += offset;
@@ -498,7 +626,7 @@ impl Request {
                     if spans.is_empty() || self.store.is_internal(&path) {
                         continue;
                     }
-                    if !report.push(Hit {
+                    if !out.push(Hit {
                         source: file_source(&path, Version::Path),
                         number: 0,
                         start: 0,
@@ -510,14 +638,13 @@ impl Request {
                 } else if !live.is_empty()
                     && let Some(buf) = live.get(&storage::path_key(&path))
                 {
-                    scan(buf, &mut report);
+                    scan(buf, out);
                 } else if let Some((source, text)) = read_disk(&self.store, &path, None) {
-                    matcher.scan(&text, source, &self.options, &self.cancelled, &mut report);
+                    matcher.scan([text.as_str()], source, &self.options, &self.cancelled, out);
                 } else {
-                    report.skip();
+                    out.report.skip();
                 }
             }
         }
-        Ok(report)
     }
 }

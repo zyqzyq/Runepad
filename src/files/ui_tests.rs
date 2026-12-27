@@ -54,7 +54,7 @@ fn profile_tab_workloads(cx: &mut TestAppContext) {
                 s.layout.active = 0;
                 s.layout.recent.clear();
                 let t = Instant::now();
-                s.accept_files(batch, w, cx);
+                s.accept_files(batch, None, w, cx);
                 apply.push(t.elapsed().as_secs_f64() * 1000.);
                 assert_eq!(s.tabs.len(), 32);
                 assert_eq!(s.layout.active, 31);
@@ -946,6 +946,134 @@ fn save_race_missing_windows_path_already_owned_by_another_tab(cx: &mut TestAppC
         let s = app.view.read(cx);
         assert!(s.tabs[1].dirty && s.tabs[1].doc.path.is_none());
         assert!(s.notice.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn open_in_a_watched_folder_rechecks_only_the_changed_resolved_path(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let existing = dir.join("existing.txt");
+    let file = dir.join("target.txt");
+    let sibling = dir.join("sibling.txt");
+    fs::write(&existing, "already open").unwrap();
+    fs::write(&file, "first").unwrap();
+    fs::write(&sibling, "sibling").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&existing).unwrap().0, None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let opening = s.watch.begin_open();
+            // Model an alias resolved by storage::read. The original request
+            // and the canonical document have different names.
+            let resolved =
+                super::Opened::new(dir.join("alias.txt"), super::Loaded::from_disk(&file));
+            let unchanged = super::Opened::read(sibling.clone(), &[]);
+            fs::write(&file, "newer").unwrap();
+            s.simulate_watch_write(&file, w, cx);
+            s.accept_files(vec![unchanged, resolved], Some(opening), w, cx);
+            assert!(!s.watch.reading(s.tabs[0].id));
+            assert!(!s.watch.reading(s.tabs[1].id));
+            assert!(s.watch.reading(s.tabs[2].id));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "newer");
+}
+
+#[gpui_kit::test]
+fn save_as_in_a_watched_folder_coalesces_events_for_the_reserved_name(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let source = dir.join("source.txt");
+    let copy = dir.join("copy.txt");
+    fs::write(&source, "source").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&source).unwrap().0, Some("draft".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let id = s.tabs[0].id;
+            let picker = storage::SaveDestination::save_as(copy.clone());
+            s.write_to(0, picker, false, None, w, cx);
+            assert_eq!(s.tabs[0].doc.path.as_ref(), Some(&source));
+            s.simulate_watch_write(&dir.join("unrelated.txt"), w, cx);
+            assert!(!s.watch.take_recheck(id));
+            s.simulate_watch_write(&copy, w, cx);
+            s.simulate_watch_write(&copy, w, cx);
+            assert!(!s.watch.reading(id));
+            assert!(s.watch.take_recheck(id));
+            assert!(!s.watch.take_recheck(id));
+            s.simulate_watch_write(&copy, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert_eq!(fs::read(&copy).unwrap(), b"draft");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs[0].doc.path.as_ref(), Some(&copy));
+        assert!(!s.watch.reading(s.tabs[0].id) && !s.tabs[0].dirty);
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_preflight_blocks_a_late_alias_but_allows_an_unrelated_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let original = root.join("original.txt");
+    let alias = root.join("alias.txt");
+    let other = root.join("other.txt");
+    fs::write(&original, "old").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    fs::write(&other, "other").unwrap();
+    let doc = storage::read(&original).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, Some("draft".into()));
+    let opened = super::Opened::batch(vec![alias.clone(), other.clone()], &[]);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.save(0, false, false, w, cx);
+            assert_eq!(s.pending_save.as_ref(), Some(&original));
+            assert!(s.tabs[0].saving);
+            // Deliver a batch that already finished reading before Save.
+            s.accept_files(opened, None, w, cx);
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.open_tab(&alias).is_none());
+            assert_eq!(s.open_tab(&other), Some(1));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(original).unwrap(), b"draft");
+    assert_eq!(fs::read(alias).unwrap(), b"old");
+    assert_eq!(app.text(cx), "other");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.pending_save.is_none() && !s.tabs[0].saving && !s.tabs[0].dirty);
+    });
+}
+
+#[gpui_kit::test]
+fn save_race_reserved_target_releases_confirmation_without_showing_it(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "keep");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.layout.locale = "en-US".into();
+            let target = s.store.data_dir().join("legacy-backups");
+            fs::create_dir_all(&target).unwrap();
+            let picker = storage::SaveDestination::save_as(target.clone());
+            s.write_to(0, picker, true, None, w, cx);
+            assert!(s.native_dialog && s.tabs[0].saving);
+            assert_eq!(s.pending_save.as_ref(), Some(&target));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "keep");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.native_dialog && s.pending_save.is_none());
+        assert!(s.tabs[0].dirty && !s.tabs[0].saving && s.tabs[0].doc.path.is_none());
+        assert!(s.notice.as_deref().unwrap().contains("session recovery"));
     });
 }
 

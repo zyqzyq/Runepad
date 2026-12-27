@@ -3,6 +3,7 @@ pub(super) use crate::storage::path_key as recent_key;
 use crate::storage::{self, Document};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use std::{
+    fmt::Display,
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -243,7 +244,7 @@ fn preferences<T: DeserializeOwned + Default>(value: serde_json::Value) -> (T, b
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "T: ToString, L: Serialize"))]
+#[serde(bound(serialize = "T: Display, L: Serialize"))]
 pub struct Snapshot<T, L = Layout> {
     pub version: u32,
     // Store::load uses Value here. A missing layout becomes Null, triggering
@@ -254,7 +255,7 @@ pub struct Snapshot<T, L = Layout> {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "T: ToString", deserialize = "T: Deserialize<'de>"))]
+#[serde(bound(serialize = "T: Display", deserialize = "T: Deserialize<'de>"))]
 pub struct Saved<T> {
     pub doc: Document,
     // Some("") is an intentional deletion, not an invitation to reread disk.
@@ -271,8 +272,13 @@ fn require_draft<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(d)
 }
 
-fn serialize_draft<S: Serializer, T: ToString>(draft: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
-    draft.as_ref().map(ToString::to_string).serialize(s)
+fn serialize_draft<S: Serializer, T: Display>(draft: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    // Rope's Display writes chunks. serde_json escapes them directly into
+    // the bounded writer, preserving a single v1 string without flattening.
+    match draft {
+        Some(text) => s.collect_str(text),
+        None => s.serialize_none(),
+    }
 }
 
 // Serialize one rope at a time, enforcing the aggregate limit as JSON is
@@ -295,7 +301,7 @@ impl Write for Json {
     }
 }
 
-fn encode<T: ToString>(snapshot: &Snapshot<T>) -> Result<Vec<u8>, String> {
+fn encode<T: Display>(snapshot: &Snapshot<T>) -> Result<Vec<u8>, String> {
     let mut json = Json(Vec::new());
     serde_json::to_writer(&mut json, snapshot).map_err(|e| e.to_string())?;
     Ok(json.0)
@@ -365,19 +371,34 @@ fn read_optional(file: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(data))
 }
 
-// Pin the previous generation without keeping another full JSON buffer.
-// Do not follow links or wait indefinitely on a growing recovery file.
 fn checkpoint_digest(file: &Path) -> Result<Option<blake3::Hash>, String> {
+    stream_checkpoint(file, io::sink()).map_err(|e| e.to_string())
+}
+
+const COPY_BLOCK: usize = 64 * 1024;
+
+// Hash the same chunks we stage. Never rotate bytes read after a different
+// verification, or chase a concurrently growing file past its initial length.
+fn stream_checkpoint(file: &Path, mut out: impl Write) -> io::Result<Option<blake3::Hash>> {
     let size = match fs::symlink_metadata(file) {
         Ok(m) if m.is_file() && m.len() <= MAX_SESSION_BYTES => m.len(),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        _ => return Err("Invalid recovery file or size.".into()),
+        Err(e) => return Err(e),
+        _ => return Err(io::Error::other("Invalid recovery file or size.")),
     };
     let mut hash = blake3::Hasher::new();
-    let mut input = File::open(file).map_err(|e| e.to_string())?.take(size + 1);
-    if io::copy(&mut input, &mut hash).map_err(|e| e.to_string())? != size {
-        return Err("Recovery file changed while reading.".into());
+    let mut input = File::open(file)?;
+    let mut remaining = size as usize;
+    let mut block = vec![0; COPY_BLOCK.min(remaining)];
+    while remaining > 0 {
+        let n = block.len().min(remaining);
+        input.read_exact(&mut block[..n])?;
+        hash.update(&block[..n]);
+        out.write_all(&block[..n])?;
+        remaining -= n;
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::other("Recovery file changed while reading."));
     }
     Ok(Some(hash.finalize()))
 }
@@ -603,64 +624,64 @@ impl Store {
             .map(|state| state.generation > 0)
     }
 
-    fn verified_bytes(&self, expected: Option<blake3::Hash>) -> Result<Option<Vec<u8>>, String> {
-        let old = read_optional(&self.file, MAX_SESSION_BYTES)?;
-        if old.as_deref().map(blake3::hash) != expected {
+    fn verify_primary(&self, expected: Option<blake3::Hash>) -> Result<(), String> {
+        if checkpoint_digest(&self.file)? != expected {
             return Err("Recovery file changed externally. Save your drafts separately.".into());
         }
-        Ok(old)
+        Ok(())
     }
 
     fn persist(&self, state: &mut State, data: &[u8]) -> Result<(), String> {
-        let old = self.verified_bytes(state.digest)?;
-        if old.as_deref() == Some(data) {
-            return Ok(());
+        let digest = blake3::hash(data);
+        let expected = state.digest;
+        if Some(digest) == expected {
+            // Even an unchanged exit snapshot must detect an external edit.
+            return self.verify_primary(expected);
         }
         // Stage and sync the new primary *before* rotating anything. A
         // read-only primary, a short write or a failed sync must leave both
         // generations intact. The two renames are not one transaction.
         storage::atomic_write_checked(&self.file, data, || {
-            let verify_primary = || {
-                if checkpoint_digest(&self.file)? != state.digest {
-                    return Err(
-                        "Recovery file changed externally. Save drafts separately.".to_string()
-                    );
-                }
-                Ok(())
-            };
             let previous = self.home.join(PREVIOUS);
-            if let Some(bytes) = old.as_deref() {
+            if expected.is_some() {
                 let verify_backup = || {
                     if checkpoint_digest(&previous)? != state.previous {
                         return Err(
                             "Previous checkpoint changed externally. Keep both copies.".to_string()
                         );
                     }
-                    verify_primary()
+                    self.verify_primary(expected)
                 };
-                if state.previous == state.digest {
+                if state.previous == expected {
                     return verify_backup();
                 }
-                storage::atomic_write_checked(&previous, bytes, verify_backup)?;
+                storage::atomic_stage_checked(
+                    &previous,
+                    |temp| {
+                        if stream_checkpoint(&self.file, temp)? != expected {
+                            return Err(io::Error::other(
+                                "Recovery file changed externally. Save your drafts separately.",
+                            ));
+                        }
+                        Ok(())
+                    },
+                    verify_backup,
+                )?;
                 // A failed primary rename can be retried with this backup.
-                state.previous = state.digest;
+                state.previous = expected;
             } else if checkpoint_digest(&previous)?.is_some() {
                 return Err("A previous checkpoint appeared. Keep both copies.".into());
             }
-            verify_primary()
+            self.verify_primary(expected)
         })?;
-        state.digest = Some(blake3::hash(data));
+        state.digest = Some(digest);
         Ok(())
     }
 
-    pub fn commit<T: ToString>(
-        &self,
-        generation: u64,
-        snapshot: Snapshot<T>,
-    ) -> Result<(), String> {
-        let data = encode(&snapshot)?;
+    pub fn commit<T: Display>(&self, generation: u64, snapshot: Snapshot<T>) -> Result<(), String> {
         let mut last = self.committed.lock().map_err(|_| "Session lock failed")?;
         if generation > last.generation {
+            let data = encode(&snapshot)?;
             self.persist(&mut last, &data)?;
             last.generation = generation;
         }
@@ -956,6 +977,75 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_checkpoint_still_rejects_a_same_size_external_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.commit(1, snap("alpha")).unwrap();
+        let original = fs::read(&store.file).unwrap();
+        let external = encode(&snap("omega")).unwrap();
+        assert_eq!(external.len(), original.len());
+        fs::write(&store.file, &external).unwrap();
+        assert!(store.commit(2, snap("alpha")).is_err());
+        assert_eq!(store.committed.lock().unwrap().generation, 1);
+        assert_eq!(fs::read(&store.file).unwrap(), external);
+        assert!(!tmp.path().join(PREVIOUS).exists());
+        fs::write(&store.file, &original).unwrap();
+        store.commit(2, snap("alpha")).unwrap();
+        assert_eq!(store.committed.lock().unwrap().generation, 2);
+        assert!(!tmp.path().join(PREVIOUS).exists());
+    }
+
+    #[test]
+    fn layout_change_rotates_large_draft_in_bounded_blocks() {
+        #[derive(Default)]
+        struct Counter {
+            bytes: usize,
+            largest: usize,
+        }
+        impl Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.largest = self.largest.max(buf.len());
+                self.bytes += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let large = "文🙂\n\t".repeat(128 * 1024);
+        let sample = |active| {
+            let mut snapshot = snap(&large);
+            snapshot.layout.active = active;
+            snapshot.tabs.truncate(1);
+            snapshot.tabs.extend((0..32).map(|_| Saved {
+                doc: Document::default(),
+                draft: Some("short"),
+                position: (0, 0),
+            }));
+            snapshot
+        };
+        store.commit(1, sample(0)).unwrap();
+        let before = fs::read(&store.file).unwrap();
+        let mut counter = Counter::default();
+        assert_eq!(
+            stream_checkpoint(&store.file, &mut counter).unwrap(),
+            Some(blake3::hash(&before))
+        );
+        assert_eq!(counter.bytes, before.len());
+        assert_eq!(counter.largest, COPY_BLOCK);
+        assert!(counter.bytes > 1024 * 1024);
+        store.commit(2, sample(32)).unwrap();
+        let previous = tmp.path().join(PREVIOUS);
+        assert_eq!(fs::read(&previous).unwrap(), before);
+        assert_eq!(fs::read(&store.file).unwrap(), encode(&sample(32)).unwrap());
+        store.commit(3, sample(32)).unwrap();
+        assert_eq!(fs::read(previous).unwrap(), before);
+    }
+
+    #[test]
     fn previous_checkpoint_recovery_is_opt_in_and_preserves_both_inputs() {
         for original in [None, Some(br#"{"version":1,"tabs":["#.as_slice())] {
             let dir = tempfile::tempdir().unwrap();
@@ -1096,16 +1186,16 @@ mod tests {
                 fs::write(&store.file, bytes).unwrap();
             }
             let expected = original.map(blake3::hash);
-            assert_eq!(store.verified_bytes(expected).unwrap().as_deref(), original);
+            store.verify_primary(expected).unwrap();
             let result = storage::atomic_write_checked(&store.file, b"ours", || {
                 // The original is still visible and the staged file exists.
-                assert_eq!(store.verified_bytes(expected)?.as_deref(), original);
+                store.verify_primary(expected)?;
                 assert_eq!(
                     fs::read_dir(&store.home).unwrap().count(),
                     2 + usize::from(original.is_some())
                 );
                 fs::write(&store.file, b"external").unwrap();
-                store.verified_bytes(expected).map(drop)
+                store.verify_primary(expected)
             });
             assert!(result.is_err());
             assert_eq!(fs::read(&store.file).unwrap(), b"external");
@@ -1118,6 +1208,30 @@ mod tests {
         let mut value = serde_json::to_value(snap("recover me")).unwrap();
         value["tabs"][0].as_object_mut().unwrap().remove("draft");
         assert!(serde_json::from_value::<Snapshot<String>>(value).is_err());
+    }
+
+    #[test]
+    fn streaming_rope_keeps_v1_escapes_and_empty_drafts() {
+        let text = "汉字🙂\t\r\n\"\\\0".repeat(2048);
+        let expected = snap(&text);
+        let rope = Snapshot {
+            version: expected.version,
+            layout: expected.layout.clone(),
+            tabs: expected
+                .tabs
+                .iter()
+                .map(|t| Saved {
+                    doc: t.doc.clone(),
+                    draft: t.draft.map(crate::Rope::from),
+                    position: t.position,
+                })
+                .collect(),
+        };
+        let bytes = encode(&rope).unwrap();
+        assert_eq!(bytes, encode(&expected).unwrap());
+        let decoded: Snapshot<String> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.tabs[0].draft.as_deref(), Some(text.as_str()));
+        assert_eq!(decoded.tabs[1].draft.as_deref(), Some(""));
     }
 
     #[test]

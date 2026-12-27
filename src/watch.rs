@@ -11,11 +11,27 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod opening;
+mod reads;
+pub(super) use opening::Opening;
+use reads::{Completion, Reads};
+
 struct Registration {
     dirs: HashSet<PathBuf>,
+    // Initial tabs already have a staggered startup probe. Keep later additions
+    // even if the listener drains several plans before installing the first.
+    added: HashSet<PathBuf>,
     // A removed directory may have been recreated at the same path before
     // the event batch arrives. Its former OS watch is no longer usable.
     rearm: HashSet<PathBuf>,
+}
+
+impl Registration {
+    fn merge(&mut self, newer: Self) {
+        self.dirs = newer.dirs;
+        self.added.extend(newer.added);
+        self.rearm.extend(newer.rearm);
+    }
 }
 
 #[derive(Default)]
@@ -24,19 +40,12 @@ pub(super) struct Monitor {
     // Requested paths. Only the background listener knows which OS handles
     // are live and which directories need an ancestor as a fallback.
     subscribed: HashSet<PathBuf>,
-    next_read: u64,
-    reads: HashMap<usize, ReadRequest>,
-    recheck: HashSet<usize>,
+    openings: opening::Openings,
+    reads: Reads,
     // The disk fingerprint identifies the conflict shown to the user.
     // Repeated notifications for identical bytes are the same conflict.
     conflicts: HashMap<usize, Conflict>,
     unavailable: HashSet<usize>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct ReadRequest {
-    token: u64,
-    explicit: bool,
 }
 
 struct ReadFailure {
@@ -52,21 +61,43 @@ struct Conflict {
 }
 
 impl Monitor {
+    pub(super) fn begin_open(&mut self) -> Opening {
+        self.openings.begin()
+    }
+
+    fn subscribe(&mut self, dirs: HashSet<PathBuf>, startup: bool) {
+        if !startup && dirs == self.subscribed {
+            return;
+        }
+        let added = if startup {
+            HashSet::new()
+        } else {
+            dirs.difference(&self.subscribed).cloned().collect()
+        };
+        self.subscribed = dirs;
+        self.send_registration(added, HashSet::new());
+    }
+
     fn register(&self, rearm: HashSet<PathBuf>) {
+        self.send_registration(HashSet::new(), rearm);
+    }
+
+    fn send_registration(&self, added: HashSet<PathBuf>, rearm: HashSet<PathBuf>) {
         if let Some(tx) = &self.registrations {
             let _ = tx.try_send(Registration {
                 dirs: self.subscribed.clone(),
+                added,
                 rearm,
             });
         }
     }
 
     pub(super) fn reading(&self, id: usize) -> bool {
-        self.reads.contains_key(&id)
+        self.reads.reading(id)
     }
 
     pub(super) fn reloading(&self, id: usize) -> bool {
-        self.reads.get(&id).is_some_and(|r| r.explicit)
+        self.reads.reloading(id)
     }
 
     pub fn mark_unavailable(&mut self, id: usize) {
@@ -74,17 +105,15 @@ impl Monitor {
     }
 
     pub fn cancel_read(&mut self, id: usize) {
-        if self.reads.remove(&id).is_some() {
-            self.recheck.insert(id);
-        }
+        self.reads.cancel_for_save(id);
     }
 
     pub fn take_recheck(&mut self, id: usize) -> bool {
-        self.recheck.remove(&id)
+        self.reads.take_recheck(id)
     }
 
     fn reload_is_current(&self, id: usize, shown: Option<&Conflict>) -> bool {
-        !self.reads.contains_key(&id) && self.conflicts.get(&id) == shown
+        !self.reading(id) && self.conflicts.get(&id) == shown
     }
 
     // Acknowledging a conflict must never change the document's write baseline.
@@ -111,8 +140,7 @@ impl Monitor {
     }
 
     pub fn forget(&mut self, id: usize) {
-        self.reads.remove(&id);
-        self.recheck.remove(&id);
+        self.reads.forget(id);
         self.conflicts.remove(&id);
         self.unavailable.remove(&id);
     }
@@ -120,6 +148,7 @@ impl Monitor {
 
 enum Event {
     Disk(notify::Event),
+    Registered(HashSet<PathBuf>),
     Recovered(PathBuf),
     Warning(String),
 }
@@ -179,6 +208,11 @@ impl Watches {
             }
         }
 
+        // A file may change between its read (or Save As) and the OS watch
+        // taking effect. Existing missing paths have their own recovery event.
+        let mut checks = plan.added;
+        checks.extend(plan.rearm);
+        checks.retain(|dir| plan.dirs.contains(dir) && !self.missing.contains_key(dir));
         let mut missing = HashMap::new();
         let mut keep = plan.dirs;
         for dir in &keep {
@@ -219,6 +253,9 @@ impl Watches {
             false
         });
         self.missing = missing;
+        if !checks.is_empty() {
+            emit(Event::Registered(checks));
+        }
     }
 }
 
@@ -249,8 +286,7 @@ async fn listen(
     let mut ready = Some(registered);
     while let Ok(mut next) = dirs.recv().await {
         while let Ok(newer) = dirs.try_recv() {
-            next.dirs = newer.dirs;
-            next.rearm.extend(newer.rearm);
+            next.merge(newer);
         }
         watches.update(&mut watcher, next, &emit);
         if let Some(tx) = ready.take() {
@@ -266,6 +302,7 @@ struct Changes {
     paths: HashSet<PathBuf>,
     folders: HashSet<PathBuf>,
     replaced: HashSet<PathBuf>,
+    registered: HashSet<PathBuf>,
     recovered: HashSet<PathBuf>,
     warning: Option<String>,
 }
@@ -274,6 +311,11 @@ impl Changes {
     fn add(&mut self, event: Event) {
         let event = match event {
             Event::Disk(e) => e,
+            Event::Registered(dirs) => {
+                self.registered
+                    .extend(dirs.into_iter().map(|dir| event_key(&dir).into_owned()));
+                return;
+            }
             Event::Recovered(dir) => {
                 self.recovered.insert(event_key(&dir).into_owned());
                 return;
@@ -313,7 +355,9 @@ impl Changes {
         self.all
             || self.paths.contains(key.as_ref())
             || self.replaced_key(&key)
-            || key.parent().is_some_and(|p| self.recovered.contains(p))
+            || key
+                .parent()
+                .is_some_and(|p| self.recovered.contains(p) || self.registered.contains(p))
     }
 
     fn listing_changed(&self, path: &Path) -> bool {
@@ -401,7 +445,7 @@ impl Workspace {
         let (events, incoming) = async_channel::bounded(256);
         let overflow = Arc::new(AtomicBool::new(false));
         self.watch.registrations = Some(tx);
-        self.sync_watch();
+        self.watch.subscribe(self.watch_dirs(), true);
         let (registered, ready) = async_channel::bounded(1);
         self.probe_tabs(Probe::AfterRegistration(ready), w, cx);
         let full = overflow.clone();
@@ -437,9 +481,12 @@ impl Workspace {
     }
 
     pub(super) fn sync_watch(&mut self) {
-        if self.watch.registrations.is_none() {
-            return;
+        if self.watch.registrations.is_some() {
+            self.watch.subscribe(self.watch_dirs(), false);
         }
+    }
+
+    fn watch_dirs(&self) -> HashSet<PathBuf> {
         let mut dirs: HashSet<_> = self
             .tabs
             .iter()
@@ -453,10 +500,7 @@ impl Workspace {
                 .unavailable_dirs()
                 .filter_map(|p| p.parent().map(Path::to_owned)),
         );
-        if dirs != self.watch.subscribed {
-            self.watch.subscribed = dirs;
-            self.watch.register(HashSet::new());
-        }
+        dirs
     }
 
     fn changed(&mut self, changes: Changes, w: &mut Window, cx: &mut Cx) {
@@ -494,16 +538,21 @@ impl Workspace {
                 cx,
             );
         }
+        // Until Save As commits, doc.path still names the source. An event
+        // for the destination can be delivered before the write callback.
+        let destination_changed = self
+            .pending_save
+            .as_deref()
+            .is_some_and(|path| changes.matches(path));
         for i in 0..self.tabs.len() {
-            if self.tabs[i]
-                .doc
-                .path
-                .as_deref()
-                .is_some_and(|path| changes.matches(path))
-            {
+            let tab = &self.tabs[i];
+            if tab.saving && destination_changed {
+                self.watch.reads.recheck(tab.id);
+            } else if tab.doc.path.as_deref().is_some_and(|p| changes.matches(p)) {
                 self.read_again(i, false, None, w, cx);
             }
         }
+        self.watch.openings.record(changes);
     }
 
     pub(super) fn check_conflict(&mut self, _w: &mut Window, cx: &mut Cx) {
@@ -645,11 +694,10 @@ impl Workspace {
             .tabs
             .iter()
             .filter(|t| {
+                // A restored draft also has a gap between reading the old
+                // fingerprint and attaching the directory listener.
                 t.awaiting_restore()
-                    || (!deferred
-                        && !t.dirty
-                        && t.doc.fingerprint.is_some()
-                        && t.doc.path.is_some())
+                    || (!deferred && t.doc.fingerprint.is_some() && t.doc.path.is_some())
             })
             .map(|t| t.id)
             .collect();
@@ -669,7 +717,7 @@ impl Workspace {
                         // The bytes may predate registration. Let the current
                         // request finish first, preserving any explicit decoder.
                         if !deferred {
-                            this.watch.recheck.insert(id);
+                            this.watch.reads.recheck(id);
                         }
                         return None;
                     }
@@ -715,21 +763,18 @@ impl Workspace {
         let pending = tab.awaiting_restore();
         let placeholder = tab.placeholder();
         let probe = pending && !explicit && index != self.layout.active;
-        if tab.saving || (!explicit && self.watch.reloading(tab.id)) {
-            // A watch notification must not replace an in-flight user request
-            // (especially "Reopen with Encoding"). Recheck its result instead.
-            self.watch.recheck.insert(tab.id);
-            return None;
-        }
         if !explicit && tab.dirty && tab.doc.fingerprint.is_none() {
             // v1 drafts have no byte-level comparison point. Neither a
             // watcher notification nor a rescan proves an external edit.
-            if index == self.layout.active {
+            if tab.saving || self.watch.reading(tab.id) {
+                self.watch.reads.recheck(tab.id);
+            } else if index == self.layout.active {
                 self.check_conflict(w, cx);
             }
             return None;
         }
         let (id, rev) = (tab.id, tab.revision);
+        let request = self.watch.reads.begin(id, explicit, tab.saving)?;
         // A conflict can change again after confirmation but before I/O
         // completes. Only discard for the disk version that was confirmed.
         let confirmed = if explicit {
@@ -740,12 +785,6 @@ impl Workspace {
         } else {
             None
         };
-        self.watch.next_read += 1;
-        let request = ReadRequest {
-            token: self.watch.next_read,
-            explicit,
-        };
-        self.watch.reads.insert(id, request);
         let old = tab.doc.clone();
         let label = encoding.map(str::to_owned);
         let use_previous_decoder = !explicit || (confirmed.is_some() && label.is_none());
@@ -795,7 +834,7 @@ impl Workspace {
             while placeholder
                 && weak
                     .update(cx, |this, cx| {
-                        this.watch.reads.get(&id) == Some(&request)
+                        this.watch.reads.current(id, request)
                             && this
                                 .tabs
                                 .get(this.layout.active)
@@ -809,11 +848,17 @@ impl Workspace {
                     .await;
             }
             let _ = weak.update_in(cx, |this, w, cx| {
-                if this.watch.reads.get(&id) != Some(&request) {
-                    return;
-                }
-                this.watch.reads.remove(&id);
-                if this.watch.take_recheck(id) {
+                let recheck = match this.watch.reads.finish(id, request) {
+                    Completion::Obsolete => return,
+                    Completion::Retry => {
+                        if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
+                            this.read_again(i, false, None, w, cx);
+                        }
+                        return;
+                    }
+                    Completion::Apply { recheck } => recheck,
+                };
+                if recheck {
                     cx.defer_in(w, move |this, w, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                             this.read_again(i, false, None, w, cx);
@@ -1118,15 +1163,9 @@ mod tests {
         monitor.conflicts.insert(7, first.clone());
         assert!(!monitor.reload_is_current(7, None));
         assert!(monitor.reload_is_current(7, Some(&first)));
-        monitor.reads.insert(
-            7,
-            ReadRequest {
-                token: 2,
-                explicit: false,
-            },
-        );
+        let request = monitor.reads.begin(7, false, false).unwrap();
         assert!(!monitor.reload_is_current(7, Some(&first)));
-        monitor.reads.remove(&7);
+        monitor.reads.finish(7, request);
         monitor.record_conflict(7, Some("second".to_owned()));
         assert!(!monitor.reload_is_current(7, Some(&first)));
         monitor.forget(7);
@@ -1151,17 +1190,48 @@ mod tests {
     #[test]
     fn saves_invalidate_old_reads_and_require_one_recheck() {
         let mut monitor = Monitor::default();
-        monitor.reads.insert(
-            7,
-            ReadRequest {
-                token: 1,
-                explicit: false,
-            },
-        );
+        monitor.reads.begin(7, false, false).unwrap();
         monitor.cancel_read(7);
-        assert!(!monitor.reads.contains_key(&7));
+        assert!(!monitor.reading(7));
         assert!(monitor.take_recheck(7));
         assert!(!monitor.take_recheck(7));
+    }
+
+    #[test]
+    fn merging_registration_keeps_runtime_checks_without_repeating_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let startup = temp.path().canonicalize().unwrap();
+        let added = startup.join("added");
+        let removed = startup.join("removed");
+        std::fs::create_dir(&added).unwrap();
+        let (tx, plans) = async_channel::unbounded();
+        let mut monitor = Monitor {
+            registrations: Some(tx),
+            ..Default::default()
+        };
+        monitor.subscribe(HashSet::from([startup.clone()]), true);
+        monitor.subscribe(
+            HashSet::from([startup.clone(), added.clone(), removed.clone()]),
+            false,
+        );
+        monitor.subscribe(HashSet::from([startup.clone(), added.clone()]), false);
+        let mut plan = plans.try_recv().unwrap();
+        while let Ok(newer) = plans.try_recv() {
+            plan.merge(newer);
+        }
+        let (tx, events) = async_channel::unbounded();
+        let mut watches = Watches::default();
+        watches.update(&mut notify::NullWatcher, plan, &|event| {
+            tx.try_send(event).unwrap()
+        });
+        let mut changes = Changes::default();
+        changes.add(events.try_recv().unwrap());
+        assert!(events.is_empty());
+        assert!(changes.matches(&added.join("new.txt")));
+        assert!(!changes.matches(&startup.join("original.txt")));
+        assert!(!changes.matches(&removed.join("closed.txt")));
+        assert!(!changes.listing_changed(&added));
+        assert!(!changes.replaced(&added));
     }
 
     fn system_watcher() -> (
@@ -1218,9 +1288,15 @@ mod tests {
         let (tx, events) = async_channel::unbounded();
         let tabs = HashSet::from([nested.clone()]);
         let mut update = |watches: &mut Watches, dirs, rearm| {
-            watches.update(&mut watcher, Registration { dirs, rearm }, &|e| {
-                tx.try_send(e).unwrap()
-            });
+            watches.update(
+                &mut watcher,
+                Registration {
+                    dirs,
+                    rearm,
+                    added: HashSet::new(),
+                },
+                &|e| tx.try_send(e).unwrap(),
+            );
         };
         // An unavailable tree root initially provides the parent watch.
         update(
@@ -1271,6 +1347,7 @@ mod tests {
                 &mut watcher,
                 Registration {
                     dirs: HashSet::from([root.clone()]),
+                    added: HashSet::new(),
                     rearm: HashSet::new(),
                 },
                 &|e| tx.try_send(e).unwrap(),

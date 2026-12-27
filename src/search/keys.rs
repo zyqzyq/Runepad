@@ -6,6 +6,7 @@ mod indentation;
 mod javascript;
 mod markdown;
 mod navigation;
+mod occurrences;
 mod syntax;
 use super::*;
 use std::{collections::VecDeque, ops::Range};
@@ -228,8 +229,8 @@ pub(super) fn actions(root: Stateful<Div>, cx: &mut Cx) -> Stateful<Div> {
     }
     guard_preedit(root, cx)
         .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| s.jsx_typed(event, w, cx)))
-        .on_action(cx.listener(|s, _: &SelectNext, _, cx| s.occurrences(false, cx)))
-        .on_action(cx.listener(|s, _: &SelectOccurrences, _, cx| s.occurrences(true, cx)))
+        .on_action(cx.listener(|s, _: &SelectNext, w, cx| s.occurrences(false, w, cx)))
+        .on_action(cx.listener(|s, _: &SelectOccurrences, w, cx| s.occurrences(true, w, cx)))
         .on_action(cx.listener(|s, _: &Fold, _, cx| s.fold(true, false, cx)))
         .on_action(cx.listener(|s, _: &Unfold, _, cx| s.fold(false, false, cx)))
         .on_action(cx.listener(|s, _: &FoldAll, _, cx| s.fold(true, true, cx)))
@@ -287,6 +288,7 @@ pub(crate) struct Commands {
     revision: u64,
     tab_focus: bool,
     structure: Option<Structure>,
+    occurrences: Option<occurrences::Pending>,
 }
 
 impl Commands {
@@ -300,17 +302,30 @@ impl Commands {
         commands
     }
 
+    pub(crate) fn cancel_occurrences(&mut self) {
+        self.occurrences = None;
+    }
+
     pub(crate) fn observe(&mut self, revision: u64, editor: &EditorState) {
         if self.revision != revision {
             self.revision = revision;
             self.at = 0;
             self.history.clear();
             self.structure = None;
+            self.cancel_occurrences();
         }
         if editor.is_composing() {
+            self.cancel_occurrences();
             return;
         }
         let selections = editor.selections();
+        if self
+            .occurrences
+            .as_ref()
+            .is_some_and(|job| job.selections != selections)
+        {
+            self.cancel_occurrences();
+        }
         if self.history.get(self.at) == Some(&selections) {
             return;
         }
@@ -407,90 +422,6 @@ impl Workspace {
         } else {
             w.dispatch_action(Box::new(input::Indent), cx);
         }
-    }
-
-    fn occurrences(&mut self, all: bool, cx: &mut Cx) {
-        if self.composing(cx) {
-            return;
-        }
-        let tab = &self.tabs[self.layout.active];
-        let words = WordRules::for_language(tab.syntax());
-        let editor = &tab.editor;
-        let state = editor.read(cx);
-        let text = state.text();
-        let mut range = state.selected_range();
-        if range.is_empty() {
-            let prev = text
-                .chars_at(range.start)
-                .reversed()
-                .take_while(|c| words.contains(*c))
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let next = text
-                .chars_at(range.end)
-                .take_while(|c| words.contains(*c))
-                .map(char::len_utf8)
-                .sum::<usize>();
-            range = range.start - prev..range.end + next;
-            if range.is_empty() {
-                return;
-            }
-            if !all {
-                return editor.update(cx, |s, cx| s.set_selected_range(range, cx));
-            }
-        }
-        let needle = text.slice(range.clone()).to_string();
-        let mut selections = state.selections();
-        if all {
-            selections = text
-                .to_string()
-                .match_indices(&needle)
-                .take(engine::MAX_SELECTIONS + 1)
-                .map(|(i, _)| (i..i + needle.len(), false))
-                .collect();
-            if let Some(ix) = selections.iter().position(|(r, _)| *r == range) {
-                selections.swap(0, ix);
-            }
-        } else {
-            let matches = text.to_string();
-            // Keep extending the same selection, skipping substrings when
-            // the original selection spanned an entire word.
-            if selections
-                .iter()
-                .any(|(r, _)| matches.get(r.clone()) != Some(&needle))
-            {
-                return;
-            }
-            let word =
-                words.whole_word(&matches, &range) && needle.chars().all(|c| words.contains(c));
-            let next = matches[range.end..]
-                .match_indices(&needle)
-                .map(|(i, _)| i + range.end)
-                .chain(
-                    matches[..range.start]
-                        .match_indices(&needle)
-                        .map(|(i, _)| i),
-                )
-                .map(|i| i..i + needle.len())
-                .filter(|r| !word || words.whole_word(&matches, r))
-                .find(|r| {
-                    !selections
-                        .iter()
-                        .any(|(s, _)| s.start < r.end && s.end > r.start)
-                });
-            let Some(next) = next else {
-                return;
-            };
-            selections.insert(0, (next, false));
-        }
-        if selections.len() > engine::MAX_SELECTIONS {
-            return self.warn(
-                self.tr("最多同时选择 1024 处。", "Select up to 1024 matches.")
-                    .into(),
-                cx,
-            );
-        }
-        editor.update(cx, |s, cx| s.set_selections(selections, cx));
     }
 
     pub(crate) fn fold(&mut self, fold: bool, all: bool, cx: &mut Cx) {

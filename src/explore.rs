@@ -12,7 +12,7 @@ use component::{
     WindowExt,
     input::{self, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle},
 };
-use engine::{Buffer, Invalid, Mode, Options, Report, Request, Version};
+use engine::{Batch, Buffer, Invalid, Mode, Options, Report, Request, Version};
 use std::sync::atomic::{AtomicBool, Ordering};
 use ui::Palette;
 
@@ -40,7 +40,7 @@ enum ResultRow {
 #[derive(Default)]
 pub(super) struct Explore {
     panel: Option<Panel>,
-    // The last completed cross-file search owns the original inputs and
+    // The last nonempty cross-file search owns the original inputs and
     // scroll handle. A separate path chooser never replaces it.
     saved: Option<Box<Panel>>,
     jump: Option<jump::Jump>,
@@ -86,16 +86,86 @@ impl Panel {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        self.extend_rows(0, 0);
+    }
+
+    fn extend_rows(&mut self, start: usize, groups: usize) {
         if self.report.groups.is_empty() {
-            self.add_files(0..self.report.rows.len());
+            self.add_files(start..self.report.rows.len());
         } else {
-            for i in 0..self.report.groups.len() {
-                self.rows.push(ResultRow::Folder(i));
+            // Only the last existing root can receive more rows.
+            for i in groups.saturating_sub(1)..self.report.groups.len() {
+                if i >= groups {
+                    self.rows.push(ResultRow::Folder(i));
+                }
                 if !self.collapsed.contains(&i) {
-                    self.add_files(self.report.groups[i].rows.clone());
+                    let range = self.report.groups[i].rows.clone();
+                    self.add_files(start.max(range.start)..range.end);
                 }
             }
         }
+    }
+
+    // A continuing file can gain a header before its first hit, or update
+    // an existing header's count. No other visible rows move on append.
+    fn row_index(&self, index: usize, expected: ResultRow) -> Option<usize> {
+        match (self.rows.get(index)?, expected) {
+            (ResultRow::File { first, .. }, ResultRow::File { first: old, .. })
+                if *first == old =>
+            {
+                Some(index)
+            }
+            (ResultRow::File { first, .. }, ResultRow::Hit(raw))
+                if *first == raw && self.rows.get(index + 1) == Some(&expected) =>
+            {
+                Some(index + 1)
+            }
+            (row, _) if *row == expected => Some(index),
+            _ => None,
+        }
+    }
+
+    fn append(&mut self, batch: Batch) {
+        let selected = self.rows.get(self.selected).copied();
+        let mut start = self.report.rows.len();
+        let groups = self.report.groups.len();
+        self.report.append(batch);
+        // A batch can start in the middle of a file, including with trailing
+        // context alone. Regroup just that visible suffix and the new rows.
+        // A collapsed root ends in a Folder, so it stays collapsed.
+        if matches!(self.scope, Scope::Folders | Scope::Open)
+            && let Some(next) = self.report.rows.get(start)
+        {
+            while let Some(&row) = self.rows.last() {
+                let raw = match row {
+                    ResultRow::Hit(i) | ResultRow::File { first: i, .. } => i,
+                    ResultRow::Folder(_) => break,
+                };
+                if !Arc::ptr_eq(&next.source, &self.report.rows[raw].source) {
+                    break;
+                }
+                self.rows.pop();
+                start = raw;
+            }
+        }
+        self.extend_rows(start, groups);
+        if let Some(row) = selected {
+            self.selected = self.row_index(self.selected, row).unwrap_or(self.selected);
+        } else if !self.rows.is_empty() {
+            self.selected = self.rows.iter().position(
+                |row| matches!(row, ResultRow::Hit(i) if !self.report.rows[*i].spans.is_empty())
+            ).unwrap_or(0);
+            self.scroll
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn current(&self, request: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.cancelled, request) && !request.load(Ordering::Relaxed)
+    }
+
+    fn complete(&self) -> bool {
+        self.job.is_none() && !self.cancelled.load(Ordering::Relaxed)
     }
 
     fn clear_results(&mut self) {
@@ -392,7 +462,31 @@ impl Workspace {
         panel.cancelled = cancelled.clone();
         panel.job = Some(cx.spawn(async move |weak, cx| {
             delay.await;
-            let result = cx.background_spawn(async move { request.run() }).await;
+            // Every progress message owns at least one unique row. The entire
+            // queue shares the same row and byte limits as the final report.
+            let (progress, batches) = async_channel::unbounded();
+            let work = cx.background_spawn(async move {
+                request.stream(move |batch| {
+                    let _ = progress.try_send(batch);
+                })
+            });
+            while let Ok(batch) = batches.recv().await {
+                let accepted = weak.update(cx, |s, cx| {
+                    let Some(p) = s.explore.panel.as_mut().filter(|p| p.current(&cancelled)) else {
+                        return false;
+                    };
+                    p.append(batch);
+                    while let Ok(next) = batches.try_recv() {
+                        p.append(next);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(accepted, Ok(true)) {
+                    return;
+                }
+            }
+            let result = work.await;
             let _ = weak.update(cx, |s, cx| {
                 let note = match &result {
                     Err(Invalid::Query) => Some(s.tr(
@@ -407,19 +501,11 @@ impl Workspace {
                     }
                     Ok(_) => None,
                 };
-                if let Some(p) = &mut s.explore.panel
-                    && Arc::ptr_eq(&cancelled, &p.cancelled)
-                    && !cancelled.load(Ordering::Relaxed)
-                {
+                if let Some(p) = s.explore.panel.as_mut().filter(|p| p.current(&cancelled)) {
                     p.note = note;
-                    p.report = result.unwrap_or_default();
-                    p.rebuild_rows();
-                    p.selected = p
-                        .rows
-                        .iter()
-                        .position(|row| matches!(row, ResultRow::Hit(i) if !p.report.rows[*i].spans.is_empty()))
-                        .unwrap_or(0);
-                    p.scroll.scroll_to_item(p.selected, ScrollStrategy::Nearest);
+                    if let Ok(tail) = result {
+                        p.append(tail);
+                    }
                     p.job = None;
                     cx.notify();
                 }
@@ -490,7 +576,7 @@ impl Workspace {
         let Some(p) = &mut self.explore.panel else {
             return;
         };
-        if p.report.matches == 0 {
+        if !p.complete() || p.report.matches == 0 {
             return;
         }
         let text = p.report.extract();
@@ -512,7 +598,7 @@ impl Workspace {
             return;
         }
         let Some(p) = &self.explore.panel else { return };
-        if p.scope != Scope::Lines {
+        if !p.complete() || p.scope != Scope::Lines {
             return;
         }
         let Some(row) = p.report.rows.first() else {

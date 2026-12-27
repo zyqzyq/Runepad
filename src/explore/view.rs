@@ -206,7 +206,7 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.explore.panel.as_ref().is_some_and(|p| {
                             Arc::ptr_eq(&p.cancelled, &request)
-                                && p.rows.get(index) == Some(&item)
+                                && p.row_index(index, item) == Some(index)
                                 && shown.as_ref().is_none_or(|source| {
                                     p.source_at(index).is_some_and(|h| Arc::ptr_eq(h, source))
                                 })
@@ -297,13 +297,15 @@ impl Workspace {
                     ),
             )
             .on_click(cx.listener(move |s, _, w, cx| {
-                // A pending click belongs to the rendered result set.
-                if s.explore
-                    .panel
-                    .as_ref()
-                    .filter(|p| p.rows.get(index) == Some(&ResultRow::Hit(hit_index)))
-                    .and_then(|p| p.report.rows.get(hit_index))
-                    .is_some_and(|h| Arc::ptr_eq(&h.source, &source))
+                // The original hit can move down one row when a second
+                // match for its file arrives between render and click.
+                if let Some(panel) = s.explore.panel.as_ref()
+                    && let Some(index) = panel.row_index(index, ResultRow::Hit(hit_index))
+                    && panel
+                        .report
+                        .rows
+                        .get(hit_index)
+                        .is_some_and(|h| Arc::ptr_eq(&h.source, &source))
                 {
                     s.choose_result(index, w, cx);
                 }
@@ -379,6 +381,11 @@ impl Workspace {
             s.to_owned()
         } else if busy {
             self.tr("查找中…", "Searching…").to_owned()
+        } else if !choices && !panel.complete() && !report.rows.is_empty() {
+            // Opening a hit or dismissing a running search retains its
+            // prefix, but there is no active worker after recall.
+            self.tr("已停止，仅保留部分结果", "Stopped · Partial results")
+                .to_owned()
         } else if options.query.is_empty() {
             if options.mode == Mode::Keywords {
                 self.tr(
@@ -420,6 +427,8 @@ impl Workspace {
         };
         let summary = if panel.rows.is_empty() {
             self.tr("Esc 关闭", "Esc to close").to_owned()
+        } else if !choices && !panel.complete() {
+            format!("{} · {}", note, report.matches)
         } else if report.limited && panel.note.is_none() {
             format!("{} · {}", self.tr("部分结果", "Partial"), report.matches)
         } else {
@@ -761,34 +770,43 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, w, cx| s.step_explore_match(true, w, cx))),
                         )
                     })
-                    .when(!choices && !names && report.matches > 0, |row| {
-                        row.child(
-                            Button::new("copy-matches")
-                                .small()
-                                .compact()
-                                .ghost()
-                                .label(self.tr("复制行", "Copy lines"))
-                                .on_click(cx.listener(|s, _, w, cx| s.collect_lines(false, w, cx))),
-                        )
-                        .child(
-                            Button::new("open-matches")
-                                .small()
-                                .compact()
-                                .ghost()
-                                .label(self.tr("新标签", "New tab"))
-                                .on_click(cx.listener(|s, _, w, cx| s.collect_lines(true, w, cx))),
-                        )
-                        .when(lines, |row| {
+                    .when(
+                        !choices && !names && panel.complete() && report.matches > 0,
+                        |row| {
                             row.child(
-                                Button::new("pin-marks")
+                                Button::new("copy-matches")
                                     .small()
                                     .compact()
                                     .ghost()
-                                    .label(self.tr("高亮", "Highlight"))
-                                    .on_click(cx.listener(|s, _, w, cx| s.pin_highlights(w, cx))),
+                                    .label(self.tr("复制行", "Copy lines"))
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.collect_lines(false, w, cx)),
+                                    ),
                             )
-                        })
-                    })
+                            .child(
+                                Button::new("open-matches")
+                                    .small()
+                                    .compact()
+                                    .ghost()
+                                    .label(self.tr("新标签", "New tab"))
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.collect_lines(true, w, cx)),
+                                    ),
+                            )
+                            .when(lines, |row| {
+                                row.child(
+                                    Button::new("pin-marks")
+                                        .small()
+                                        .compact()
+                                        .ghost()
+                                        .label(self.tr("高亮", "Highlight"))
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.pin_highlights(w, cx)),
+                                        ),
+                                )
+                            })
+                        },
+                    )
                     .when(self.explore.marks.is_some(), |row| {
                         row.child(
                             Button::new("clear-marks")

@@ -3,6 +3,9 @@ use crate::storage::SaveDestination;
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::collections::VecDeque;
 
+mod preflight;
+use preflight::{Rejection, Reservation};
+
 struct Loaded {
     doc: Document,
     text: String,
@@ -345,7 +348,7 @@ impl Workspace {
                 if !this.tabs.is_empty() {
                     this.activate(active, w, cx);
                 }
-                this.accept_files(opened, w, cx);
+                this.accept_files(opened, None, w, cx);
                 if this.tabs.is_empty() {
                     this.new_tab(w, cx);
                 }
@@ -354,12 +357,6 @@ impl Workspace {
                     this.start_watch(w, cx);
                 }
                 this.probe_tabs(watch::Probe::Deferred, w, cx);
-                for index in 0..this.tabs.len() {
-                    let tab = &this.tabs[index];
-                    if tab.dirty && tab.doc.path.is_some() && tab.doc.fingerprint.is_some() {
-                        this.read_again(index, false, None, w, cx);
-                    }
-                }
                 #[cfg(feature = "bench")]
                 measure::start(this, w, cx);
             });
@@ -402,7 +399,13 @@ impl Workspace {
         .detach();
     }
 
-    fn accept_files(&mut self, batch: Vec<Opened>, w: &mut Window, cx: &mut Cx) {
+    fn accept_files(
+        &mut self,
+        batch: Vec<Opened>,
+        opening: Option<watch::Opening>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let mut active = None;
         let mut recent = Vec::with_capacity(batch.len());
         let mut preview = None;
@@ -456,8 +459,18 @@ impl Workspace {
                     {
                         self.tabs.clear();
                     }
-                    active = Some(self.tabs.len());
+                    // A watcher may already have consumed the last change
+                    // before this tab existed. Match the resolved path, even
+                    // when the request used a symlink or directory alias.
+                    let recheck = opening.as_ref().is_some_and(|events| {
+                        t.doc.path.as_deref().is_some_and(|p| events.matches(p))
+                    });
+                    let index = self.tabs.len();
+                    active = Some(index);
                     self.append(t.doc, t.text, false, None, w, cx);
+                    if recheck {
+                        self.read_again(index, false, None, w, cx);
+                    }
                 }
                 Err(_) if let Some(i) = self.open_tab(&path) => {
                     active = Some(i);
@@ -523,6 +536,7 @@ impl Workspace {
             return self.when_ui_ready(w, cx, move |s, w, cx| s.open_recent(path, w, cx));
         }
         let epoch = self.file_epoch;
+        let opening = self.watch.begin_open();
         let pending = self.pending_save.clone();
         let requested = path.clone();
         let work = cx.background_spawn(async move { Opened::read(path, pending.as_slice()) });
@@ -545,7 +559,7 @@ impl Workspace {
                     menus::native(&this.layout, cx);
                     this.schedule(cx);
                 }
-                this.accept_files(vec![opened], w, cx);
+                this.accept_files(vec![opened], Some(opening), w, cx);
             });
         })
         .detach();
@@ -596,6 +610,7 @@ impl Workspace {
             });
         }
         let epoch = self.file_epoch;
+        let opening = self.watch.begin_open();
         let work = cx.background_spawn(async move { (Opened::batch(paths, &reserved), reserved) });
         cx.spawn_in(w, async move |weak, cx| {
             let (batch, reserved) = work.await;
@@ -616,7 +631,7 @@ impl Workspace {
                 if navigation.is_some() && batch.iter().all(|entry| entry.result.is_err()) {
                     this.cancel_location_request();
                 }
-                this.accept_files(batch, w, cx);
+                this.accept_files(batch, Some(opening), w, cx);
             });
         })
         .detach();
@@ -753,6 +768,7 @@ impl Workspace {
             return self.when_ui_ready(w, cx, move |s, w, cx| s.open_as(path, encoding, w, cx));
         }
         let epoch = self.file_epoch;
+        let opening = self.watch.begin_open();
         let pending = self.pending_save.clone();
         let task = cx.background_spawn(async move {
             let result = storage::read_as(&path, Some(&encoding)).and_then(|(doc, text)| {
@@ -779,7 +795,7 @@ impl Workspace {
                         s.open_as(entry.path, encoding, w, cx)
                     });
                 }
-                this.accept_files(vec![entry], w, cx);
+                this.accept_files(vec![entry], Some(opening), w, cx);
             });
         })
         .detach();
@@ -1015,6 +1031,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        if self.native_dialog || self.pending_save.is_some() {
+            return;
+        }
         let tab = &self.tabs[index];
         if self.file_action {
             return self.warn(
@@ -1039,62 +1058,38 @@ impl Workspace {
             close,
             batch,
         };
-        let target = match attempt.destination.select(&doc) {
+        let reservation = match Reservation::new(&mut attempt.destination, &doc) {
             Ok(t) => t,
             Err(e) => return self.save_failed(attempt, e, w, cx),
         };
-        if self.store.is_internal(&target.path) {
-            return self.warn(
-                format!(
-                    "{} · {}",
-                    menus::display_path(attempt.destination.path()),
-                    self.tr(
-                        "此路径由会话管理器使用，请另选保存位置。",
-                        "This path is reserved for session recovery. Choose another location.",
-                    ),
-                ),
-                cx,
-            );
-        }
-        if self.tabs.iter().any(|t| {
-            t.id != tab.id
-                && t.doc.path.as_deref().is_some_and(|p| {
-                    storage::same_entry(p, &target.path)
-                        || (doc.path.as_ref() != Some(&target.path)
-                            && storage::same_file(p, &target.path))
-                })
-        }) {
-            return self.warn(
-                format!(
-                    "{} · {}",
-                    menus::display_path(attempt.destination.path()),
-                    self.tr(
-                        "目标文件已在其他标签中打开。",
-                        "Destination is open in another tab.",
-                    ),
-                ),
-                cx,
-            );
-        }
+        // These are the paths present at invocation. New opens check
+        // pending_save again in accept_files, including already-read batches.
+        let other_paths: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != tab.id)
+            .filter_map(|t| t.doc.path.clone())
+            .collect();
         let store = self.store.clone();
-        let approval = target.confirm.then(|| {
+        let reserved = reservation.path().to_owned();
+        let confirming = reservation.confirm();
+        let approval = confirming.then(|| {
             AsyncMessageDialog::new()
                 .set_parent(w)
                 .set_title("Runepad")
                 .set_description(format!(
                     "{}\n{}",
                     self.tr("确认替换现有文件？", "Replace the existing file?"),
-                    target.path.display()
+                    reserved.display()
                 ))
                 .set_buttons(MessageButtons::YesNo)
         });
-        let history = self.history.enabled(&target.path) && doc.path.as_ref() == Some(&target.path);
+        let history = self.history.enabled(&reserved) && doc.path.as_ref() == Some(&reserved);
         let previous = history.then(|| tab.baseline.clone()).flatten();
-        let confirming = target.confirm;
         if confirming {
             self.native_dialog = true;
         }
-        self.pending_save = Some(target.path.clone());
+        self.pending_save = Some(reserved.clone());
         let tab = &mut self.tabs[index];
         let (id, rev) = (tab.id, tab.revision);
         let text = tab.editor.read(cx).text().clone();
@@ -1102,9 +1097,24 @@ impl Workspace {
         tab.saving = true;
         self.watch.cancel_read(id);
         cx.notify();
-        let inspect = cx.background_spawn(async move { target.inspect() });
+        let inspect = cx.background_spawn(async move {
+            let inspected = reservation.inspect(&doc, &store, &other_paths);
+            (inspected, doc, store)
+        });
         cx.spawn_in(w, async move |weak, cx| {
-            let inspected = inspect.await;
+            let (inspected, doc, store) = inspect.await;
+            // New input may change the revision while we save the captured
+            // Rope. Only a confirmation requires the draft to remain unchanged.
+            let Ok(true) = weak.update_in(cx, |this, w, cx| {
+                if this.pending_save.as_ref() != Some(&reserved)
+                    || !this.tabs.iter().any(|t| t.id == id && t.saving)
+                {
+                    return false;
+                }
+                !confirming || inspected.is_err() || this.check_confirmation(&attempt, w, cx)
+            }) else {
+                return;
+            };
             let failed_before_prompt = confirming && inspected.is_err();
             let result = match inspected {
                 Err(e) => Err(e),
@@ -1147,7 +1157,23 @@ impl Workspace {
                     this.read_again(index, false, None, w, cx);
                 }
                 match result {
-                    Err(error) => this.save_failed(attempt, error, w, cx),
+                    Err(reason) => {
+                        let message = match reason {
+                            Rejection::Storage(error) => {
+                                return this.save_failed(attempt, error, w, cx);
+                            }
+                            Rejection::Reserved => this.tr(
+                                "此路径由会话管理器使用，请另选保存位置。",
+                                "This path is reserved for session recovery. Choose another location.",
+                            ),
+                            Rejection::Open => this.tr(
+                                "目标文件已在其他标签中打开。",
+                                "Destination is open in another tab.",
+                            ),
+                        };
+                        let path = menus::display_path(attempt.destination.path());
+                        this.warn(format!("{path} · {message}"), cx)
+                    }
                     Ok((doc, history_error)) => {
                         let batch = attempt.batch;
                         // A write can start and finish entirely inside an
@@ -1358,29 +1384,36 @@ impl Workspace {
         cx: &mut Cx,
     ) -> bool {
         self.native_dialog = false;
-        if consent == MessageDialogResult::Yes
-            && self.reservation_current(attempt.id, attempt.revision, cx)
-        {
+        if consent != MessageDialogResult::Yes {
+            self.release_reservation(attempt.id, w, cx);
+            return false;
+        }
+        self.check_confirmation(attempt, w, cx)
+    }
+
+    // Recheck before displaying a prompt as well as after the answer. A slow
+    // preflight can overlap a newly started IME composition.
+    fn check_confirmation(&mut self, attempt: &SaveAttempt, w: &mut Window, cx: &mut Cx) -> bool {
+        if self.reservation_current(attempt.id, attempt.revision, cx) {
             return true;
         }
+        self.native_dialog = false;
         self.release_reservation(attempt.id, w, cx);
-        if consent == MessageDialogResult::Yes {
-            let reason = if self.composing(cx) {
-                self.ime_interrupted()
-            } else {
-                self.tr(
-                    "草稿已更改，请确认输入后重试保存。",
-                    "Draft changed. Finish editing and retry the save.",
-                )
-            };
-            self.warn(
-                format!(
-                    "{} · {reason}",
-                    menus::display_path(attempt.destination.path())
-                ),
-                cx,
-            );
-        }
+        let reason = if self.composing(cx) {
+            self.ime_interrupted()
+        } else {
+            self.tr(
+                "草稿已更改，请确认输入后重试保存。",
+                "Draft changed. Finish editing and retry the save.",
+            )
+        };
+        self.warn(
+            format!(
+                "{} · {reason}",
+                menus::display_path(attempt.destination.path())
+            ),
+            cx,
+        );
         false
     }
 

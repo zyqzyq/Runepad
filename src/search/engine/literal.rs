@@ -2,16 +2,20 @@
 //! and every returned range still refer to the original UTF-8, never a
 //! normalized copy. Require both ends to fall on source character boundaries
 //! so every previewed or selected match can also be replaced safely.
-use super::{Capture, Error, Operation, Options, Source};
-use std::collections::VecDeque;
+use super::{Error, Operation, Options, Source};
+use std::{collections::VecDeque, ops::Range};
 use unicode_normalization::UnicodeNormalization;
 
-pub(super) fn matches<'a>(
-    source: &'a Source,
+pub(super) fn ranges<'a, I: Iterator<Item = char>>(
+    source: &'a Source<'a>,
+    chars: I,
     needle: &str,
     options: Options,
     op: Operation,
-) -> impl Iterator<Item = Result<Capture<'a>, Error>> + 'a {
+) -> impl Iterator<Item = Result<Range<usize>, Error>> + use<'a, I> {
+    let overlap = matches!(op, Operation::Prev | Operation::Next | Operation::Replace);
+    let mut left = source.left;
+    let right = source.right;
     // Apply the same per-scalar normalization on both sides. Lowercasing
     // a whole query can introduce context-dependent forms (Greek sigma).
     let mut pattern = Vec::new();
@@ -28,42 +32,59 @@ pub(super) fn matches<'a>(
         }
         prefix[i] = n + usize::from(pattern[n] == pattern[i]);
     }
-    let overlap = matches!(op, Operation::Prev | Operation::Next | Operation::Replace);
+    let mut chars = chars.peekable();
+    let mut end = 0;
     let mut offsets = VecDeque::with_capacity(pattern.len());
     let mut n = 0;
+    let mut consumed = 0usize;
     let mut units = Vec::new();
-    source.text.char_indices().filter_map(move |(start, ch)| {
-        units.clear();
-        normalize(ch, options.case, &mut units);
-        for (ix, &unit) in units.iter().enumerate() {
-            if offsets.len() == pattern.len() {
-                offsets.pop_front();
+    std::iter::from_fn(move || {
+        loop {
+            // Check input, not just hits. An obsolete search with no matches
+            // should not scan the remainder of a large snapshot.
+            if consumed.is_multiple_of(4096) && (source.cancelled)() {
+                return Some(Err(Error::Cancelled));
             }
-            offsets.push_back((start, ix == 0));
-            while n > 0 && pattern[n] != unit {
+            let ch = chars.next()?;
+            consumed += 1;
+            let start = end;
+            end += ch.len_utf8();
+            let can_start = !options.word || options.words.boundary(left, Some(ch));
+            left = Some(ch);
+            units.clear();
+            normalize(ch, options.case, &mut units);
+            for (ix, &unit) in units.iter().enumerate() {
+                if offsets.len() == pattern.len() {
+                    offsets.pop_front();
+                }
+                offsets.push_back((start, ix == 0 && can_start));
+                while n > 0 && pattern[n] != unit {
+                    n = prefix[n - 1];
+                }
+                n += usize::from(*pattern.get(n)? == unit);
+                if n != pattern.len() {
+                    continue;
+                }
                 n = prefix[n - 1];
+                let (from, aligned) = *offsets.front()?;
+                if !aligned || ix + 1 != units.len() {
+                    // Keep the KMP suffix. For example, the first "ii" in
+                    // "ﬁii" starts inside the ligature, the second is valid.
+                    continue;
+                }
+                if options.word
+                    && !options
+                        .words
+                        .boundary(Some(ch), chars.peek().copied().or(right))
+                {
+                    continue;
+                }
+                if !overlap {
+                    n = 0;
+                }
+                return Some(Ok(from..end));
             }
-            n += usize::from(*pattern.get(n)? == unit);
-            if n != pattern.len() {
-                continue;
-            }
-            n = prefix[n - 1];
-            let (from, aligned) = *offsets.front()?;
-            if !aligned || ix + 1 != units.len() {
-                // Keep the KMP suffix. For example, the first "ii" in
-                // "ﬁii" starts inside the ligature, the second is valid.
-                continue;
-            }
-            let range = from..start + ch.len_utf8();
-            if options.word && !source.whole_word(options.words, &range) {
-                continue;
-            }
-            if !overlap {
-                n = 0;
-            }
-            return Some(Ok(Capture::Literal(range)));
         }
-        None
     })
 }
 

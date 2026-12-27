@@ -43,6 +43,8 @@ cargo test --release --locked --features ui-tests -j 2 -- --test-threads=1
 
 仅复测这三种查找场景时，可运行 `cargo test --release --locked --features ui-tests -j 1 -- --test-threads=1 search:: search_parity:: explore:: previewer::`。其中 `previewer::search` 覆盖只读分块搜索，不启动桌面程序。
 
+核对检查点、监听注册、保存预检和异步退出时，运行 `cargo test --release --locked --features ui-tests -j 1 -- --test-threads=1 checkpoint:: watch:: startup_rechecks files::preflight save_race_ in_a_watched_folder layout_change_rotates unchanged_checkpoint`。慢写入期间继续输入应只保留最新待写快照。等待退出时出现新编辑、拼音预编辑或写入失败，应保留窗口。注册完成前改写磁盘文件，不必再触发第二个通知。在已监听目录中另测新文件和另存目标，模拟事件先于打开或保存回调到达。
+
 重点核对同一批目录事件中整体换入同名祖先、移除离线根后逐层重建、混合拖入前后保存不同文件，以及删空行和多行输入法替换后的书签位置。日志测试同时覆盖保留长度和时间戳的文件轮转，以及末尾字符或 CRLF 跨越分页边界。
 
 ```sh

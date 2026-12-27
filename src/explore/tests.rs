@@ -80,7 +80,21 @@ fn folder_groups_distinguish_names_and_keep_nested_hits_in_the_deepest_root() {
     req.buffers.push(buffer(9, Some(draft), "命中 3"));
     req.options.globs = "*.log".into();
     req.options.context = true;
-    let report = req.run().unwrap();
+    let mut report = Report::default();
+    let mut first = true;
+    let tail = req
+        .stream(|batch| {
+            report.append(batch);
+            if first {
+                first = false;
+                assert_eq!(report.extract(), "命中 1");
+                assert_eq!(report.groups.len(), 1);
+                assert_eq!(report.groups[0].rows, 0..2);
+            }
+        })
+        .unwrap();
+    assert!(!first);
+    report.append(tail);
     assert_eq!(report.extract(), "命中 1\n命中 2\n命中 3");
     assert_eq!(report.skipped, 1);
     let groups = report.groups;
@@ -222,6 +236,71 @@ fn basename_globs_do_not_match_parent_names_and_folder_masks_accept_backslashes(
 }
 
 #[test]
+fn chunked_lines_match_split_terminator_and_borrow_intact_lines() {
+    use std::borrow::Cow;
+    let stop = AtomicBool::new(false);
+    for text in ["", "\n", "\n\n", "中\r\n\n🙂\r尾", "a\n🙂中\n\n"] {
+        let expected = text.split_terminator('\n').collect::<Vec<_>>();
+        for start in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            for end in (start..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+                let chunks = [&text[..start], &text[start..end], &text[end..]];
+                let lines = engine::lines(chunks.into_iter(), &stop).collect::<Vec<_>>();
+                assert_eq!(lines, expected, "{text:?}, cuts at {start} and {end}");
+            }
+        }
+    }
+    let chunks = ["first\npart", "ial\nline", "\nlast"];
+    let lines = engine::lines(chunks.into_iter(), &stop).collect::<Vec<_>>();
+    assert!(matches!(&lines[0], Cow::Borrowed("first")));
+    assert!(matches!(&lines[1], Cow::Owned(line) if line == "partial"));
+    assert!(matches!(&lines[2], Cow::Borrowed("line")));
+    assert!(matches!(&lines[3], Cow::Borrowed("last")));
+}
+
+#[test]
+fn cancelling_during_a_chunked_line_discards_it_without_reading_the_tail() {
+    let stop = AtomicBool::new(false);
+    let mut read = 0;
+    let chunks = ["first\nhead", "middle", "end\n"].into_iter().inspect(|_| {
+        read += 1;
+        if read == 2 {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    let lines = engine::lines(chunks, &stop).collect::<Vec<_>>();
+    assert_eq!(lines, ["first"]);
+    assert_eq!(read, 2);
+}
+
+#[test]
+fn editor_regex_receives_complete_lines_with_original_offsets_and_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = request(tmp.path(), Scope::Open, r"^始a+中🙂b+終\r$");
+    req.options.mode = Mode::Regex;
+    req.options.context = true;
+    let prefix = "前文".repeat(1500);
+    let hit = format!("始{}中🙂{}終\r", "a".repeat(8192), "b".repeat(8192));
+    let body = format!("omit\n{prefix}\n\n{hit}\n{hit}extra\n末行\n");
+    let live = buffer(1, None, &body);
+    assert!(live.body.as_ref().unwrap().chunks().count() > 4);
+    req.buffers.push(live);
+    let report = req.run().unwrap();
+    assert_eq!(report.matches, 1);
+    assert_eq!(report.extract(), hit);
+    assert_eq!(report.rows.len(), 5);
+    let mut start = "omit\n".len();
+    for (i, line) in body.split_terminator('\n').skip(1).enumerate() {
+        let row = &report.rows[i];
+        assert_eq!(
+            (row.number, row.start, row.line.as_str()),
+            (i + 2, start, line)
+        );
+        start += line.len() + 1;
+    }
+    assert_eq!(report.rows[2].spans, vec![(0..hit.len(), 0)]);
+}
+
+#[test]
 fn merged_context_excludes_surrounding_lines_from_copy_and_keeps_offsets() {
     let tmp = tempfile::tempdir().unwrap();
     let mut req = request(tmp.path(), Scope::Open, "ERR|WARN");
@@ -235,6 +314,27 @@ fn merged_context_excludes_surrounding_lines_from_copy_and_keeps_offsets() {
     assert_eq!(report.rows[2].spans, vec![(0..4, 1), (5..8, 0)]);
     assert_eq!(report.rows[5].start, body.rfind("ERR").unwrap());
     assert_eq!(report.extract(), "WARN ERR\nERR");
+}
+
+#[test]
+fn stop_after_first_batch_skips_remaining_lines_and_later_buffers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut req = request(tmp.path(), Scope::Open, "hit");
+    req.buffers.push(buffer(1, None, "hit one\nhit two"));
+    req.buffers.push(buffer(2, None, "hit three"));
+    let stop = req.cancelled.clone();
+    let mut report = Report::default();
+    let tail = req
+        .stream(|batch| {
+            report.append(batch);
+            assert_eq!(report.extract(), "hit one");
+            stop.store(true, Ordering::Relaxed);
+        })
+        .unwrap();
+    report.append(tail);
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!(report.extract(), "hit one");
+    assert_eq!(report.rows.len(), 1);
 }
 
 #[test]
@@ -584,6 +684,187 @@ mod overlay {
             assert_eq!(app.selections(cx), vec![expected..expected]);
             cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 2));
         }
+    }
+
+    #[gpui_kit::test]
+    fn streaming_groups_a_continuing_file_without_moving_the_selected_hit(cx: &mut TestAppContext) {
+        for (body, matches) in [("entry\nmore entry", 2), ("entry\ncontext", 1)] {
+            let (temp, app) = multi_folder_search(cx);
+            let root = temp.path().canonicalize().unwrap();
+            let mut req = request(&root, Scope::Folders, "entry");
+            req.roots = vec![root.join("a"), root.join("b")];
+            req.options.context = true;
+            fs::write(root.join("a/entry.txt"), body).unwrap();
+            let mut batches = vec![];
+            let tail = req.stream(|batch| batches.push(batch)).unwrap();
+            let mut batches = batches.into_iter().chain([tail]);
+            cx.update(|cx| {
+                app.view.update(cx, |s, _| {
+                    let panel = s.explore.panel.as_mut().unwrap();
+                    panel.append(batches.next().unwrap());
+                    assert_eq!(panel.rows, [ResultRow::Folder(0), ResultRow::Hit(0)]);
+                    assert_eq!(panel.selected, 1);
+                    for batch in batches {
+                        panel.append(batch);
+                    }
+                    assert_eq!(
+                        panel.rows,
+                        [
+                            ResultRow::Folder(0),
+                            ResultRow::File { first: 0, matches },
+                            ResultRow::Hit(0),
+                            ResultRow::Hit(1),
+                            ResultRow::Folder(1),
+                            ResultRow::Hit(2),
+                        ]
+                    );
+                    assert_eq!(panel.selected, 2);
+                    assert_eq!(panel.row_index(1, ResultRow::Hit(0)), Some(2));
+                    assert_eq!(panel.report.matches, matches + 1);
+                })
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_folded_streaming_file_keeps_its_header_and_updates_the_count(cx: &mut TestAppContext) {
+        let (temp, app) = multi_folder_search(cx);
+        let root = temp.path().canonicalize().unwrap();
+        let mut req = request(&root, Scope::Folders, "entry");
+        req.roots = vec![root.join("a"), root.join("b")];
+        req.options.context = true;
+        fs::write(root.join("a/entry.txt"), "before\nentry\nextra entry").unwrap();
+        let mut batches = vec![];
+        let tail = req.stream(|batch| batches.push(batch)).unwrap();
+        let mut batches = batches.into_iter().chain([tail]);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_mut().unwrap();
+                panel.append(batches.next().unwrap());
+                assert_eq!(panel.selected, 3);
+                let header = panel.rows[1];
+                assert_eq!(
+                    header,
+                    ResultRow::File {
+                        first: 0,
+                        matches: 1
+                    }
+                );
+                s.choose_result(1, w, cx);
+                let panel = s.explore.panel.as_mut().unwrap();
+                for batch in batches {
+                    panel.append(batch);
+                }
+                assert_eq!(panel.selected, 1);
+                assert_eq!(panel.row_index(1, header), Some(1));
+                assert_eq!(
+                    panel.rows,
+                    [
+                        ResultRow::Folder(0),
+                        ResultRow::File {
+                            first: 0,
+                            matches: 2
+                        },
+                        ResultRow::Folder(1),
+                        ResultRow::Hit(3),
+                    ]
+                );
+                assert_eq!(panel.report.extract(), "entry\nextra entry\n1 entry");
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_streamed_hit_retains_only_the_prefix_until_refresh(cx: &mut TestAppContext) {
+        let (temp, app) = multi_folder_search(cx);
+        let root = temp.path().canonicalize().unwrap();
+        let mut req = request(&root, Scope::Folders, "entry");
+        req.roots = vec![root.join("a"), root.join("b")];
+        let mut first = None;
+        req.stream(|batch| {
+            first.get_or_insert(batch);
+        })
+        .unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_mut().unwrap();
+                panel.append(first.unwrap());
+                let token = panel.cancelled.clone();
+                s.choose_result(1, w, cx);
+                let saved = s.explore.saved.as_ref().unwrap();
+                assert!(!saved.current(&token));
+                assert!(!saved.complete());
+                assert_eq!(saved.visited, Some((0, 0)));
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "0 entry");
+        recall(&app, cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.collect_lines(true, w, cx);
+                let panel = s.explore.panel.as_ref().unwrap();
+                assert_eq!(panel.report.extract(), "0 entry");
+                s.run_explore(cx);
+            })
+        })
+        .unwrap();
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(panel.complete());
+            assert_eq!(panel.report.matches, 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batches_keep_a_collapsed_group_selected_and_block_partial_exports(cx: &mut TestAppContext) {
+        let (temp, app) = multi_folder_search(cx);
+        let root = temp.path().canonicalize().unwrap();
+        let mut req = request(&root, Scope::Folders, "entry");
+        req.roots = vec![root.join("a"), root.join("b")];
+        fs::write(root.join("a/entry.txt"), "0 entry\nextra entry").unwrap();
+        let mut batches = vec![];
+        let tail = req.stream(|batch| batches.push(batch)).unwrap();
+        batches.push(tail);
+        let mut batches = batches.into_iter();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                // Deliver the prefix while the real request is still debounced.
+                let panel = s.explore.panel.as_mut().unwrap();
+                assert!(panel.job.is_some());
+                panel.append(batches.next().unwrap());
+                assert_eq!(panel.selected, 1);
+                assert_eq!(panel.report.matches, 1);
+                s.collect_lines(true, w, cx);
+                assert!(s.explore.visible());
+                s.choose_result(0, w, cx);
+                let panel = s.explore.panel.as_mut().unwrap();
+                for batch in batches {
+                    panel.append(batch);
+                }
+                assert_eq!(panel.selected, 0);
+                assert_eq!(
+                    panel.rows,
+                    [
+                        ResultRow::Folder(0),
+                        ResultRow::Folder(1),
+                        ResultRow::Hit(2)
+                    ]
+                );
+                assert_eq!(panel.report.extract(), "0 entry\nextra entry\n1 entry");
+                let token = panel.cancelled.clone();
+                panel.cancel();
+                assert!(!panel.current(&token));
+                assert!(!panel.complete());
+                s.collect_lines(true, w, cx);
+                assert!(s.explore.visible());
+                assert_eq!(s.tabs.len(), 1);
+            })
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

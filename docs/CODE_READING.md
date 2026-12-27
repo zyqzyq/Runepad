@@ -39,7 +39,7 @@
 
 ## 3. 保存后，怎样知道磁盘上是哪一版
 
-沿 [files.rs](../src/files.rs) 的 `save_next` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write_checked`、`replace`。
+沿 [files.rs](../src/files.rs) 的 `save_next` 经 [preflight.rs](../src/files/preflight.rs) 的 `Reservation` 进入 [storage.rs](../src/storage.rs)，依次看 `select`、`Target::inspect`、`write_checked`、`replace`。
 
 1. 原路径要有预期指纹。另存为既有文件时，先读取目标指纹再要求确认。`pending_save` 帮助避免保存过程中重复打开或写入同一目标。
 2. [paths.rs](../src/storage/paths.rs) 处理路径和换行，[encoding.rs](../src/storage/encoding.rs) 处理编码及 BOM。打开时限制 10 MiB，存盘前验证编码往返与磁盘指纹。超限写入后提示重开限制。
@@ -53,11 +53,11 @@
 
 ## 4. 关闭一个标签与退出整个窗口
 
-关标签看 [files.rs](../src/files.rs) 的 `request_close`、`close_many` 和 `run_batch`。退出窗口看 [main.rs](../src/main.rs) 的 `schedule`、`snapshot` 与 `flush`，再看 [session.rs](../src/session.rs) 的 `commit` 与 `persist`。
+关标签看 [files.rs](../src/files.rs) 的 `request_close`、`close_many` 和 `run_batch`。退出窗口看 [checkpoint.rs](../src/checkpoint.rs) 的 `schedule`、`snapshot` 与 `request_exit`，再看 [session.rs](../src/session.rs) 的 `commit` 与 `persist`。
 
-- 常规检查点在改动停顿约 650 ms 后安排，持续输入时以约 5 秒为调度目标。组合输入期间会延迟。后台任务可能乱序结束，写入锁内使用 `generation` 排除旧快照。
+- 常规检查点在改动停顿约 650 ms 后安排，持续输入时以约 5 秒为调度目标。组合输入期间会延迟。上一代写入完成后才取最新快照，写入锁内仍使用 `generation` 排除旧快照。
 - `draft: null` 表示没有草稿，`draft: ""` 表示用户把正文清空，缺少字段则属于无效数据。选区和滚动位置在 `Layout.views` 中，撤销栈不写入会话。整个快照的序列化上限为 256 MiB。
-- 退出时 `protect_missing` 可在监听事件到达前识别文件消失或截空。`flush` 在保存中、编辑器仍有组合输入或写入会话失败时阻止关窗。启动加载尚未完成时退出会保留原有恢复数据。
+- 关标签时的 `protect_missing` 和退出时的后台核验可在监听事件到达前识别文件消失或截空。`request_exit` 在保存中、编辑器仍有组合输入或写入会话失败时阻止关窗。启动加载尚未完成时退出会保留原有恢复数据。
 
 ## 按问题找入口
 

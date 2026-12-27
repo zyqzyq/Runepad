@@ -13,6 +13,54 @@ fn select(app: &Fixture, cx: &mut TestAppContext, ranges: &[Range<usize>]) {
 }
 
 #[gpui_kit::test]
+fn large_occurrence_commands_queue_and_discard_stale_results(cx: &mut TestAppContext) {
+    let text = format!("one one one\n{}", "other text\n".repeat(6500));
+    let app = Fixture::new(cx, &text);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            for _ in 0..3 {
+                s.occurrences(false, w, cx);
+            }
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), [8..11, 0..3, 4..7]);
+    select(&app, cx, std::slice::from_ref(&(0..3)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.occurrences(true, w, cx);
+            s.tabs[0].editor.update(cx, |editor, cx| {
+                editor.set_selected_range(5..5, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![5..5]);
+}
+
+#[gpui_kit::test]
+fn switching_away_and_back_revokes_the_pending_selection_and_its_queue(cx: &mut TestAppContext) {
+    let text = format!("word word\n{}", "other text\n".repeat(6500));
+    let app = Fixture::new(cx, &text);
+    select(&app, cx, std::slice::from_ref(&(0..4)));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.occurrences(false, w, cx);
+            s.occurrences(true, w, cx);
+            s.new_tab(w, cx);
+            s.activate(0, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![0..4]);
+    app.shortcut(cx, "d");
+    assert_eq!(app.selections(cx), [5..9, 0..4]);
+}
+
+#[gpui_kit::test]
 fn tab_in_middle_indents_current_line(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "a中文z\nnext");
     app.key(cx, "right");

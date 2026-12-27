@@ -5,6 +5,20 @@ use gpui_kit::TestAppContext;
 use notify::event::{CreateKind, RemoveKind};
 use std::fs;
 
+impl Workspace {
+    // Deliver one event inside another UI action, before the executor is
+    // allowed to finish an open or save.
+    pub(crate) fn simulate_watch_write(&mut self, path: &Path, w: &mut Window, cx: &mut Cx) {
+        let mut changes = Changes::default();
+        let kind = EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        ));
+        let event = notify::Event::new(kind).add_path(path.to_owned());
+        changes.add(Event::Disk(event));
+        self.changed(changes, w, cx);
+    }
+}
+
 fn dispatch(app: &Fixture, cx: &mut TestAppContext, events: Vec<notify::Event>) {
     let mut changes = Changes::default();
     for event in events {
@@ -15,6 +29,80 @@ fn dispatch(app: &Fixture, cx: &mut TestAppContext, events: Vec<notify::Event>) 
     })
     .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn startup_rechecks_a_restored_draft_after_registration(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("original.txt");
+    fs::write(&file, "original").unwrap();
+    let doc = storage::read(&file).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, Some("local".into()));
+    let (ready, registered) = async_channel::bounded(1);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.probe_tabs(Probe::AfterRegistration(registered), w, cx)
+        });
+    })
+    .unwrap();
+    fs::remove_file(&file).unwrap();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(app.view.read(cx).watch.unavailable.is_empty()));
+    ready.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.watch.unavailable.contains(&s.tabs[0].id));
+        assert!(s.tabs[0].dirty);
+    });
+    assert_eq!(app.text(cx), "local");
+}
+
+#[gpui_kit::test]
+fn changes_before_runtime_attach_and_rearm_need_no_later_disk_event(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let file = dir.join("note.txt");
+    fs::write(&file, "opened").unwrap();
+    let app = Fixture::with_tab(cx, Document::default(), None);
+    let (tx, plans) = async_channel::unbounded();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.watch.registrations = Some(tx);
+            s.open(vec![file.clone()], w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "opened");
+
+    let mut watches = Watches::default();
+    for body in ["before first attach", "before rearm"] {
+        if !watches.active.is_empty() {
+            cx.update(|cx| {
+                app.view.update(cx, |s, _| {
+                    s.watch.register(HashSet::from([dir.clone()]));
+                })
+            });
+        }
+        let plan = plans.try_recv().unwrap();
+        fs::write(&file, body).unwrap();
+        let (tx, events) = async_channel::unbounded();
+        watches.update(&mut notify::NullWatcher, plan, &|event| {
+            tx.try_send(event).unwrap()
+        });
+        let mut changes = Changes::default();
+        changes.add(events.try_recv().unwrap());
+        assert!(events.is_empty());
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| s.changed(changes, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), body);
+        assert!(plans.is_empty());
+    }
 }
 
 #[gpui_kit::test]

@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 mod changes;
+mod checkpoint;
 mod desk;
 mod explore;
 mod files;
@@ -107,16 +108,28 @@ impl Tab {
 
     // A close can beat the debounced file watcher. Keep the open copy if
     // the last known file is gone, unreadable or has just been truncated.
-    fn protect_missing(&mut self, cx: &App) {
+    fn disk_check(&self, cx: &App) -> Option<(&Path, bool)> {
         if !self.dirty
             && !self.awaiting_restore()
             && self.doc.fingerprint.is_some()
             && let Some(path) = self.doc.path.as_deref()
-            && !has_disk_copy(path, self.editor.read(cx).text().len() > 0)
         {
-            self.dirty = true;
-            self.baseline = None;
-            self.revision += 1;
+            return Some((path, self.editor.read(cx).text().len() > 0));
+        }
+        None
+    }
+
+    fn keep_missing(&mut self) {
+        self.dirty = true;
+        self.baseline = None;
+        self.revision += 1;
+    }
+
+    fn protect_missing(&mut self, cx: &App) {
+        if let Some((path, nonempty)) = self.disk_check(cx)
+            && !has_disk_copy(path, nonempty)
+        {
+            self.keep_missing();
         }
     }
 
@@ -253,12 +266,10 @@ struct Workspace {
     next_id: usize,
     next_scratch: u64,
     store: Arc<Store>,
-    generation: u64,
-    checkpoint_due: Option<Instant>,
+    checkpoints: checkpoint::Checkpoints,
     checkpoint_error: Option<String>,
     pending_save: Option<PathBuf>,
     native_dialog: bool,
-    debounce: Option<Task<()>>,
     tree: sidebar::Tree,
     explore: explore::Explore,
     previewer: previewer::Previewer,
@@ -270,6 +281,7 @@ struct Workspace {
     _bounds: Subscription,
     _visibility: Subscription,
     tab_scroll: ScrollHandle,
+    tab_captions: ui::CaptionCache,
     tab_area_width: Pixels,
     tab_keyboard_focus: Option<WeakFocusHandle>,
     tab_arrows: (bool, bool),
@@ -295,11 +307,8 @@ impl Workspace {
         w.set_window_title("Runepad");
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
-            weak.update(cx, |this, cx| {
-                this.record_bounds(w, cx);
-                this.flush(cx)
-            })
-            .unwrap_or(false)
+            weak.update(cx, |this, cx| this.request_exit(w, cx))
+                .unwrap_or(false)
         });
         // Native notify callbacks cannot wake GPUI's deterministic test
         // scheduler. File watching and instance forwarding have real IO tests.
@@ -336,12 +345,8 @@ impl Workspace {
         });
         let bounds = cx.observe_window_bounds(w, |this, w, cx| this.record_bounds(w, cx));
         let visibility = cx.observe_window_visibility(w, |this, visibility, _, cx| {
-            if !visibility.is_visible() && this.checkpoint_due.is_some() {
-                // Bring forward the pending generation. Use the same writer
-                // and composition guard as a normal checkpoint, never flush
-                // synchronously from a platform visibility callback.
-                this.checkpoint_due = Some(Instant::now());
-                this.schedule(cx);
+            if !visibility.is_visible() {
+                this.checkpoint_on_hide(cx);
             }
         });
         // Reserve all existing labels first. Older sessions may mix tabs with
@@ -370,12 +375,10 @@ impl Workspace {
             tabs: vec![],
             next_id: 0,
             next_scratch,
-            generation: 0,
-            checkpoint_due: None,
+            checkpoints: Default::default(),
             checkpoint_error: None,
             pending_save: None,
             native_dialog: false,
-            debounce: None,
             tree: Default::default(),
             explore: Default::default(),
             previewer: Default::default(),
@@ -384,6 +387,7 @@ impl Workspace {
             file_action: false,
             file_epoch: 0,
             tab_scroll: ScrollHandle::new(),
+            tab_captions: Default::default(),
             tab_area_width: Pixels::ZERO,
             tab_keyboard_focus: None,
             tab_arrows: (false, false),
@@ -481,6 +485,7 @@ impl Workspace {
                 let title_changed = !tab.dirty;
                 tab.dirty = true;
                 tab.revision += 1;
+                tab.commands.cancel_occurrences();
                 let editor = tab.editor.read(cx);
                 let lang = tab
                     .tools
@@ -540,7 +545,11 @@ impl Workspace {
                 if last.replace(next) != Some(next) {
                     cx.notify();
                 }
-                if tab.search.as_ref().is_some_and(search::Panel::visible) {
+                if tab
+                    .search
+                    .as_ref()
+                    .is_some_and(search::Panel::needs_refresh)
+                {
                     this.refresh_preview(cx);
                 }
             }
@@ -652,12 +661,12 @@ impl Workspace {
             return;
         }
         if self.layout.active != index
-            && let Some(search) = self
-                .tabs
-                .get_mut(self.layout.active)
-                .and_then(|tab| tab.search.as_mut())
+            && let Some(tab) = self.tabs.get_mut(self.layout.active)
         {
-            search.deactivate(cx);
+            tab.commands.cancel_occurrences();
+            if let Some(search) = &mut tab.search {
+                search.deactivate(cx);
+            }
         }
         self.title_menu = None;
         self.layout.active = index;
@@ -698,125 +707,6 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, w, cx);
     }
 
-    fn snapshot(&self, cx: &App) -> Snapshot<Rope> {
-        let mut layout = self.layout.clone();
-        layout.tab_tools = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.tools.snapshot().map(|m| (i, m)))
-            .collect();
-        layout.scratch = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.scratch.clone().map(|meta| (i, meta)))
-            .collect();
-        layout.views = self
-            .tabs
-            .iter()
-            .map(|t| {
-                if let Some(deferred) = &t.pending_restore {
-                    return deferred.view.clone().unwrap_or_else(|| session::ViewState {
-                        selections: Vec::new(),
-                        scroll: (0., 0.),
-                    });
-                }
-                let e = t.editor.read(cx);
-                session::ViewState {
-                    selections: e.selections(),
-                    scroll: (f32::from(e.scroll_offset().x), e.scroll_y_f64()),
-                }
-            })
-            .collect();
-        Snapshot {
-            version: 1,
-            layout,
-            tabs: self.tabs.iter().map(|t| t.saved(cx)).collect(),
-        }
-    }
-
-    // Each deferred job can be cancelled. A started writer may still finish, so
-    // Store also checks the generation under the write lock.
-    fn schedule(&mut self, cx: &mut Cx) {
-        if self.loading {
-            return;
-        }
-        let store = self.store.clone();
-        self.generation += 1;
-        let generation = self.generation;
-        // Continuous input should not keep postponing the first snapshot.
-        let now = Instant::now();
-        let due = *self
-            .checkpoint_due
-            .get_or_insert(now + Duration::from_secs(5));
-        let delay = cx.background_executor().timer(
-            due.saturating_duration_since(now)
-                .min(Duration::from_millis(650)),
-        );
-        self.debounce = Some(cx.spawn(async move |weak, cx| {
-            delay.await;
-            // Keep retries bounded, even on a full or offline volume. A new
-            // edit cancels this timer and supplies a fresh generation.
-            for pause in [0, 3, 10, 30] {
-                if pause != 0 {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(pause))
-                        .await;
-                }
-                let snapshot = loop {
-                    match weak.update(cx, |s, cx| {
-                        if s.generation != generation {
-                            return None;
-                        }
-                        // The tab switcher has no state in the snapshot.
-                        if s.tabs_composing(cx) {
-                            return Some(None);
-                        }
-                        s.checkpoint_due = None;
-                        Some(Some(s.snapshot(cx)))
-                    }) {
-                        Ok(Some(Some(snapshot))) => break snapshot,
-                        Ok(Some(None)) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(350))
-                                .await
-                        }
-                        _ => return,
-                    }
-                };
-                let writer = store.clone();
-                let result = cx
-                    .background_spawn(async move { writer.commit(generation, snapshot) })
-                    .await;
-                let retry = weak.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return false;
-                    }
-                    let failed = result.is_err();
-                    this.checkpoint_result(result, cx);
-                    failed
-                });
-                if !matches!(retry, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-    }
-
-    fn checkpoint_result(&mut self, result: Result<(), String>, cx: &mut Cx) {
-        let error = result.err().map(|reason| format!(
-            "{}\n{reason}", self.tr(
-                "恢复文件未写入，退出前请另存草稿或排除故障后重试。",
-                "Recovery file not saved. Save drafts separately or fix the problem and retry before closing."
-            )
-        ));
-        if self.checkpoint_error != error {
-            self.checkpoint_error = error;
-            cx.notify();
-        }
-    }
-
     fn composing(&self, cx: &App) -> bool {
         self.navigator.as_ref().is_some_and(|n| n.composing(cx))
             || self.explore.composing(cx)
@@ -828,39 +718,6 @@ impl Workspace {
         self.tabs.iter().any(|t| {
             t.editor.read(cx).is_composing() || t.search.as_ref().is_some_and(|p| p.composing(cx))
         })
-    }
-
-    fn flush(&mut self, cx: &mut Cx) -> bool {
-        if self.loading {
-            return true;
-        } // never replace the previous recovery data during startup
-        if self.file_action
-            || self.native_dialog
-            || self.tabs.iter().any(|t| t.saving)
-            || self.composing(cx)
-        {
-            self.warn(
-                self.tr(
-                    "请先关闭对话框、等待保存完成或确认输入法候选。",
-                    "Close any dialog and finish saving or composing text first.",
-                )
-                .into(),
-                cx,
-            );
-            return false;
-        }
-        for tab in &mut self.tabs {
-            tab.protect_missing(cx);
-        }
-        self.debounce = None;
-        self.generation += 1;
-        let result = self.store.commit(self.generation, self.snapshot(cx));
-        let saved = result.is_ok();
-        self.checkpoint_result(result, cx);
-        if !saved {
-            self.schedule(cx);
-        }
-        saved
     }
 
     fn warn(&mut self, s: String, cx: &mut Cx) {

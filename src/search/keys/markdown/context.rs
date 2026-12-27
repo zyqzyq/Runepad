@@ -105,6 +105,24 @@ fn continuation_start(text: &Rope, parent: &Layer, line: &str) -> Option<usize> 
     None
 }
 
+// A list or quote can lazily continue onto an unmarked line, but not
+// across an empty line without a fresh marker or indentation. Only skip
+// the parser when we can prove that the entire paragraph is unmarked.
+// Uncertain prefixes and long paragraphs keep the full syntax check.
+fn possible_container(text: &Rope, row: usize) -> bool {
+    for line in (0..=row).rev().take(32) {
+        let first = text.chars_at(text.line_start_offset(line)).next();
+        match first {
+            None | Some('\n') => return false,
+            Some('>' | '-' | '+' | '*' | '0'..='9' | '\u{feff}') => return true,
+            Some(c) if c.is_whitespace() => return true,
+            _ if line == 0 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>> {
     let text = state.text();
     let pos = state.cursor();
@@ -122,6 +140,9 @@ pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>>
             .next()
             .is_some_and(|c| matches!(c, ' ' | '\t' | '>' | '.' | ')'))
     {
+        return None;
+    }
+    if !possible_container(text, point.row) {
         return None;
     }
     let parser = if pos == text.len() {
@@ -219,4 +240,31 @@ pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>>
         }
     }
     Some(layers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rope, possible_container};
+    use core::prelude::v1::test;
+
+    #[test]
+    fn only_skip_confirmed_plain_markdown_paragraphs() {
+        for (text, row, possible) in [
+            ("正文", 0, false),
+            ("- list\n\n普通段落\ncontinued", 3, false),
+            ("> quote\nlazy continuation", 1, true),
+            ("1. item\ncontinued\nmore", 2, true),
+            ("- item\n\n  second paragraph", 2, true),
+            ("- item\n\n  - ", 2, true),
+            ("~~~\n- code", 1, true),
+        ] {
+            assert_eq!(
+                possible_container(&Rope::from(text), row),
+                possible,
+                "{text:?}"
+            );
+        }
+        let lazy = Rope::from(format!("> quote\n{}", "text\n".repeat(64)));
+        assert!(possible_container(&lazy, 64));
+    }
 }

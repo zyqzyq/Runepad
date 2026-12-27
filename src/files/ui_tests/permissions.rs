@@ -203,6 +203,11 @@ fn retry_rejects_a_save_as_directory_redirected_to_the_source(cx: &mut TestAppCo
     let permissions = read_only(&copy);
     let doc = storage::read(&path).unwrap().0;
     let app = Fixture::with_tab(cx, doc.clone(), None);
+    // The same redirect can occur between reserving an ordinary save and
+    // its worker starting. Hold that preflight until the directory moves.
+    let copy_doc = storage::read(&copy).unwrap().0;
+    let mut original = storage::SaveDestination::Original(copy_doc.path.clone().unwrap());
+    let reserved = crate::files::Reservation::new(&mut original, &copy_doc).unwrap();
     app.input(cx, "my ");
     cx.update_window(app.window.into(), |_, w, cx| {
         app.view.update(cx, |s, cx| {
@@ -219,6 +224,14 @@ fn retry_rejects_a_save_as_directory_redirected_to_the_source(cx: &mut TestAppCo
     fs::remove_dir(&destination).unwrap();
     link_destination(dir.path());
     assert_eq!(copy.canonicalize().unwrap(), path.canonicalize().unwrap());
+    cx.update(|cx| {
+        assert!(matches!(
+            reserved.inspect(&copy_doc, &app.view.read(cx).store, &[]),
+            Err(crate::files::Rejection::Storage(
+                storage::SaveError::Failed(_)
+            ))
+        ));
+    });
     answer(cx, "Retry");
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert_eq!(app.text(cx), "my original");

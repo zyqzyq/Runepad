@@ -14,6 +14,7 @@ mod paths;
 mod tabs;
 mod title_menu;
 pub(crate) use paths::path_hints;
+pub(super) use tabs::CaptionCache;
 pub(super) use title_menu::TitleMenu;
 
 gpui_kit::actions!(
@@ -415,8 +416,7 @@ impl Workspace {
         // the two groups. Only buttons opt out of the caption hit test.
         let frame = TitleBar::new()
             .on_close_window(cx.listener(|s, _, w, cx| {
-                s.record_bounds(w, cx);
-                if s.flush(cx) {
+                if s.request_exit(w, cx) {
                     w.remove_window()
                 }
             }))
@@ -1141,8 +1141,7 @@ impl Render for Workspace {
                 },
             )
             .on_action(cx.listener(|s, _: &Quit, w, cx| {
-                s.record_bounds(w, cx);
-                if s.flush(cx) {
+                if s.request_exit(w, cx) {
                     w.remove_window()
                 }
             }));
@@ -1234,7 +1233,7 @@ impl Render for Workspace {
 }
 
 #[derive(Clone)]
-struct DraggedTab(usize, String);
+struct DraggedTab(usize, SharedString);
 impl Render for DraggedTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()

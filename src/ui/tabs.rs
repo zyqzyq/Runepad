@@ -2,19 +2,74 @@
 //! after GPUI has applied the actual scroll offset for this frame.
 use super::*;
 use component::Disableable;
+use std::{cell::RefCell, rc::Rc};
 
 const NAME_LIMIT: f32 = 186.;
 const FOLDER_LIMIT: f32 = 104.;
 
+#[derive(Default)]
+pub(crate) struct CaptionCache(RefCell<Option<Measured>>);
+
+struct Measured {
+    font: Font,
+    scale: f32,
+    entries: Rc<[Caption]>,
+}
+
+// One snapshot for the strip. Adding, renaming or moving a document can
+// change another tab's distinguishing suffix. Edits and selection changes
+// never affect these measurements, even when the active weight changes.
+impl CaptionCache {
+    fn entries(&self, workspace: &Workspace, font: Font, w: &Window) -> Rc<[Caption]> {
+        let scale = w.scale_factor();
+        let tabs = &workspace.tabs;
+        if let Some(previous) = self.0.borrow().as_ref()
+            && previous.font == font
+            && previous.scale == scale
+            && previous.entries.len() == tabs.len()
+            && previous.entries.iter().zip(tabs).all(|(c, t)| c.matches(t))
+        {
+            return previous.entries.clone();
+        }
+        let mut hints = workspace.tab_hints();
+        let entries: Rc<[Caption]> = tabs
+            .iter()
+            .map(|tab| {
+                let folder = tab.doc.path.as_deref().and_then(|path| hints.remove(path));
+                Caption::measure(tab, folder, &font, w)
+            })
+            .collect();
+        *self.0.borrow_mut() = Some(Measured {
+            font,
+            scale,
+            entries: entries.clone(),
+        });
+        entries
+    }
+}
+
 struct Caption {
-    name: String,
-    folder: Option<String>,
-    folder_limit: Pixels,
-    slot: Pixels,
+    id: usize,
+    path: Option<PathBuf>,
+    name: SharedString,
+    folder: Option<SharedString>,
+    name_width: Pixels,
+    natural_width: Pixels,
 }
 
 impl Caption {
-    fn measure(tab: &Tab, folder: Option<String>, limit: Pixels, font: &Font, w: &Window) -> Self {
+    fn matches(&self, tab: &Tab) -> bool {
+        self.id == tab.id
+            && match (&self.path, &tab.doc.path) {
+                (Some(old), Some(new)) => old.as_os_str() == new.as_os_str(),
+                (None, None) => {
+                    self.name.as_ref() == tab.scratch.as_ref().map_or("", |s| s.name.as_str())
+                }
+                _ => false,
+            }
+    }
+
+    fn measure(tab: &Tab, folder: Option<String>, font: &Font, w: &Window) -> Self {
         let name = tab.name();
         // Reserve the active weight up front. Switching must not shift the
         // neighbours or change the hit target under a stationary pointer.
@@ -29,43 +84,47 @@ impl Caption {
         };
         // Horizontal padding 11+7, icon 16, close 20, two gaps of 6.
         let name_width = width(&name, 13., NAME_LIMIT);
-        let mut slot = px(66.) + name_width;
+        let mut natural_width = px(66.) + name_width;
         if let Some(folder) = &folder {
-            slot += px(6.) + width(folder, 12., FOLDER_LIMIT);
+            natural_width += px(6.) + width(folder, 12., FOLDER_LIMIT);
         }
-        let slot = slot.clamp(px(92.), limit);
-        // Let a short filename leave room for a longer distinguishing suffix.
-        // When constrained, reserve up to half the text area for the name.
-        let room = slot - px(72.);
         Self {
-            name,
-            folder,
-            folder_limit: (room - name_width.min(room * 0.5)).min(px(FOLDER_LIMIT)),
-            slot,
+            id: tab.id,
+            path: tab.doc.path.clone(),
+            name: name.into(),
+            folder: folder.map(Into::into),
+            name_width,
+            natural_width,
         }
     }
 }
 
 impl Workspace {
-    fn tab_button(&self, i: usize, caption: Caption, p: Palette, cx: &mut Cx) -> AnyElement {
+    fn tab_button(
+        &self,
+        i: usize,
+        caption: &Caption,
+        slot: Pixels,
+        p: Palette,
+        cx: &mut Cx,
+    ) -> AnyElement {
         let tab = &self.tabs[i];
-        let Caption {
-            name,
-            folder,
-            folder_limit,
-            slot,
-        } = caption;
+        let name = caption.name.clone();
+        let folder = caption.folder.clone();
+        // When constrained, reserve up to half the text area for the name.
+        let room = slot - px(72.);
+        let folder_limit = (room - caption.name_width.min(room * 0.5)).min(px(FOLDER_LIMIT));
         let active = i == self.layout.active;
         let id = tab.id;
         let path = tab.doc.path.as_deref().unwrap_or(Path::new(""));
-        let label = if folder.is_some() {
-            menus::display_path(path)
+        let label: SharedString = if folder.is_some() {
+            menus::display_path(path).into()
         } else {
             name.clone()
         };
         let close_label = format!("{} {}", self.tr("关闭", "Close"), label);
         let label = if tab.tools.pinned {
-            format!("{} · {}", label, self.tr("已固定", "Pinned"))
+            format!("{} · {}", label, self.tr("已固定", "Pinned")).into()
         } else {
             label
         };
@@ -78,7 +137,7 @@ impl Workspace {
                 el.tooltip(move |w, cx| Tooltip::new(menus::display_path(&path)).build(w, cx))
             })
             .aria_label(if tab.dirty {
-                format!("{} · {}", label, self.tr("未保存", "Modified"))
+                format!("{} · {}", label, self.tr("未保存", "Modified")).into()
             } else {
                 label
             })
@@ -202,9 +261,9 @@ impl Workspace {
         w: &Window,
         cx: &mut Cx,
     ) -> impl IntoElement {
-        let mut hints = self.tab_hints();
         let mut font = ui_font(cx.theme().font_family.clone());
         font.weight = FontWeight::SEMIBOLD;
+        let captions = self.tab_captions.entries(self, font, w);
         let current = &self.tabs[self.layout.active];
         // Bound even a duplicate with two long names to the available strip.
         // Reserve padding and gaps, New, both arrows, and the compact picker.
@@ -236,12 +295,12 @@ impl Workspace {
             .h_full()
             .min_w_0()
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                let folder = tab.doc.path.as_deref().and_then(|path| hints.remove(path));
-                let caption = Caption::measure(tab, folder, limit, &font, w);
+                // Resizing only clamps the cached natural width.
+                let slot = captions[i].natural_width.clamp(px(92.), limit);
                 if !clip {
-                    return self.tab_button(i, caption, p, cx);
+                    return self.tab_button(i, &captions[i], slot, p, cx);
                 }
-                let slot = caption.slot;
+                let captions = captions.clone();
                 let owner = cx.weak_entity();
                 let id = tab.id;
                 canvas(
@@ -254,7 +313,7 @@ impl Workspace {
                                 if s.tabs.get(i)?.id != id {
                                     return None;
                                 }
-                                Some(s.tab_button(i, caption, p, cx))
+                                Some(s.tab_button(i, &captions[i], slot, p, cx))
                             })
                             .ok()??;
                         button.prepaint_as_root(
@@ -371,5 +430,65 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, w, cx| s.show_navigator(w, cx))),
                 )
             })
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::Rc;
+    use crate::ui_tests::Fixture;
+    use gpui_kit::{AppContext, TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn caption_measurements_follow_names_order_and_scale_but_not_edits(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "notes");
+        app.shortcut(cx, "n");
+        let cached = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let cache = &app.view.read(cx).tab_captions;
+                cache.0.borrow().as_ref().unwrap().entries.clone()
+            })
+        };
+        let initial = cached(cx);
+        app.input(cx, "文");
+        app.key(cx, "left");
+        app.key(cx, "ctrl-tab");
+        cx.simulate_window_resize(app.window.into(), size(px(540.), px(400.)));
+        app.render(cx);
+        assert!(Rc::ptr_eq(&initial, &cached(cx)));
+
+        cx.update(|cx| {
+            app.view.update(cx, |s, cx| {
+                s.tabs[0].scratch.as_mut().unwrap().name = "草稿".into();
+                cx.notify();
+            });
+        });
+        app.render(cx);
+        assert_eq!(cached(cx)[0].name.as_ref(), "草稿");
+        cx.update(|cx| {
+            app.view.update(cx, |s, cx| {
+                s.tabs[0].doc.path = Some(app._home.path().join("a/log.txt"));
+                s.tabs[1].doc.path = Some(app._home.path().join("b/log.txt"));
+                cx.notify();
+            });
+        });
+        app.render(cx);
+        let duplicate = cached(cx);
+        assert_eq!(duplicate[0].folder.as_deref(), Some("a"));
+        assert_eq!(duplicate[1].folder.as_deref(), Some("b"));
+        cx.update(|cx| {
+            app.view.update(cx, |s, cx| {
+                s.reorder_tab(duplicate[0].id, duplicate[1].id, cx);
+            });
+        });
+        app.render(cx);
+        let reordered = cached(cx);
+        assert_eq!(reordered[0].folder.as_deref(), Some("b"));
+        cx.update_window(app.window.into(), |_, w, _| {
+            w.set_scale_factor(w.scale_factor() + 0.5);
+        })
+        .unwrap();
+        app.render(cx);
+        assert!(!Rc::ptr_eq(&reordered, &cached(cx)));
     }
 }
