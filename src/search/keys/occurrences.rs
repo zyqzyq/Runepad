@@ -241,6 +241,8 @@ impl Workspace {
             return;
         }
         let tab = &mut self.tabs[self.layout.active];
+        // An older comment edit must not race this selection change.
+        tab.commands.cancel_comments();
         let words = WordRules::for_language(tab.syntax());
         let editor = tab.editor.read(cx);
         let selections = editor.selections();

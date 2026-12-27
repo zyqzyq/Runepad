@@ -2,14 +2,19 @@
 //! after GPUI has applied the actual scroll offset for this frame.
 use super::*;
 use component::Disableable;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 const NAME_LIMIT: f32 = 186.;
 const FOLDER_LIMIT: f32 = 104.;
+const STRIP_HEIGHT: Pixels = px(39.);
 
 #[derive(Default)]
 pub(crate) struct CaptionCache {
     snapshot: RefCell<Option<Measured>>,
+    reveal: Cell<bool>,
     #[cfg(all(test, feature = "ui-tests"))]
     strip_renders: std::cell::Cell<usize>,
     #[cfg(all(test, feature = "ui-tests"))]
@@ -31,8 +36,6 @@ impl CaptionCache {
     fn entries(&self, workspace: &Workspace, font: Font, w: &Window) -> Rc<[Caption]> {
         let scale = w.scale_factor();
         let tabs = &workspace.tabs;
-        #[cfg(all(test, feature = "ui-tests"))]
-        self.strip_renders.set(self.strip_renders.get() + 1);
         if let Some(previous) = self.snapshot.borrow().as_ref()
             && previous.font == font
             && previous.scale == scale
@@ -111,7 +114,78 @@ impl Caption {
     }
 }
 
+// Let GPUI replay the strip during keyboard editing. Keep the status bar
+// live and keep the same entity when switching to full interactive layout.
+struct TabStrip {
+    owner: WeakEntity<Workspace>,
+    captions: Rc<[Caption]>,
+    badges: Vec<(bool, bool)>,
+    active: usize,
+    dark: bool,
+    english: bool,
+    arrows: (bool, bool),
+    offset: Pixels,
+    area: Pixels,
+    wide: bool,
+}
+
+impl TabStrip {
+    fn new(
+        owner: WeakEntity<Workspace>,
+        s: &Workspace,
+        captions: Rc<[Caption]>,
+        w: &Window,
+        cx: &App,
+    ) -> Self {
+        Self {
+            owner,
+            captions,
+            badges: s.tabs.iter().map(|t| (t.dirty, t.tools.pinned)).collect(),
+            active: s.layout.active,
+            dark: cx.theme().is_dark(),
+            english: s.layout.locale == "en-US",
+            arrows: s.tab_arrows,
+            offset: s.tab_scroll.offset().x,
+            area: s.tab_area_width,
+            wide: wide_picker(w.viewport_size().width),
+        }
+    }
+
+    fn matches(&self, s: &Workspace, captions: &Rc<[Caption]>, w: &Window, cx: &Cx) -> bool {
+        Rc::ptr_eq(&self.captions, captions)
+            && self.active == s.layout.active
+            && self.dark == cx.theme().is_dark()
+            && self.english == (s.layout.locale == "en-US")
+            && self.arrows == s.tab_arrows
+            && self.offset == s.tab_scroll.offset().x
+            && self.area == s.tab_area_width
+            && self.wide == wide_picker(w.viewport_size().width)
+            && self
+                .badges
+                .iter()
+                .copied()
+                .eq(s.tabs.iter().map(|t| (t.dirty, t.tools.pinned)))
+    }
+}
+
+impl Render for TabStrip {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |s, cx| {
+                s.build_strip(&self.captions, w, cx).into_any_element()
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 impl Workspace {
+    // A reveal is pending until prepaint, even when reselecting the current
+    // tab after scrolling it out of view. The offset alone can't detect it.
+    pub(crate) fn reveal_tab(&self, index: usize) {
+        self.tab_captions.reveal.set(true);
+        self.tab_scroll.scroll_to_item(index);
+    }
+
     fn tab_button(
         &self,
         i: usize,
@@ -266,17 +340,52 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn tabs(
-        &self,
-        width: Pixels,
-        p: Palette,
-        w: &Window,
-        cx: &mut Cx,
-    ) -> impl IntoElement {
+    pub(super) fn tabs(&self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let mut font = ui_font(cx.theme().font_family.clone());
         font.weight = FontWeight::SEMIBOLD;
         let captions = self.tab_captions.entries(self, font, w);
+        let owner = cx.weak_entity();
+        let strip = w.use_keyed_state("tab-strip", cx, |w, cx| {
+            TabStrip::new(owner.clone(), self, captions.clone(), w, cx)
+        });
+        let reveal = self.tab_captions.reveal.replace(false);
+        if !strip.read(cx).matches(self, &captions, w, cx) {
+            strip.update(cx, |strip, cx| {
+                *strip = TabStrip::new(owner, self, captions, w, cx)
+            });
+            // A notification during rendering would only affect a later
+            // frame. Render the changed controls immediately.
+            return strip.into_element();
+        }
+        if !reveal && w.last_input_was_keyboard() && self.clip_tabs(w, cx) {
+            strip.cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(STRIP_HEIGHT)
+                    .flex_shrink_0(),
+            )
+        } else {
+            strip.into_element()
+        }
+    }
+
+    fn clip_tabs(&self, w: &Window, cx: &App) -> bool {
         let current = &self.tabs[self.layout.active];
+        self.tabs.len() > 6
+            && current.editor.focus_handle(cx).is_focused(w)
+            && (!current.placeholder() || current.awaiting_restore())
+            && !current.commands.tab_moves_focus()
+            && !cx.has_active_drag()
+            && !w.is_a11y_active()
+    }
+
+    fn build_strip(&self, captions: &Rc<[Caption]>, w: &Window, cx: &mut Cx) -> impl IntoElement {
+        #[cfg(all(test, feature = "ui-tests"))]
+        self.tab_captions
+            .strip_renders
+            .set(self.tab_captions.strip_renders.get() + 1);
+        let width = w.viewport_size().width;
+        let p = Palette::new(cx);
         // Bound even a duplicate with two long names to the available strip.
         // Reserve padding and gaps, New, both arrows, and the compact picker.
         let show_picker = !wide_picker(width) && self.tabs.len() > 1;
@@ -292,12 +401,7 @@ impl Workspace {
         let limit = (self.tab_area_width - px(controls)).max(px(92.));
         // Tab traversal and assistive technology need the entire tab list.
         // Keep drag targets and open menus alive even while scrolled away.
-        let clip = self.tabs.len() > 6
-            && current.editor.focus_handle(cx).is_focused(w)
-            && (!current.placeholder() || current.awaiting_restore())
-            && !current.commands.tab_moves_focus()
-            && !cx.has_active_drag()
-            && !w.is_a11y_active();
+        let clip = self.clip_tabs(w, cx);
         let strip = h_flex()
             .id("tabs")
             .role(Role::TabList)
@@ -370,7 +474,7 @@ impl Workspace {
                         let _ = owner.update(cx, |s, cx| {
                             if !left && !right && (next.0 || next.1) {
                                 // Keep the active tab in view as the strip narrows.
-                                s.tab_scroll.scroll_to_item(s.layout.active);
+                                s.reveal_tab(s.layout.active);
                             }
                             s.tab_arrows = next;
                             cx.notify();
@@ -399,7 +503,8 @@ impl Workspace {
                 )
             });
         h_flex()
-            .h(px(39.))
+            .h(STRIP_HEIGHT)
+            .w_full()
             .pt(px(5.))
             .px(px(6.))
             .gap(px(4.))
@@ -449,7 +554,7 @@ impl Workspace {
 mod tests {
     use super::Rc;
     use crate::ui_tests::Fixture;
-    use gpui_kit::{AppContext, TestAppContext, px, size};
+    use gpui_kit::{AppContext, TestAppContext, px, size, test::TestWindowExt};
 
     #[gpui_kit::test]
     fn cursor_steps_across_same_named_tabs_reuse_all_caption_widths(cx: &mut TestAppContext) {
@@ -457,6 +562,7 @@ mod tests {
         cx.simulate_window_resize(app.window.into(), size(px(800.), px(600.)));
         cx.update_window(app.window.into(), |_, w, cx| {
             app.view.update(cx, |s, cx| {
+                s.layout.locale = "en-US".into();
                 for _ in 1..32 {
                     s.new_tab(w, cx);
                 }
@@ -490,11 +596,88 @@ mod tests {
         assert!(after.1 > before.1);
         assert_eq!(after.2, before.2);
         eprintln!(
-            "32 cursor steps: strip {}, status {}, captions measured {}",
+            "32 cursor steps with forced refresh: strip {}, status {}, captions measured {}",
             after.0 - before.0,
             after.1 - before.1,
             after.2 - before.2
         );
+        // Kit's render_frame explicitly calls Window::refresh, which
+        // disables GPUI subtree reuse. Also exercise ordinary draws.
+        for _ in 0..32 {
+            cx.simulate_keystrokes(app.window.into(), "left");
+            cx.update_window(app.window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                .unwrap();
+        }
+        let normal = counts(cx);
+        eprintln!(
+            "32 cursor steps with ordinary draws: strip {}, status {}, captions measured {}",
+            normal.0 - after.0,
+            normal.1 - after.1,
+            normal.2 - after.2
+        );
+        assert_eq!(normal.2, after.2);
+        assert!(normal.1 - after.1 >= 32);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.tabs[0].editor.read(cx).cursor(), 0);
+            assert!(
+                w.find("status-position")
+                    .label()
+                    .unwrap()
+                    .contains("Ln 1, Col 1")
+            );
+            if !w.is_a11y_active() {
+                assert!(normal.0 - after.0 < 8, "strip rebuilt on cursor motion");
+            }
+            w.click("next", cx);
+        })
+        .unwrap();
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                assert!(s.tab_scroll.offset().x < px(0.));
+                s.activate(0, w, cx);
+            });
+        })
+        .unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        cx.update(|cx| assert_eq!(app.view.read(cx).tab_scroll.offset().x, px(0.)));
+    }
+
+    #[gpui_kit::test]
+    fn cached_strip_updates_badges_and_locale_on_the_next_draw(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "abcd");
+        let id = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.layout.locale = "en-US".into();
+                    for _ in 1..8 {
+                        s.new_tab(w, cx);
+                    }
+                    s.activate(0, w, cx);
+                    s.tabs[0].id
+                })
+            })
+            .unwrap();
+        app.render(cx);
+        for change in 0..3 {
+            cx.simulate_keystrokes(app.window.into(), "right");
+            cx.update_window(app.window.into(), |_, w, cx| {
+                w.draw(cx).clear(cx);
+                app.view.update(cx, |s, _| match change {
+                    0 => s.tabs[0].tools.pinned = true,
+                    1 => s.tabs[0].dirty = false,
+                    _ => s.layout.locale = "zh-CN".into(),
+                });
+                w.draw(cx).clear(cx);
+                let tab = w.find(("tab", id));
+                let label = tab.label().unwrap();
+                assert!(label.contains(if change == 2 { "已固定" } else { "Pinned" }));
+                assert_eq!(label.contains("Modified"), change == 0);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

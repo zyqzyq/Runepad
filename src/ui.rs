@@ -303,7 +303,7 @@ impl Workspace {
         self.title_menu = None;
         self.focus_mode = !self.focus_mode;
         if !self.focus_mode {
-            self.tab_scroll.scroll_to_item(self.layout.active);
+            self.reveal_tab(self.layout.active);
         }
         if !self.tabs[self.layout.active]
             .search
@@ -629,7 +629,7 @@ impl Workspace {
             let moved = self.tabs.remove(from);
             self.tabs.insert(to, moved);
             self.layout.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(to);
-            self.tab_scroll.scroll_to_item(to);
+            self.reveal_tab(to);
             self.schedule(cx);
             cx.notify();
         }
@@ -983,10 +983,10 @@ impl Render for Workspace {
                 .iter()
                 .position(|t| t.header_focus.contains_focused(w, cx))
         {
-            self.tab_scroll.scroll_to_item(i);
+            self.reveal_tab(i);
         } else if resized {
             // Widening the strip can also widen earlier truncated tabs.
-            self.tab_scroll.scroll_to_item(self.layout.active);
+            self.reveal_tab(self.layout.active);
         }
         self.tab_keyboard_focus = keyboard_focus;
         self.tab_area_width = width;
@@ -1022,9 +1022,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .when(!self.focus_mode, |el| {
-                el.child(self.tabs(viewport.width, p, w, cx))
-            })
+            .when(!self.focus_mode, |el| el.child(self.tabs(w, cx)))
             .when_some(tab.search.as_ref().filter(|p| p.visible()), |el, panel| {
                 el.child(self.search_bar(panel, width, cx))
             })

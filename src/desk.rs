@@ -417,7 +417,7 @@ impl Workspace {
         let at = self.tabs.iter().take_while(|t| t.tools.pinned).count();
         self.tabs.insert(at, tab);
         self.layout.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(at);
-        self.tab_scroll.scroll_to_item(self.layout.active);
+        self.reveal_tab(self.layout.active);
         self.schedule(cx);
         cx.notify();
     }

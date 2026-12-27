@@ -6,16 +6,20 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-fn document(cx: &mut TestAppContext) -> Fixture {
-    let filler = format!("{}\n", "plain text ".repeat(8)).repeat(380);
+fn markdown(cx: &mut TestAppContext, text: String) -> Fixture {
     Fixture::with_tab(
         cx,
         Document {
             path: Some("notes.md".into()),
             ..Default::default()
         },
-        Some(format!("> 中文\n> second\n\n{filler}\n- ")),
+        Some(text),
     )
+}
+
+fn document(cx: &mut TestAppContext) -> Fixture {
+    let filler = format!("{}\n", "plain text ".repeat(8)).repeat(380);
+    markdown(cx, format!("> 中文\n> second\n\n{filler}\n- "))
 }
 
 fn select(app: &Fixture, cx: &mut TestAppContext, range: Range<usize>) {
@@ -37,6 +41,45 @@ fn job(app: &Fixture, cx: &mut TestAppContext) -> Weak<OnceLock<Option<context::
             .unwrap();
         Arc::downgrade(&job.result)
     })
+}
+
+#[gpui_kit::test]
+fn markdown_cold_nested_numbering_and_immediate_backspace_undo(cx: &mut TestAppContext) {
+    let prose = format!("{}\n", "前言".repeat(16)).repeat(180);
+    let start = format!("{prose}\n1. 上层\n   1. 中文");
+    let tail = format!("\n2. 下项\n\n{prose}");
+    let initial = format!("{start}\n   2. 再\n   3. 尾{tail}");
+    let app = markdown(cx, initial.clone());
+    select(&app, cx, start.len()..start.len());
+    assert!(job(&app, cx).upgrade().unwrap().get().is_none());
+    app.key(cx, "enter");
+    let inserted = format!("{start}\n   2. \n   3. 再\n   4. 尾{tail}");
+    assert_eq!(app.text(cx), inserted);
+    assert!(job(&app, cx).upgrade().unwrap().get().is_none());
+    app.key(cx, "backspace");
+    assert_eq!(
+        app.text(cx),
+        format!("{start}\n      \n   3. 再\n   4. 尾{tail}")
+    );
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), inserted);
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), initial);
+    assert_eq!(app.selections(cx), vec![start.len()..start.len()]);
+}
+
+#[gpui_kit::test]
+fn markdown_cold_enter_respects_a_distant_open_fence(cx: &mut TestAppContext) {
+    let body = format!("{}\n", "code ".repeat(20)).repeat(350);
+    let start = format!("~~~\n{body}\n- literal");
+    let initial = format!("{start}\n~~~");
+    let app = markdown(cx, initial.clone());
+    select(&app, cx, start.len()..start.len());
+    assert!(job(&app, cx).upgrade().unwrap().get().is_none());
+    app.key(cx, "enter");
+    assert_eq!(app.text(cx), format!("{start}\n\n~~~"));
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), initial);
 }
 
 #[gpui_kit::test]

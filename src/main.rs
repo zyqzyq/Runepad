@@ -279,6 +279,7 @@ struct Workspace {
     history: local_history::History,
     file_action: bool,
     file_epoch: u64,
+    building_tabs: Option<async_channel::Receiver<()>>,
     watch: watch::Monitor,
     _bounds: Subscription,
     _visibility: Subscription,
@@ -388,6 +389,7 @@ impl Workspace {
             history: Default::default(),
             file_action: false,
             file_epoch: 0,
+            building_tabs: None,
             tab_scroll: ScrollHandle::new(),
             tab_captions: Default::default(),
             tab_area_width: Pixels::ZERO,
@@ -423,6 +425,19 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        let tab = self.build_tab(doc, text, dirty, restored, w, cx);
+        self.install_tab(tab, w, cx);
+    }
+
+    fn build_tab(
+        &mut self,
+        doc: Document,
+        text: String,
+        dirty: bool,
+        restored: Option<(usize, (u32, u32))>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Tab {
         self.next_id += 1;
         let id = self.next_id;
         let pos = restored.map_or((0, 0), |(_, p)| p);
@@ -488,6 +503,7 @@ impl Workspace {
                 tab.dirty = true;
                 tab.revision += 1;
                 tab.commands.cancel_occurrences();
+                tab.commands.cancel_comments();
                 tab.commands.clear_markdown();
                 let editor = tab.editor.read(cx);
                 let lang = tab
@@ -563,7 +579,7 @@ impl Workspace {
             }
         });
         let baseline = (!dirty).then(|| editor.read(cx).text().clone());
-        self.tabs.push(Tab {
+        Tab {
             tools,
             changes: Default::default(),
             transform_request: 0,
@@ -585,12 +601,17 @@ impl Workspace {
             counter: Default::default(),
             _events: [change, observe, edits],
             count: None,
-        });
+        }
+    }
+
+    fn install_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Cx) {
+        let id = tab.id;
+        self.tabs.push(tab);
         self.count_words(id, w, cx);
     }
 
     fn count_words(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+        let Some(tab) = self.tabs.iter_mut().rev().find(|t| t.id == id) else {
             return;
         };
         let rev = tab.revision;
@@ -673,6 +694,7 @@ impl Workspace {
             && let Some(tab) = self.tabs.get_mut(self.layout.active)
         {
             tab.commands.cancel_occurrences();
+            tab.commands.cancel_comments();
             tab.commands.clear_markdown();
             if let Some(search) = &mut tab.search {
                 search.deactivate(cx);
@@ -681,7 +703,7 @@ impl Workspace {
         self.title_menu = None;
         self.layout.active = index;
         let tab = &self.tabs[index];
-        self.tab_scroll.scroll_to_item(index);
+        self.reveal_tab(index);
         self.prewrap_active(w, cx);
         if let Some(nav) = &mut self.navigator {
             nav.activated_in_background(&self.tabs, w, cx);

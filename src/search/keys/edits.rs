@@ -10,6 +10,14 @@ pub(super) struct Changes {
     edits: Vec<(Range<usize>, String, usize)>,
 }
 
+// Ready for one Kit transaction. Assemble distant, unequal edits against
+// the same immutable revision that supplied their original byte offsets.
+pub(super) enum Prepared {
+    Empty,
+    Multiple(Selections, String),
+    Single(Range<usize>, String),
+}
+
 impl Changes {
     pub(super) fn map(&self, at: usize) -> usize {
         let n = self.edits.partition_point(|(r, _, _)| r.start <= at);
@@ -48,11 +56,22 @@ impl Changes {
         w: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        self.prepare(s.text(), || false).apply(s, selections, w, cx);
+    }
+
+    pub(super) fn prepare(mut self, text: &Rope, stopped: impl Fn() -> bool) -> Prepared {
+        if stopped() {
+            return Prepared::Empty;
+        }
+        if self.edits.len() == 1
+            && let Some((span, value, _)) = self.edits.pop()
+        {
+            return Prepared::Single(span, value);
+        }
         let (Some(first), Some(last)) = (self.edits.first(), self.edits.last()) else {
-            return;
+            return Prepared::Empty;
         };
-        if self.edits.len() > 1
-            && self.edits.len() <= engine::MAX_SELECTIONS
+        if self.edits.len() <= engine::MAX_SELECTIONS
             && self
                 .edits
                 .windows(2)
@@ -61,32 +80,53 @@ impl Changes {
         {
             // The public multi-cursor API applies identical edits atomically.
             // In particular, do not replace the text between distant carets.
-            s.set_selections(
+            return Prepared::Multiple(
                 self.edits
                     .iter()
                     .map(|(r, _, _)| (r.clone(), false))
                     .collect(),
-                cx,
+                first.1.clone(),
             );
-            s.replace(first.1.clone(), w, cx);
-        } else {
-            // Kit's public API accepts one explicit span. Do not temporarily
-            // select it: Undo would restore the entire line instead of the
-            // original selection. Reassert the caret first to end any
-            // ongoing typing transaction, even for a one-character line.
-            let span = first.0.start..last.0.end;
-            let mut value = String::with_capacity(last.2 - span.start);
-            let mut cursor = span.start;
-            for (range, part, _) in self.edits {
-                value.push_str(&s.text().slice(cursor..range.start).to_string());
-                value.push_str(&part);
-                cursor = range.end;
+        }
+        let span = first.0.start..last.0.end;
+        let mut value = String::with_capacity(last.2 - span.start);
+        let mut cursor = span.start;
+        for (range, part, _) in self.edits {
+            for chunk in text.slice(cursor..range.start).chunks() {
+                if stopped() {
+                    return Prepared::Empty;
+                }
+                value.push_str(chunk);
             }
-            if span.is_empty() {
+            value.push_str(&part);
+            cursor = range.end;
+        }
+        Prepared::Single(span, value)
+    }
+}
+
+impl Prepared {
+    pub(super) fn apply(
+        self,
+        s: &mut EditorState,
+        selections: Selections,
+        w: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        match self {
+            Self::Empty => return,
+            Self::Multiple(ranges, value) => {
+                s.set_selections(ranges, cx);
+                s.replace(value, w, cx);
+            }
+            Self::Single(span, value) if span.is_empty() => {
                 // Use a silent atomic insertion to avoid pair completion.
                 s.set_selected_range(span, cx);
                 s.replace(value, w, cx);
-            } else {
+            }
+            Self::Single(span, value) => {
+                // Do not temporarily select the span: Undo would restore
+                // entire lines. Reassert the caret to end any typing transaction.
                 let range = s.text().offset_to_offset_utf16(span.start)
                     ..s.text().offset_to_offset_utf16(span.end);
                 s.set_selected_range_with_direction(

@@ -2,7 +2,10 @@
 //! paste handler. Only claim a keystroke when the parser confirms its context.
 use super::*;
 use component::highlighter::{LanguageConfig, LanguageRegistry, SyntaxHighlighter};
-use std::sync::{Once, OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Once, OnceLock},
+};
 mod context;
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests;
@@ -101,7 +104,7 @@ impl Workspace {
             if owner.strong_count() == 0 {
                 return;
             }
-            let blocks = context::parse(&text, eof);
+            let blocks = context::parse(&text, eof, Duration::from_millis(50));
             if let Some(slot) = owner.upgrade() {
                 let _ = slot.set(blocks);
             }
@@ -132,19 +135,14 @@ impl Workspace {
             .commands
             .markdown_job(tab.revision, text.len(), eof)
             .and_then(|job| job.result.get());
-        // Never wait on a background job. For a cold keypress resolve the
-        // same grammar synchronously within the existing command budget.
-        let cold;
-        let blocks = match ready {
-            Some(Some(blocks)) => blocks,
-            Some(None) => return,
-            None => {
-                cold = context::parse(text, eof);
-                let Some(blocks) = &cold else { return };
-                blocks
-            }
+        // Never wait on a job or replay the key after it finishes. If we
+        // cannot establish the context in time, Kit handles the original key.
+        let levels = match ready {
+            Some(Some(blocks)) => blocks(text, pos, backspace),
+            Some(None) => None,
+            None => context::cold(text, pos, backspace),
         };
-        let Some(levels) = blocks(text, pos, backspace) else {
+        let Some(levels) = levels else {
             return;
         };
         let mut changes = edits::Changes::default();
@@ -226,7 +224,7 @@ fn plan(
     let point = text.offset_to_point(pos);
     let row = point.row;
     let start = pos - point.column;
-    let line = text.slice_line(row).to_string();
+    let line: Cow<'_, str> = text.slice_line(row).into();
     let continued = !current.quote && current.row < row;
     if point.column < current.end {
         return None;
@@ -292,7 +290,7 @@ fn plan(
         return Some(caret);
     }
     if current.quote && empty && row > 0 && line.get(current.start..)?.trim() == ">" {
-        let previous = text.slice_line(row - 1).to_string();
+        let previous: Cow<'_, str> = text.slice_line(row - 1).into();
         if previous
             .get(current.start..)
             .is_some_and(|s| s.trim_end() == ">")

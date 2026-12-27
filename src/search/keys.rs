@@ -291,6 +291,7 @@ pub(crate) struct Commands {
     structure: Option<Structure>,
     markdown: Option<Box<markdown::Cache>>,
     occurrences: Option<occurrences::Pending>,
+    comments: Option<comments::Pending>,
 }
 
 impl Commands {
@@ -308,6 +309,10 @@ impl Commands {
         self.occurrences = None;
     }
 
+    pub(crate) fn cancel_comments(&mut self) {
+        self.comments = None;
+    }
+
     pub(crate) fn observe(&mut self, revision: u64, editor: &EditorState) {
         if self.revision != revision {
             self.revision = revision;
@@ -315,9 +320,11 @@ impl Commands {
             self.history.clear();
             self.structure = None;
             self.cancel_occurrences();
+            self.cancel_comments();
         }
         if editor.is_composing() {
             self.cancel_occurrences();
+            self.cancel_comments();
             return;
         }
         let selections = editor.selections();
@@ -327,6 +334,13 @@ impl Commands {
             .is_some_and(|job| job.selections != selections)
         {
             self.cancel_occurrences();
+        }
+        if self
+            .comments
+            .as_ref()
+            .is_some_and(|job| job.selections != selections)
+        {
+            self.cancel_comments();
         }
         if self.history.get(self.at) == Some(&selections) {
             return;

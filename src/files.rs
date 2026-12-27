@@ -1,12 +1,13 @@
 use super::*;
 use crate::storage::SaveDestination;
+use component::WindowExt;
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::collections::VecDeque;
 
 mod close;
 mod opening;
 mod preflight;
-use opening::{CheckedOpen, Placement};
+use opening::{CheckedOpen, Placement, ReadyOpen};
 use preflight::{Rejection, Reservation};
 
 struct Loaded {
@@ -387,6 +388,11 @@ impl Workspace {
             .position(|t| t.doc.path.as_deref() == Some(path))
     }
 
+    fn file_ui_busy(&self, w: &mut Window, cx: &mut Cx) -> bool {
+        // Kit dialogs own their own input fields outside tabs_composing().
+        self.native_dialog || self.file_action || self.composing(cx) || w.has_active_dialog(cx)
+    }
+
     // A dialog, file operation or IME can intervene after the request.
     // Retain the request and revalidate it once the UI can accept it.
     pub(super) fn when_ui_ready(
@@ -400,9 +406,7 @@ impl Workspace {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                match weak.update(cx, |this, cx| {
-                    this.native_dialog || this.file_action || this.composing(cx)
-                }) {
+                match weak.update_in(cx, |this, w, cx| this.file_ui_busy(w, cx)) {
                     Ok(true) => continue,
                     Ok(false) => break,
                     Err(_) => return,
@@ -420,11 +424,22 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.accept_ready(batch.into_iter().map(ReadyOpen::new), opening, w, cx);
+    }
+
+    fn accept_ready(
+        &mut self,
+        batch: impl ExactSizeIterator<Item = ReadyOpen>,
+        opening: Option<watch::Opening>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let mut active = None;
         let mut recent = Vec::with_capacity(batch.len());
         let mut preview = None;
         let mut skipped = 0;
-        for CheckedOpen { entry, placement } in batch {
+        for ReadyOpen { checked, tab } in batch {
+            let CheckedOpen { entry, placement } = checked;
             let Opened { path, result } = entry;
             if matches!(placement, Placement::Internal) {
                 self.warn(
@@ -470,7 +485,11 @@ impl Workspace {
                     });
                     let index = self.tabs.len();
                     active = Some(index);
-                    self.append(t.doc, t.text, false, None, w, cx);
+                    if let Some(tab) = tab {
+                        self.install_tab(*tab, w, cx);
+                    } else {
+                        self.append(t.doc, t.text, false, None, w, cx);
+                    }
                     if recheck {
                         self.read_again(index, false, None, w, cx);
                     }
@@ -691,7 +710,7 @@ impl Workspace {
         if renamed {
             // A longer name (or a newly required parent hint on another
             // tab) can push the active tab's close button out of view.
-            self.tab_scroll.scroll_to_item(self.layout.active);
+            self.reveal_tab(self.layout.active);
             if let Some(nav) = &mut self.navigator {
                 nav.refresh(&self.tabs);
             }

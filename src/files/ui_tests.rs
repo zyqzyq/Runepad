@@ -361,17 +361,25 @@ fn activating_during_a_probe_loads_the_clean_body_once(cx: &mut TestAppContext) 
     });
 }
 
-#[gpui_kit::test]
-fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let paths: Vec<_> = (0..32)
+fn batch_files(dir: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+    (0..count)
         .map(|n| {
-            let p = dir.path().join(format!("note-{n}.txt"));
+            let p = dir.join(format!("note-{n}.txt"));
             fs::write(&p, format!("document {n}")).unwrap();
             p.canonicalize().unwrap()
         })
-        .collect();
+        .collect()
+}
+
+#[gpui_kit::test]
+fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 32);
     let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    let (id, scratch) = cx.update(|cx| {
+        let s = app.view.read(cx);
+        (s.next_id, s.next_scratch)
+    });
     let mut request = paths.clone();
     request.extend([
         paths[12].clone(),
@@ -386,6 +394,17 @@ fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.update(|cx| {
         let s = app.view.read(cx);
+        assert!((1..=8).contains(&(s.next_id - id)));
+        assert_eq!(s.next_scratch, scratch);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].id, id);
+        assert!(s.layout.recent.is_empty());
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
         assert_eq!(s.layout.active, 12);
         assert_eq!(s.tabs.len(), 32);
         assert!(
@@ -397,6 +416,236 @@ fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppCont
         let expected =
             [12, 30, 31, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18].map(|i| paths[i].clone());
         assert_eq!(s.layout.recent, expected);
+    });
+}
+
+#[gpui_kit::test]
+fn staged_open_yields_after_one_large_file_even_on_retry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 2);
+    fs::write(&paths[0], "0123456789abcde\n".repeat(crate::LARGE / 16)).unwrap();
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths, w, cx));
+    })
+    .unwrap();
+    for attempt in 0..=2 {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.view.update(cx, |s, _| {
+                assert_eq!(s.tabs.len(), 1);
+                assert_eq!(s.next_id, 2 + attempt);
+                if attempt != 2 {
+                    s.layout.wrap = !s.layout.wrap;
+                }
+            });
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(101));
+    }
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.tabs[0].editor.read(cx).text().len(), crate::LARGE);
+        assert_eq!(s.layout.active, 1);
+    });
+}
+
+#[gpui_kit::test]
+fn staged_open_serializes_concurrent_batches_before_building_editors(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 36);
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    let first = cx.update(|cx| app.view.read(cx).next_id);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            for batch in paths.chunks(12) {
+                s.open(batch.to_vec(), w, cx);
+            }
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        assert!((1..=8).contains(&(s.next_id - first)));
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), paths.len());
+        assert_eq!(s.next_id - first, paths.len());
+        assert!(paths.iter().all(|p| s.open_tab(p).is_some()));
+    });
+}
+
+#[gpui_kit::test]
+fn opening_in_turns_keeps_input_and_watch_events_until_commit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 12);
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.input(cx, "typed between turns");
+    assert_eq!(app.text(cx), "typed between turns");
+    fs::write(&paths[0], "newer").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.tabs.len(), 1);
+            s.simulate_watch_write(&paths[0], w, cx);
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 13);
+        assert_eq!(s.layout.active, 12);
+        assert!(s.tabs[0].dirty);
+        assert_eq!(
+            s.tabs[0].editor.read(cx).text().to_string(),
+            "typed between turns"
+        );
+        assert_eq!(s.tabs[1].editor.read(cx).text().to_string(), "newer");
+    });
+    assert_eq!(app.text(cx), "document 11");
+}
+
+#[gpui_kit::test]
+fn staged_open_reuses_a_file_opened_and_edited_between_turns(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 12);
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open(vec![paths[0].clone()], w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "mine ");
+    let first = cx.update(|cx| app.view.read(cx).tabs[0].id);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 12);
+        assert_eq!(s.layout.active, 11);
+        let tab = &s.tabs[0];
+        assert_eq!(tab.id, first);
+        assert!(tab.dirty);
+        assert_eq!(tab.editor.read(cx).text().to_string(), "mine document 0");
+    });
+}
+
+#[gpui_kit::test]
+fn staged_open_waits_for_a_name_dialog_before_activating(cx: &mut TestAppContext) {
+    use crate::tree_actions::Operation;
+    use gpui_kit::component::WindowExt;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 12);
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.name_dialog(Operation::NewFile, dir.path().to_owned(), "New File", w, cx);
+        });
+    })
+    .unwrap();
+    app.render(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(w.has_active_dialog(cx));
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.layout.recent.is_empty());
+        w.close_dialog(cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "document 11");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 13);
+        assert_eq!(s.tabs[0].editor.read(cx).text().to_string(), "draft");
+    });
+}
+
+#[gpui_kit::test]
+fn staged_open_waits_for_ime_and_remembers_a_save_alias_across_retry(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 12);
+    let alias = dir.path().join("saving.txt");
+    fs::hard_link(&paths[0], &alias).unwrap();
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.tabs.len(), 1);
+            s.pending_save = Some(alias);
+            s.tabs[0].editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    fs::write(&paths[1], "changed during retry").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.composing(cx));
+            assert_eq!(s.tabs.len(), 1);
+            assert!(s.layout.recent.is_empty());
+            s.pending_save = None;
+            s.tabs[0]
+                .editor
+                .update(cx, |e, cx| e.replace_text_in_range(None, "中", w, cx));
+        });
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 12);
+        assert_eq!(s.tabs[0].editor.read(cx).text().to_string(), "中");
+        assert!(s.open_tab(&paths[0]).is_none());
+        assert!(!s.layout.recent.contains(&paths[0]));
+        assert_eq!(
+            s.tabs[1].editor.read(cx).text().to_string(),
+            "changed during retry"
+        );
     });
 }
 
