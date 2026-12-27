@@ -591,7 +591,7 @@ impl Workspace {
         // bytes, even if a paused log has since been replaced on disk.
         let selected = b.selection.extract(page);
         if open {
-            let selected = storage::normalize_lines(selected);
+            let selected = pages::draft_text(selected);
             self.append(Document::default(), selected, true, None, w, cx);
             self.activate(self.tabs.len() - 1, w, cx);
         } else {

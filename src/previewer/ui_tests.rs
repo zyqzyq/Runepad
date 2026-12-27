@@ -1120,7 +1120,7 @@ fn file_find_normalizes_carriage_returns_in_new_drafts(cx: &mut TestAppContext) 
 fn selected_log_rows_use_lf_in_drafts_without_changing_the_page(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "draft");
     let path = app._home.path().join("tail.log");
-    let original = "start\rprogress\r\nother\n";
+    let original = "start\rprogress\r\r\nskip\nother\r";
     fs::write(&path, original).unwrap();
     cx.update_window(app.window.into(), |_, w, cx| {
         app.view
@@ -1129,8 +1129,19 @@ fn selected_log_rows_use_lf_in_drafts_without_changing_the_page(cx: &mut TestApp
     .unwrap();
     cx.run_until_parked();
     app.render(cx);
+    for row in [0usize, 2] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.click(("page-line", row), cx)
+        })
+        .unwrap();
+        app.render(cx);
+    }
     cx.update_window(app.window.into(), |_, w, cx| {
-        w.click(("page-line", 0usize), cx)
+        w.click("copy-page-selection", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "start\rprogress\r\nother\r"
+        );
     })
     .unwrap();
     app.render(cx);
@@ -1139,7 +1150,7 @@ fn selected_log_rows_use_lf_in_drafts_without_changing_the_page(cx: &mut TestApp
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(app.text(cx), "start\nprogress");
+    assert_eq!(app.text(cx), "start\nprogress\n\nother\n");
     browser(cx, &app, |b| {
         assert!(b.paused);
         assert_eq!(b.page.as_ref().unwrap().text, original);
@@ -1219,4 +1230,292 @@ fn file_find_only_copies_a_prepared_snapshot_on_click(cx: &mut TestAppContext) {
     cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-copy", cx))
         .unwrap();
     cx.update(|cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "step2"));
+}
+
+#[gpui_kit::test]
+fn confirmed_reload_checks_visible_disk_bytes_before_the_watcher_fires(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("dirty.txt");
+    fs::write(&path, "first").unwrap();
+    let doc = crate::storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, Some("draft".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.show_preview(Kind::Disk, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fs::write(&path, "unseen").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.compared_fingerprint(s.tabs[0].id).is_some());
+            s.read_again(0, true, None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "draft");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty);
+        assert!(s.stale_disk_comparison(s.tabs[0].id));
+    });
+}
+
+#[gpui_kit::test]
+fn editing_during_legacy_reload_allows_comparing_a_later_version(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy.txt");
+    fs::write(&path, "first").unwrap();
+    let mut doc = crate::storage::read(&path).unwrap().0;
+    doc.fingerprint = None;
+    let app = Fixture::with_tab(cx, doc, Some("draft".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.read_again(0, true, None, w, cx);
+            s.tabs[0].editor.update(cx, |e, cx| e.insert("new ", w, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "new draft");
+    fs::write(&path, "second").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.read_again(0, false, None, w, cx);
+            s.show_preview(Kind::Disk, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.tabs[0].doc.fingerprint.is_none());
+            assert!(s.compared_fingerprint(s.tabs[0].id).is_some());
+            s.read_again(0, true, None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "second");
+}
+
+#[gpui_kit::test]
+fn disk_checks_invalidate_legacy_comparisons_without_trusting_the_draft(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("old.txt");
+    fs::write(&path, "second").unwrap();
+    let mut doc = crate::storage::read(&path).unwrap().0;
+    doc.fingerprint = None;
+    let app = Fixture::with_tab(cx, doc, Some("second".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.show_preview(Kind::Disk, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].doc.fingerprint.is_none());
+        assert!(matches!(&s.previewer.content, Some(Content::Diff(d)) if d.model.hunks.is_empty()));
+        assert!(!s.stale_disk_comparison(s.tabs[0].id));
+    });
+    fs::write(&path, "third").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    assert_eq!(app.text(cx), "second");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.stale_disk_comparison(s.tabs[0].id));
+            // A notification between dispatch and completion is significant too.
+            s.show_preview(Kind::Disk, w, cx);
+            s.read_again(0, false, None, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert!(s.stale_disk_comparison(s.tabs[0].id));
+            s.show_preview(Kind::Disk, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.stale_disk_comparison(s.tabs[0].id));
+        assert!(
+            matches!(&s.previewer.content, Some(Content::Diff(d)) if !d.model.hunks.is_empty())
+        );
+        assert!(s.tabs[0].dirty);
+        assert!(s.tabs[0].doc.fingerprint.is_none());
+    });
+    assert_eq!(app.text(cx), "second");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+
+    // A failed explicit read invalidates the comparison even without a
+    // notification. Restoring the file must allow a fresh comparison.
+    let parked = tmp.path().join("parked.txt");
+    fs::rename(&path, &parked).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, true, None, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.stale_disk_comparison(s.tabs[0].id));
+    });
+    fs::rename(parked, &path).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.show_preview(Kind::Disk, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.compared_fingerprint(s.tabs[0].id).is_some());
+    });
+
+    // A confirmed reload must not discard this draft for unseen bytes,
+    // even if the watcher is late or fires during the read.
+    for notify in [false, true] {
+        fs::write(&path, "fourth").unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.read_again(0, true, None, w, cx);
+                if notify {
+                    s.read_again(0, false, None, w, cx);
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "second");
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert!(s.tabs[0].dirty);
+            assert!(s.tabs[0].doc.fingerprint.is_none());
+            assert!(s.stale_disk_comparison(s.tabs[0].id));
+        });
+    }
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.show_preview(Kind::Disk, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.read_again(0, true, None, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "fourth");
+    cx.update(|cx| assert!(!app.view.read(cx).tabs[0].dirty));
+}
+
+#[gpui_kit::test]
+fn file_find_drafts_preserve_bare_cr_before_row_separators_and_at_eof(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("mixed.log");
+    let raw = "hit1\r\r\nskip\nhit2\r\r\r\nhit3\r\nhit4\r";
+    fs::write(&path, raw).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), false, w, cx);
+            s.show_file_find(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "hit");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("file-find-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "hit1\r\nhit2\r\r\nhit3\nhit4\r"
+        );
+    })
+    .unwrap();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-new", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "hit1\n\nhit2\n\n\nhit3\nhit4\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), raw);
+}
+
+#[gpui_kit::test]
+fn sidebar_and_resize_keep_the_composing_preview_visible(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("log.txt");
+    fs::write(&path, "original").unwrap();
+    let layout = crate::Layout {
+        root: Some(root),
+        collapsed: false,
+        ..Default::default()
+    };
+    let app = Fixture::restore(cx, layout, crate::storage::read(&path).unwrap().0, None);
+    cx.simulate_window_resize(app.window.into(), size(px(1600.), px(600.)));
+    let field = cx
+        .update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.open_read_only(path, true, w, cx);
+                s.show_file_find(w, cx);
+                let Some(Content::Browser(b)) = &s.previewer.content else {
+                    unreachable!()
+                };
+                b.find.as_ref().unwrap().input.clone()
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(w.try_find("preview-pane").is_some());
+        app.view.update(cx, |s, cx| s.show_sidebar(cx));
+        field.update(cx, |q, cx| {
+            q.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx)
+        });
+    })
+    .unwrap();
+    cx.simulate_window_resize(app.window.into(), size(px(800.), px(600.)));
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, _| {
+        assert!(w.try_find("preview-pane").is_some());
+    })
+    .unwrap();
+    app.shortcut(cx, "b");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.composing(cx));
+        assert!(w.try_find("preview-pane").is_some());
+        assert_eq!(field.read(cx).value().as_ref(), "wen");
+        assert!(field.focus_handle(cx).is_focused(w));
+        field.update(cx, |q, cx| q.replace_text_in_range(None, "文", w, cx));
+    })
+    .unwrap();
+    app.render(cx);
+    app.shortcut(cx, "b");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert!(!app.view.read(cx).composing(cx));
+        assert_eq!(field.read(cx).value().as_ref(), "文");
+        assert!(w.try_find("preview-pane").is_none());
+    })
+    .unwrap();
 }

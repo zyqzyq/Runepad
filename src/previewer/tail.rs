@@ -1,6 +1,7 @@
 //! A filter belongs to the live, bounded tail, independently of whole-file find.
 //! Absolute offsets keep highlights stable as the start of the tail advances.
 use super::{pages::Page, *};
+use crate::explore::keyword_terms as terms;
 use regex::{Regex, RegexBuilder};
 use std::{collections::BTreeSet, ops::Range};
 
@@ -13,10 +14,6 @@ pub(super) struct Rule {
     exclude: String,
     sensitive: bool,
     context: bool,
-}
-
-fn terms(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split('|').map(str::trim).filter(|s| !s.is_empty())
 }
 
 const MAX_RULE_BYTES: usize = 512;
@@ -244,8 +241,8 @@ impl Index {
             // Reconstruct at most one line from the two bounded snapshots.
             let suffix = &self.page.text[(end - self.page.start) as usize..];
             let mut line = old.page.text[old.page.rows[last].start..].to_owned();
-            line.push_str(suffix.split('\n').next().unwrap_or_default());
-            let line = line.trim_end_matches('\r');
+            line.push_str(suffix.split_inclusive('\n').next().unwrap_or_default());
+            let line = pages::line_body(&line);
             self.matcher
                 .include
                 .as_ref()

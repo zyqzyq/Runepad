@@ -312,14 +312,11 @@ pub(super) fn extract(
             }
             position += n as u64;
             if output.last() == Some(&b'\n') {
-                output.pop();
                 break;
             }
         }
-        if output.last() == Some(&b'\r') {
-            output.pop();
-        }
-        let line = pages::decode(&output[index..], false).map_err(|e| e.to_string())?;
+        let raw = pages::decode(&output[index..], false).map_err(|e| e.to_string())?;
+        let line = pages::line_body(raw);
         for hit in group {
             let a = hit.bytes.start.checked_sub(start).ok_or(CHANGED)? as usize;
             let b = hit.bytes.end.checked_sub(start).ok_or(CHANGED)? as usize;
@@ -328,7 +325,9 @@ pub(super) fn extract(
                 return Err(CHANGED.into());
             }
         }
-        if start == 0 && line.starts_with('\u{feff}') {
+        let bom = start == 0 && line.starts_with('\u{feff}');
+        output.truncate(index + line.len());
+        if bom {
             output.drain(..3);
         }
         if output.len() > MAX_EXTRACT {
@@ -501,21 +500,33 @@ mod tests {
     }
 
     #[test]
-    fn oversized_line_returns_no_partial_extraction_even_on_the_first_batch() {
+    fn first_batch_counts_a_final_bare_cr_but_excludes_the_crlf_terminator() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oversize.log");
         let mut file = File::create(&path).unwrap();
-        file.write_all(&vec![b'x'; MAX_HITS + 1]).unwrap();
-        let block = vec![b'-'; BLOCK as usize];
+        let block = vec![b'x'; BLOCK as usize];
         for _ in 0..MAX_EXTRACT / block.len() {
             file.write_all(&block).unwrap();
         }
+        file.write_all(b"\r").unwrap();
         drop(file);
         let stamp = pages::current_stamp(&path).unwrap();
         let report = find(&path, "x", true).unwrap();
         assert!(report.next.is_some());
         let result = extract(&path, stamp, &report.hits, &AtomicBool::new(false));
         assert!(matches!(result, Err(e) if e == TOO_LONG));
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        let stamp = pages::current_stamp(&path).unwrap();
+        let hits = find(&path, "x", true).unwrap().hits;
+        let text = extract(&path, stamp, &hits, &AtomicBool::new(false)).unwrap();
+        assert_eq!(text.len(), MAX_EXTRACT);
+        assert!(text.ends_with('x'));
     }
 
     #[test]

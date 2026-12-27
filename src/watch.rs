@@ -46,6 +46,9 @@ pub(super) struct Monitor {
     // Repeated notifications for identical bytes are the same conflict.
     conflicts: HashMap<usize, Conflict>,
     unavailable: HashSet<usize>,
+    // Legacy drafts have no trusted baseline. A recheck can invalidate a
+    // comparison (including one in flight) without authorizing a save.
+    unverified_checks: HashMap<usize, u64>,
 }
 
 struct ReadFailure {
@@ -113,14 +116,24 @@ impl Monitor {
 
     // A conflict changes the observed disk bytes without moving the editor's
     // revision or the fingerprint used to authorize its next save.
-    pub(super) fn disk_matches(&self, tab: &Tab, fingerprint: &str) -> bool {
+    pub(super) fn disk_matches(&self, tab: &Tab, fingerprint: &str, checks: u64) -> bool {
         !self.unavailable.contains(&tab.id)
+            && self.unverified_checks(tab.id) == checks
             && self
                 .conflicts
                 .get(&tab.id)
                 .and_then(|c| c.fingerprint.as_deref())
                 .or(tab.doc.fingerprint.as_deref())
                 .is_none_or(|known| known == fingerprint)
+    }
+
+    pub(super) fn unverified_checks(&self, id: usize) -> u64 {
+        self.unverified_checks.get(&id).copied().unwrap_or_default()
+    }
+
+    fn invalidate_unverified(&mut self, id: usize) {
+        let checks = self.unverified_checks.entry(id).or_default();
+        *checks = checks.wrapping_add(1);
     }
 
     pub fn mark_unavailable(&mut self, id: usize) {
@@ -166,6 +179,7 @@ impl Monitor {
         self.reads.forget(id);
         self.conflicts.remove(&id);
         self.unavailable.remove(&id);
+        self.unverified_checks.remove(&id);
     }
 }
 
@@ -670,6 +684,7 @@ impl Workspace {
         let tab = &self.tabs[self.layout.active];
         let (id, path) = (tab.id, tab.doc.path.clone());
         let shown = self.watch.conflicts.get(&id).cloned();
+        let checks = self.watch.unverified_checks(id);
         let encoding = encoding.map(str::to_owned);
         let buttons = MessageButtons::YesNo;
         let discard = MessageDialogResult::Yes;
@@ -707,10 +722,24 @@ impl Workspace {
                 {
                     return;
                 }
+                if answer == discard && this.watch.unverified_checks(id) != checks {
+                    return this.warn_stale_reload(cx);
+                }
                 if answer == discard && this.watch.reload_is_current(id, shown.as_ref()) {
                     this.read_again(index, true, encoding.as_deref(), w, cx);
                 }
             },
+        );
+    }
+
+    fn warn_stale_reload(&mut self, cx: &mut Cx) {
+        self.warn(
+            self.tr(
+                "重载已停止，已保留当前草稿。请重新比较后再加载。",
+                "Reload stopped. Draft kept. Compare again before reloading.",
+            )
+            .into(),
+            cx,
         );
     }
 
@@ -796,6 +825,8 @@ impl Workspace {
         if !explicit && tab.dirty && tab.doc.fingerprint.is_none() {
             // v1 drafts have no byte-level comparison point. Neither a
             // watcher notification nor a rescan proves an external edit.
+            self.watch.invalidate_unverified(tab.id);
+            cx.notify();
             if tab.saving || self.watch.reading(tab.id) {
                 self.watch.reads.recheck(tab.id);
             } else if index == self.layout.active {
@@ -805,6 +836,11 @@ impl Workspace {
         }
         let (id, rev) = (tab.id, tab.revision);
         let request = self.watch.reads.begin(id, explicit, tab.saving)?;
+        // A comparison is evidence for this discard only, never a baseline
+        // for saving a legacy draft. Check the bytes even if a watch event
+        // has not arrived yet.
+        let legacy_checks = (explicit && tab.dirty && tab.doc.fingerprint.is_none())
+            .then(|| self.watch.unverified_checks(id));
         // A conflict can change again after confirmation but before I/O
         // completes. Only discard for the disk version that was confirmed.
         let confirmed = if explicit {
@@ -812,6 +848,7 @@ impl Workspace {
                 .conflicts
                 .get(&id)
                 .and_then(|c| c.fingerprint.clone())
+                .or_else(|| self.compared_fingerprint(id).filter(|_| tab.dirty))
         } else {
             None
         };
@@ -906,6 +943,10 @@ impl Workspace {
                     .tabs
                     .get(this.layout.active)
                     .is_some_and(|t| t.id == id);
+                // Only a discard in the active tab depends on other inputs
+                // in this view. A background placeholder has no local draft.
+                let interrupted =
+                    explicit && active && this.tabs[this.layout.active].dirty && this.composing(cx);
                 let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id && !t.saving) else {
                     return;
                 };
@@ -937,6 +978,11 @@ impl Workspace {
                         over_open_limit,
                         protect,
                     }) => {
+                        if legacy_checks.is_some() {
+                            // No trusted baseline exists for an automatic
+                            // recovery probe. A fresh comparison can retry.
+                            this.watch.invalidate_unverified(id);
+                        }
                         let name = tab.display_location();
                         if placeholder && !probe {
                             tab.doc.over_open_limit = over_open_limit;
@@ -982,12 +1028,21 @@ impl Workspace {
                         );
                     }
                 };
-                let was_unavailable = this.watch.unavailable.remove(&id);
                 let editor = tab.editor.read(cx);
                 let changed = tab.revision != rev
+                    || interrupted
                     || editor.is_composing()
                     || tab.search.as_ref().is_some_and(|p| p.composing(cx))
                     || (confirmed.is_some() && confirmed != doc.fingerprint);
+                if let Some(checks) = legacy_checks
+                    && (checks != this.watch.unverified_checks(id) || changed)
+                {
+                    // The interrupted read must not pin these bytes as a
+                    // conflict. Legacy drafts cannot refresh it automatically.
+                    this.watch.invalidate_unverified(id);
+                    return this.warn_stale_reload(cx);
+                }
+                let was_unavailable = this.watch.unavailable.remove(&id);
                 let emptied = body.is_empty() && editor.text().len() > 0;
                 let same_bytes = tab.doc.fingerprint == doc.fingerprint;
                 match decide(

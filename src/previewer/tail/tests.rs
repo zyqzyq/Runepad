@@ -175,3 +175,24 @@ fn filters_limit_term_count_skip_empty_terms_and_preserve_blank_lines() {
     selection.toggle(&page, None, 0, true);
     assert_eq!(selection.extract(&page), all.visible_text());
 }
+
+#[test]
+fn include_and_exclude_preserve_literal_tabs_at_both_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fields.log");
+    fs::write(&path, "AB\nA\tB\n").unwrap();
+    for term in ["\tB", "absent | A\t ", " \t ", " A\tB "] {
+        let rule = Rule {
+            include: term.to_owned(),
+            ..Default::default()
+        };
+        let matches = Index::build(tail(&path), &rule, None).unwrap();
+        assert_eq!(matches.visible_text(), "A\tB", "{term:?}");
+        let exclude = Rule {
+            exclude: term.to_owned(),
+            ..Default::default()
+        };
+        let matches = Index::build(tail(&path), &exclude, None).unwrap();
+        assert_eq!(matches.visible_text(), "AB", "{term:?}");
+    }
+}

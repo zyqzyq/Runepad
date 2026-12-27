@@ -28,7 +28,13 @@ struct Source {
     revision: u64,
     path: Option<PathBuf>,
     // Only a side read from disk depends on the file's current bytes.
-    disk_fingerprint: Option<String>,
+    disk: Option<DiskSnapshot>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiskSnapshot {
+    fingerprint: String,
+    unverified_checks: u64,
 }
 
 impl Source {
@@ -37,7 +43,7 @@ impl Source {
             id: tab.id,
             revision: tab.revision,
             path: tab.doc.path.clone(),
-            disk_fingerprint: None,
+            disk: None,
         }
     }
 
@@ -48,9 +54,10 @@ impl Source {
 
     fn current(&self, s: &Workspace) -> bool {
         self.find(&s.tabs).is_some_and(|tab| {
-            self.disk_fingerprint
-                .as_deref()
-                .is_none_or(|hash| s.watch.disk_matches(tab, hash))
+            self.disk.as_ref().is_none_or(|disk| {
+                s.watch
+                    .disk_matches(tab, &disk.fingerprint, disk.unverified_checks)
+            })
         })
     }
 }
@@ -217,13 +224,21 @@ impl Previewer {
 }
 
 impl Workspace {
-    pub(super) fn stale_disk_comparison(&self, id: usize) -> bool {
+    fn disk_source(&self, id: usize) -> Option<&Source> {
         let Some(Content::Diff(diff)) = &self.previewer.content else {
-            return false;
+            return None;
         };
-        diff.sources.iter().any(|source| {
-            source.id == id && source.disk_fingerprint.is_some() && !source.current(self)
-        })
+        diff.sources.iter().find(|s| s.id == id && s.disk.is_some())
+    }
+
+    pub(super) fn stale_disk_comparison(&self, id: usize) -> bool {
+        self.disk_source(id)
+            .is_some_and(|source| !source.current(self))
+    }
+
+    pub(super) fn compared_fingerprint(&self, id: usize) -> Option<String> {
+        let source = self.disk_source(id).filter(|s| s.current(self))?;
+        Some(source.disk.as_ref()?.fingerprint.clone())
     }
 
     pub(super) fn show_preview(&mut self, kind: Kind, w: &mut Window, cx: &mut Cx) {
@@ -373,6 +388,8 @@ impl Workspace {
             return;
         };
         let right = active.display_location();
+        let disk_id = other.as_ref().map_or(active.id, |source| source.id);
+        let unverified_checks = self.watch.unverified_checks(disk_id);
         let mut sources = vec![Source::new(active)];
         sources.extend(other);
         let after = active.editor.read(cx).text().clone();
@@ -409,7 +426,10 @@ impl Workspace {
                             // Disk is either the active tab's backing file or
                             // the second tab's deferred body in a tab comparison.
                             if let Some(source) = sources.last_mut() {
-                                source.disk_fingerprint = disk_fingerprint;
+                                source.disk = disk_fingerprint.map(|fingerprint| DiskSnapshot {
+                                    fingerprint,
+                                    unverified_checks,
+                                });
                             }
                             if let Some(&first) = model.hunks.first() {
                                 s.previewer

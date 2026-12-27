@@ -138,6 +138,24 @@ pub(super) fn decode(raw: &[u8], allow_partial: bool) -> io::Result<&str> {
     Ok(text)
 }
 
+// Read-only pages count physical lines at LF. Remove only the actual
+// terminator, keeping earlier CR bytes and any bare CR at end of file.
+pub(super) fn line_body(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+// The LF between extracted rows was inserted after removing the original
+// terminator. A CR immediately before it is part of the preceding row.
+pub(super) fn draft_text(joined: String) -> String {
+    if joined.contains('\r') {
+        joined.replace('\r', "\n")
+    } else {
+        joined
+    }
+}
+
 // Both sides of a page boundary round forward together. Keep CRLF on the
 // same page, and take the entire UTF-8 scalar that straddles the boundary.
 fn boundary(bytes: &[u8], mut index: usize) -> usize {
@@ -218,7 +236,7 @@ pub(super) fn read(
     let mut cursor = 0;
     for line in text.split_inclusive('\n') {
         let after = cursor + line.len();
-        let end = cursor + line.trim_end_matches(['\r', '\n']).len();
+        let end = cursor + line_body(line).len();
         // A single 100 MB line must not produce a 100 MB text layout.
         while end - cursor > ROW_BYTES {
             let next = text.floor_char_boundary(cursor + ROW_BYTES);

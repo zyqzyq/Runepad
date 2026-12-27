@@ -454,39 +454,45 @@ impl Workspace {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     f.message = Some(copied.into());
                 }
-                Some(Err(error)) => f.message = Some(error.clone()),
-                // Stopping a continuation or export may have cancelled
-                // preparation before the previous batch became available.
-                None if f.preparing.is_none() => self.prepare_file_copy(cx),
-                None => return,
+                // A failed or cancelled read can be retried for this same
+                // snapshot. The next explicit click copies the prepared text.
+                Some(Err(_)) | None if f.preparing.is_none() => {
+                    f.message = None;
+                    f.prepared = None;
+                    self.prepare_file_copy(cx);
+                }
+                _ => return,
             }
             cx.notify();
             return;
         }
-        let source = Source::new(&self.tabs[self.layout.active]);
+        // The export button disappears while busy. Anchor the request to
+        // the input that stays mounted, so a later focus change wins.
+        f.input.focus_handle(cx).focus(w, cx);
         let path = b.path.clone();
         let token = f.scan.clone();
         let scan = token.clone();
         let store = self.store.clone();
+        self.cancel_location_request();
+        let navigation = files::Navigation::capture(self, w, cx);
+        let Some(f) = self.previewer.file_find() else {
+            return;
+        };
         let work = cx.background_spawn(async move {
             if store.is_internal(&path) {
                 return Err(reserved.to_owned());
             }
-            search::extract(&path, stamp, &report.hits, &scan.cancel).map(storage::normalize_lines)
+            search::extract(&path, stamp, &report.hits, &scan.cancel).map(pages::draft_text)
         });
         f.message = None;
         f.export = Some(cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update_in(cx, |s, w, cx| {
-                let inactive = s.composing(cx)
+                let inactive = !navigation.current(s, w, cx)
                     || s.native_dialog
                     || w.has_active_dialog(cx)
                     || s.navigator.is_some()
-                    || s.explore.visible()
-                    || !s
-                        .tabs
-                        .get(s.layout.active)
-                        .is_some_and(|t| Source::new(t) == source);
+                    || s.explore.visible();
                 let stopped = s.tr("已停止提取", "Extraction stopped");
                 let Some(f) = s.previewer.file_find() else {
                     return;
@@ -609,7 +615,12 @@ impl Workspace {
             format!("{} {}%", self.tr("查找中", "Searching"), f.progress())
         } else if let Some(i) = f.selected {
             let suffix = if more { "+" } else { "" };
-            format!("{} / {count}{suffix}", i + 1)
+            let current = format!("{} / {count}{suffix}", i + 1);
+            if let Some(Err(error)) = &f.prepared {
+                format!("{current} · {error}")
+            } else {
+                current
+            }
         } else if report.is_some() {
             self.tr("未找到匹配项", "No matches").to_owned()
         } else {
@@ -661,6 +672,11 @@ impl Workspace {
                         "copy",
                         if f.preparing.is_some() {
                             self.tr("正在准备匹配行…", "Preparing matching lines…")
+                        } else if matches!(&f.prepared, Some(Err(_))) {
+                            self.tr(
+                                "重试准备匹配行，就绪后再点击复制",
+                                "Retry preparing matching lines, then click again to copy",
+                            )
                         } else if f.prepared.is_none() {
                             self.tr(
                                 "准备本批匹配行以供复制",
@@ -798,4 +814,167 @@ pub(super) fn marked(line: &str, span: Option<std::ops::Range<usize>>, p: Palett
             },
         )
     }))
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+use core::prelude::v1::test;
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn file_find_fixture(cx: &mut gpui_kit::TestAppContext) -> (crate::ui_tests::Fixture, PathBuf) {
+    use crate::ui_tests::Fixture;
+    use gpui_kit::AppContext;
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("batch.log");
+    std::fs::write(&path, "match\n").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), false, w, cx);
+            s.show_file_find(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "match");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    (app, path)
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui_kit::test]
+fn extracting_matches_respects_a_new_find_or_refocused_input(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::AppContext;
+    let (app, _) = file_find_fixture(cx);
+    for existing in [false, true] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.extract_file_matches(true, w, cx);
+                assert!(s.previewer.file_find().unwrap().export.is_some());
+                if existing {
+                    let query = s.tabs[0].search.as_ref().unwrap().query_input();
+                    query.focus_handle(cx).focus(w, cx);
+                } else {
+                    s.find(false, false, false, w, cx);
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+        let typed = if existing { "y" } else { "x" };
+        app.input(cx, typed);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.tabs.len(), 1);
+            let query = s.tabs[0].search.as_ref().unwrap().query_input();
+            assert!(query.focus_handle(cx).is_focused(w));
+            assert!(query.read(cx).value().contains(typed));
+        })
+        .unwrap();
+        assert_eq!(app.text(cx), "draft");
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui_kit::test]
+fn extraction_survives_the_busy_frame_that_hides_its_button(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{AppContext, test::TestWindowExt};
+    let (app, _) = file_find_fixture(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("file-find-new", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("file-find-new").is_none());
+        app.view.update(cx, |s, cx| {
+            let f = s.previewer.file_find().unwrap();
+            assert!(f.export.is_some());
+            assert!(f.input.focus_handle(cx).is_focused(w));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "match");
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui_kit::test]
+fn a_later_file_jump_supersedes_match_extraction(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::AppContext;
+    let (app, _) = file_find_fixture(cx);
+    let path = app._home.path().canonicalize().unwrap().join("next.txt");
+    std::fs::write(&path, "one\ntwo").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.extract_file_matches(true, w, cx);
+            assert!(s.previewer.file_find().unwrap().export.is_some());
+            s.open_quick_path(path, Some((2, 1)), w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "one\ntwo");
+    assert_eq!(app.selections(cx), vec![4..4]);
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 2));
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+#[gpui_kit::test]
+fn failed_copy_preparation_can_be_retried_without_writing_to_the_clipboard(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{AppContext, test::TestWindowExt};
+    use std::fs;
+    let (app, path) = file_find_fixture(cx);
+    let parked = path.with_extension("parked");
+    // Isolate the copy worker after scanning and jumping to the first hit.
+    let stamp = pages::current_stamp(&path).unwrap();
+    fs::rename(&path, &parked).unwrap();
+    cx.update(|cx| {
+        app.view.update(cx, |s, cx| {
+            let f = s.previewer.file_find().unwrap();
+            assert!(f.results.is_some());
+            f.prepared = None;
+            s.prepare_file_copy(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        app.view.update(cx, |s, _| {
+            assert!(matches!(
+                &s.previewer.file_find().unwrap().prepared,
+                Some(Err(_))
+            ));
+        })
+    });
+    let click = |cx: &mut gpui_kit::TestAppContext| {
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-copy", cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("unrelated".into())));
+    click(cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "unrelated"
+        )
+    });
+    fs::rename(&parked, &path).unwrap();
+    assert_eq!(pages::current_stamp(&path).unwrap(), stamp);
+    click(cx);
+    cx.update(|cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "unrelated"
+        );
+        app.view.update(cx, |s, _| {
+            let f = s.previewer.file_find().unwrap();
+            assert!(matches!(&f.prepared, Some(Ok(text)) if text == "match"));
+            assert!(f.message.is_none());
+        });
+    });
+    click(cx);
+    cx.update(|cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "match"));
 }
