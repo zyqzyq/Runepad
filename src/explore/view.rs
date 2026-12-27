@@ -1,6 +1,6 @@
 use super::*;
 use component::{
-    Disableable, Selectable, Sizable,
+    Disableable, FocusTrapElement, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
@@ -620,6 +620,9 @@ impl Workspace {
             .test_support()
             .role(Role::Dialog)
             .aria_label(title)
+            .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
+            .tab_group()
+            .focus_trap("explore-panel", &panel.focus)
             .w((viewport.width - px(20.)).min(px(850.)))
             .h((viewport.height - px(20.)).min(px(575.)))
             .rounded_lg()

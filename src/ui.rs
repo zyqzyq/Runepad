@@ -94,6 +94,7 @@ pub(super) fn bind(cx: &mut App) {
         KeyBinding::new("shift-f7", PreviousChange, scope),
         KeyBinding::new("f4", NextResult, Some("RunepadExplore")),
         KeyBinding::new("shift-f4", PreviousResult, Some("RunepadExplore")),
+        KeyBinding::new("escape", component::input::Escape, Some("RunepadExplore")),
         primary!("shift-t", &ReopenClosed),
         primary!("f2", &MarkLine),
         KeyBinding::new("f2", NextMark, scope),
@@ -284,6 +285,9 @@ impl Workspace {
     }
 
     fn toggle_sidebar(&mut self, w: &Window, cx: &mut Cx) {
+        if self.previewer.composing(cx) {
+            return;
+        }
         if self.pane_widths(w.viewport_size()).0 == px(0.) {
             self.show_sidebar(cx);
         } else {
@@ -952,6 +956,11 @@ impl Render for Workspace {
         let viewport = w.viewport_size();
         self.preview_edited(cx);
         self.refresh_changes(cx);
+        // A resize can force the two panes to share one slot. Keep the
+        // composing input mounted, including the frame after it commits.
+        if self.previewer.prefer_tree && self.previewer.composing(cx) {
+            self.previewer.prefer_tree = false;
+        }
         let (explorer, preview_width) = self.pane_widths(viewport);
         let width = (viewport.width - explorer - preview_width).max(px(1.));
         let root = v_flex()

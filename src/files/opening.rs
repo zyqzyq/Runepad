@@ -59,7 +59,7 @@ impl CheckedOpen {
 
 enum Intent {
     Files,
-    Navigate(u64),
+    Navigate(Navigation),
     Recent,
     Reopen,
     Encoding(String),
@@ -80,8 +80,19 @@ impl Request {
         }
     }
 
-    fn superseded(&self, s: &Workspace) -> bool {
-        matches!(self.intent, Intent::Navigate(n) if n != s.explore.location_request)
+    fn superseded(&self, s: &mut Workspace, w: &Window, cx: &App) -> bool {
+        let Intent::Navigate(n) = &self.intent else {
+            return false;
+        };
+        if n.current(s, w, cx) {
+            return false;
+        }
+        // Only the pending file open owns a jump, and a newer request
+        // may already have installed its own target.
+        if n.generation == s.explore.location_request {
+            s.cancel_location_request();
+        }
+        true
     }
 
     fn reserve(&mut self, s: &Workspace) -> bool {
@@ -167,7 +178,7 @@ impl Staging {
 
     fn advance(mut self, s: &mut Workspace, w: &mut Window, cx: &mut Cx) {
         if self.next != 0 {
-            if self.request.superseded(s) {
+            if self.request.superseded(s, w, cx) {
                 return;
             }
             if self.request.reserve(s)
@@ -246,6 +257,10 @@ impl Workspace {
     }
 
     pub(crate) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
+        // A second launch can request only activation, with no paths to read.
+        if paths.is_empty() {
+            return self.interrupt_exit_for_open(cx);
+        }
         self.open_requested(paths, Vec::new(), w, cx);
     }
 
@@ -263,7 +278,7 @@ impl Workspace {
         &mut self,
         paths: Vec<PathBuf>,
         reserved: Vec<PathBuf>,
-        navigation: Option<u64>,
+        navigation: Option<Navigation>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
@@ -291,7 +306,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if request.paths.is_empty() || self.loading || request.superseded(self) {
+        if request.paths.is_empty() || self.loading || request.superseded(self, w, cx) {
             return;
         }
         self.interrupt_exit_for_open(cx);
@@ -350,7 +365,7 @@ impl Workspace {
                 None
             };
             let _ = weak.update_in(cx, |s, w, cx| {
-                if request.superseded(s) {
+                if request.superseded(s, w, cx) {
                     return;
                 }
                 // Keep every reservation encountered across drop classification,

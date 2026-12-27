@@ -105,6 +105,7 @@ struct Command {
     query: SharedString,
     replacement: SharedString,
     revision: u64,
+    location: Option<u64>,
     selections: Vec<(Range<usize>, bool)>,
     _stop: CancelOnDrop,
 }
@@ -342,6 +343,7 @@ impl Workspace {
         if self.composing(cx) {
             return;
         }
+        self.cancel_location_request();
         let tab = &self.tabs[self.layout.active];
         let current = tab.search.as_ref().filter(|p| p.open && p.line.is_none());
         if toggle && current.is_some_and(|p| p.showing_search(replace)) {
@@ -390,6 +392,7 @@ impl Workspace {
         if self.composing(cx) {
             return;
         }
+        self.cancel_location_request();
         let state = self.tabs[self.layout.active].editor.read(cx);
         let row = state.text().offset_to_point(state.cursor()).row + 1;
         let input = cx.new(|cx| InputState::new(w, cx).default_value(row.to_string()));
@@ -475,6 +478,16 @@ impl Workspace {
             return self.find(false, false, false, w, cx);
         };
         panel.sync_words(words, cx);
+        // An obsolete F3 must not block a newer command. Leave active
+        // replacements and repeated keys on the same request alone.
+        if panel
+            .running
+            .as_ref()
+            .and_then(|job| job.location)
+            .is_some_and(|n| n != self.explore.location_request)
+        {
+            panel.cancel();
+        }
         if panel.running.is_some() || panel.line.is_some() {
             return;
         }
@@ -508,10 +521,14 @@ impl Workspace {
         panel.history = None;
         let stop = CancelOnDrop::default();
         let stopped = stop.0.clone();
+        // F3 can navigate with the bar closed, without moving focus or
+        // changing the selection. Only supersede a jump once work starts.
+        let location = self.explore.next_location_request();
         panel.running = Some(Command {
             query: query.clone(),
             replacement: replacement.clone(),
             revision: rev,
+            location: matches!(op, Operation::Next | Operation::Prev).then_some(location),
             selections,
             _stop: stop,
         });
@@ -552,7 +569,10 @@ impl Workspace {
                     return;
                 };
                 cx.notify();
-                if panel.query.read(cx).value() != job.query
+                if job
+                    .location
+                    .is_some_and(|n| n != s.explore.location_request)
+                    || panel.query.read(cx).value() != job.query
                     || panel.replacement.read(cx).value() != job.replacement
                     || panel.options != options
                     || (options.word && options.words != words)
@@ -1112,6 +1132,66 @@ fn line_offset(text: &Rope, cursor: usize, input: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{Rope, line_offset};
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn last_navigation_wins_between_hidden_find_and_quick_open(cx: &mut gpui_kit::TestAppContext) {
+        use super::Operation;
+        use crate::ui_tests::Fixture;
+        use gpui_kit::AppContext;
+        let app = Fixture::new(cx, "one two");
+        let path = app._home.path().canonicalize().unwrap().join("target.txt");
+        std::fs::write(&path, "opened").unwrap();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.tabs[0]
+                    .editor
+                    .update(cx, |e, cx| e.set_selected_range(0..3, cx));
+                s.find(false, false, false, w, cx);
+                s.hide_search(w, cx);
+                s.open_quick_path(path.clone(), None, w, cx);
+                // The only match wraps back to exactly the same selection.
+                s.search_action(Operation::Next, w, cx);
+                s.search_action(Operation::Next, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "one two");
+        assert_eq!(app.selections(cx), vec![0..3]);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.tabs[0]
+                    .editor
+                    .update(cx, |e, cx| e.set_selected_range(4..4, cx));
+                s.search_action(Operation::Prev, w, cx);
+                s.open_quick_path(path.clone(), None, w, cx);
+                s.search_action(Operation::Next, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "one two");
+        assert_eq!(app.selections(cx), vec![0..3]);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.tabs[0]
+                    .editor
+                    .update(cx, |e, cx| e.set_selected_range(4..4, cx));
+                s.search_action(Operation::Prev, w, cx);
+                s.file_action = true;
+                s.open_quick_path(path, None, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(app.selections(cx), vec![4..4]);
+        cx.update(|cx| app.view.update(cx, |s, _| s.file_action = false));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(app.text(cx), "opened");
+    }
 
     #[cfg(feature = "ui-tests")]
     #[gpui_kit::test]

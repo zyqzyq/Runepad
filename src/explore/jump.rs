@@ -133,8 +133,7 @@ fn matches_path(candidate: Option<&Path>, target: &Path) -> bool {
 
 impl Workspace {
     pub(crate) fn cancel_location_request(&mut self) {
-        self.explore.location_request += 1;
-        self.explore.jump = None;
+        self.explore.next_location_request();
     }
 
     pub(crate) fn open_quick_path(
@@ -166,7 +165,6 @@ impl Workspace {
         }
         let tab = &self.tabs[self.layout.active];
         let editor = tab.editor.read(cx);
-        let (id, rev, range) = (tab.id, tab.revision, editor.selected_range());
         let Some((path, location)) = token_at_cursor(editor).and_then(|s| parse(&s)) else {
             return self.warn(
                 self.tr(
@@ -181,21 +179,17 @@ impl Workspace {
         if let Some(dir) = tab.doc.path.as_deref().and_then(Path::parent) {
             bases.insert(0, dir.to_owned());
         }
+        // The Edit popup dismisses after invoking this handler. Capture
+        // the editor that owns the path, not that transient menu.
+        self.focus_before_open(w, cx);
         self.cancel_location_request();
-        let request = self.explore.location_request;
+        let request = files::Navigation::capture(self, w, cx);
         let store = self.store.clone();
         let job = cx.background_spawn(async move { candidates(path, bases, &store) });
         cx.spawn_in(w, async move |weak, cx| {
             let choices = job.await;
             let _ = weak.update_in(cx, |s, w, cx| {
-                if s.explore.location_request != request
-                    || !s.can_explore(w, cx)
-                    || !s.tabs.get(s.layout.active).is_some_and(|t| {
-                        t.id == id
-                            && t.revision == rev
-                            && t.editor.read(cx).selected_range() == range
-                    })
-                {
+                if !request.current(s, w, cx) || !s.can_explore(w, cx) {
                     return;
                 }
                 if choices.is_empty() {
@@ -355,13 +349,8 @@ impl Workspace {
             self.activate(i, w, cx);
         } else if let Some(path) = &source.path {
             self.focus_before_open(w, cx);
-            self.open_batch(
-                vec![path.clone()],
-                Vec::new(),
-                Some(self.explore.location_request),
-                w,
-                cx,
-            );
+            let request = files::Navigation::capture(self, w, cx);
+            self.open_batch(vec![path.clone()], Vec::new(), Some(request), w, cx);
         }
     }
 

@@ -10,6 +10,43 @@ mod preflight;
 use opening::{CheckedOpen, Placement, ReadyOpen};
 use preflight::{Rejection, Reservation};
 
+// A path lookup, file read or preview export can outlive the action that
+// started it. Save As can change the base directory without an edit.
+pub(crate) struct Navigation {
+    generation: u64,
+    id: usize,
+    revision: u64,
+    path: Option<PathBuf>,
+    selections: Vec<(std::ops::Range<usize>, bool)>,
+    focus: Option<WeakFocusHandle>,
+}
+
+impl Navigation {
+    pub(crate) fn capture(s: &Workspace, w: &Window, cx: &App) -> Self {
+        let tab = &s.tabs[s.layout.active];
+        Self {
+            generation: s.explore.location_request,
+            id: tab.id,
+            revision: tab.revision,
+            path: tab.doc.path.clone(),
+            selections: tab.editor.read(cx).selections(),
+            focus: w.focused(cx).map(|h| h.downgrade()),
+        }
+    }
+
+    pub(crate) fn current(&self, s: &Workspace, w: &Window, cx: &App) -> bool {
+        self.generation == s.explore.location_request
+            && s.tabs.get(s.layout.active).is_some_and(|tab| {
+                tab.id == self.id
+                    && tab.revision == self.revision
+                    && tab.doc.path == self.path
+                    && tab.editor.read(cx).selections() == self.selections
+            })
+            && w.focused(cx).map(|h| h.downgrade()) == self.focus
+            && !s.composing(cx)
+    }
+}
+
 struct Loaded {
     doc: Document,
     // Kit builds the editor Rope on the UI thread. Prepare its immutable

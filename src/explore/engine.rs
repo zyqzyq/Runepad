@@ -253,12 +253,7 @@ impl Matcher {
             Mode::Regex => opt.query.clone(),
             Mode::Literal => regex::escape(&opt.query),
             Mode::Keywords => {
-                let words = opt
-                    .query
-                    .split('|')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>();
+                let words = keyword_terms(&opt.query).collect::<Vec<_>>();
                 if words.is_empty() || words.len() > 6 {
                     return Err(Invalid::Keywords);
                 }

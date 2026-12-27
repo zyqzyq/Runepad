@@ -29,6 +29,30 @@ pub(crate) fn query_value(field: &TextareaState, max: usize) -> Option<SharedStr
     (!value.contains('\r')).then_some(value)
 }
 
+fn move_query_focus(s: &Workspace, backwards: bool, w: &mut Window, cx: &mut Cx) {
+    cx.stop_propagation();
+    if s.composing(cx) {
+        return;
+    }
+    if s.explore.visible() {
+        // A textarea handles Tab as indentation. Route it to the same Kit
+        // root actions as the buttons so the dialog's focus trap also wraps
+        // from this field. Kit registers these actions by name only.
+        let name = if backwards {
+            "root::TabPrev"
+        } else {
+            "root::Tab"
+        };
+        if let Ok(action) = cx.build_action(name, None) {
+            w.dispatch_action(action, cx);
+        }
+    } else if backwards {
+        w.focus_prev(cx);
+    } else {
+        w.focus_next(cx);
+    }
+}
+
 pub(crate) fn query_view(
     id: &'static str,
     input: &Entity<TextareaState>,
@@ -41,16 +65,10 @@ pub(crate) fn query_view(
         .flex_1()
         .min_w_0()
         .capture_action(cx.listener(|s, _: &input::IndentInline, w, cx| {
-            cx.stop_propagation();
-            if !s.composing(cx) {
-                w.focus_next(cx);
-            }
+            move_query_focus(s, false, w, cx);
         }))
         .capture_action(cx.listener(|s, _: &input::OutdentInline, w, cx| {
-            cx.stop_propagation();
-            if !s.composing(cx) {
-                w.focus_prev(cx);
-            }
+            move_query_focus(s, true, w, cx);
         }))
         .child(
             Textarea::new(input)

@@ -23,6 +23,14 @@ pub(crate) use query::{query_field, query_value, query_view};
 use std::sync::atomic::{AtomicBool, Ordering};
 use ui::Palette;
 
+// Spaces around the separator are padding. A pasted tab is literal data,
+// even when it is the entire keyword.
+pub(crate) fn keyword_terms(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split('|')
+        .map(|s| s.trim_matches(|ch: char| ch != '\t' && ch.is_whitespace()))
+        .filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Scope {
     Folders,
@@ -56,10 +64,11 @@ pub(super) struct Explore {
 }
 
 struct Panel {
+    focus: FocusHandle,
     query: Entity<TextareaState>,
     invalid_query: bool,
     filter: Entity<InputState>,
-    _events: [Subscription; 2],
+    _events: [Subscription; 3],
     scope: Scope,
     options: Options,
     choice: FolderChoice,
@@ -203,6 +212,12 @@ impl Drop for Panel {
 }
 
 impl Explore {
+    pub(crate) fn next_location_request(&mut self) -> u64 {
+        self.location_request += 1;
+        self.jump = None;
+        self.location_request
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.panel.is_some()
     }
@@ -252,8 +267,7 @@ impl Workspace {
         if self.explore.visible() || !self.can_explore(w, cx) {
             return;
         }
-        self.explore.location_request += 1;
-        self.explore.jump = None;
+        self.cancel_location_request();
         // Changing the active document alone must not redirect the search.
         let default_folder = self.default_search_folder();
         if scope == Scope::Folders && default_folder.is_none() {
@@ -287,9 +301,22 @@ impl Workspace {
                 .placeholder(globs)
                 .validate(|s, _| s.len() <= 1024)
         });
+        let query_id = query.entity_id();
         let events = [
             cx.observe(&query, |s, _, cx| s.explore_input_changed(cx)),
             cx.observe(&filter, |s, _, cx| s.explore_input_changed(cx)),
+            // A focused result action can disappear when the list changes.
+            // The saved panel may still be alive behind another search.
+            cx.on_focus_lost(w, move |s, w, cx| {
+                if let Some(p) = &s.explore.panel
+                    && p.query.entity_id() == query_id
+                    && p.focus.is_rendered(w)
+                    && s.can_explore(w, cx)
+                {
+                    p.query.focus_handle(cx).focus(w, cx);
+                    w.defer(cx, |w, _| w.refresh());
+                }
+            }),
         ];
         let previous = w.focused(cx);
         query.update(cx, |s, cx| {
@@ -297,6 +324,7 @@ impl Workspace {
             s.select_all(w, cx);
         });
         self.explore.panel = Some(Panel {
+            focus: cx.focus_handle(),
             query,
             invalid_query: false,
             filter,

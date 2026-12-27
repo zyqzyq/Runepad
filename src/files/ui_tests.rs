@@ -973,6 +973,37 @@ fn deferred_oversize_keeps_the_warning_until_retry(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn background_reload_does_not_make_a_placeholder_dirty_during_unrelated_ime(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::EntityInputHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encoding.txt");
+    fs::write(&path, "café").unwrap();
+    let app = Fixture::with_snapshot(cx, inactive_file(storage::read(&path).unwrap().0));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.activate(0, w, cx);
+            s.reload(Some("Windows-1252"), w, cx);
+            s.activate(1, w, cx);
+            s.tabs[1].editor.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.layout.active, 1);
+        assert!(s.tabs[1].editor.read(cx).is_composing());
+        assert_eq!(s.tabs[0].editor.read(cx).text().to_string(), "cafÃ©");
+        assert!(!s.tabs[0].dirty);
+        assert!(s.snapshot(cx).tabs[0].draft.is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn deferred_read_waits_for_find_ime_and_honors_explicit_encoding(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
     let dir = tempfile::tempdir().unwrap();
@@ -2187,4 +2218,191 @@ fn search_result_does_not_follow_a_tab_saved_under_a_different_path(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(active(cx), a);
     cx.update(|cx| assert!(app.view.read(cx).notice.is_some()));
+}
+
+#[gpui_kit::test]
+fn starting_find_supersedes_pending_quick_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("late.txt");
+    fs::write(&path, "first\nsecond").unwrap();
+    let app = Fixture::new(cx, "original");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_quick_path(path.clone(), Some((2, 1)), w, cx);
+            s.find(false, false, false, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "KEY");
+    assert_eq!(app.text(cx), "original");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.open_tab(&path).is_none());
+        let panel = s.tabs[0].search.as_ref().unwrap();
+        assert!(panel.has_focus(w, cx));
+        assert_eq!(panel.query_input().read(cx).value().as_ref(), "KEY");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn go_to_line_supersedes_pending_quick_open_without_a_position(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("late.txt");
+    fs::write(&path, "first\nsecond").unwrap();
+    let app = Fixture::new(cx, "original");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_quick_path(path.clone(), None, w, cx);
+            s.go_to_line(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "42");
+    assert_eq!(app.text(cx), "original");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        let s = app.view.read(cx);
+        assert!(s.open_tab(&path).is_none());
+        assert!(s.tabs[0].search.as_ref().unwrap().has_focus(w, cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn refocusing_an_existing_input_cancels_navigation_with_or_without_ime(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler, Focusable};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("late.txt");
+    fs::write(&path, "first\nsecond").unwrap();
+    let app = Fixture::new(cx, "original");
+    app.shortcut(cx, "f");
+    let query = cx.update(|cx| {
+        app.view.read(cx).tabs[0]
+            .search
+            .as_ref()
+            .unwrap()
+            .query_input()
+    });
+    for composing in [false, true] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.open_quick_path(path.clone(), Some((2, 1)), w, cx);
+                assert!(s.tabs[0].editor.focus_handle(cx).is_focused(w));
+                query.focus_handle(cx).focus(w, cx);
+                if composing {
+                    query.update(cx, |state, cx| {
+                        state.replace_and_mark_text_in_range(None, "wen", Some(3..3), w, cx);
+                    });
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        if composing {
+            cx.update_window(app.window.into(), |_, w, cx| {
+                assert!(query.focus_handle(cx).is_focused(w));
+                assert!(query.read(cx).is_composing());
+                query.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "文", w, cx)
+                });
+            })
+            .unwrap();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(200));
+            cx.run_until_parked();
+        }
+        cx.update_window(app.window.into(), |_, w, cx| {
+            assert!(query.focus_handle(cx).is_focused(w));
+            assert_eq!(
+                query.read(cx).value().as_ref(),
+                if composing { "文" } else { "" }
+            );
+            assert!(app.view.read(cx).open_tab(&path).is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn additional_selections_supersede_quick_open_even_with_the_same_primary(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "one one");
+    let path = app._home.path().canonicalize().unwrap().join("late.txt");
+    fs::write(&path, "other").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.tabs[0]
+                .editor
+                .update(cx, |e, cx| e.set_selected_range(0..3, cx));
+            s.open_quick_path(path, None, w, cx);
+            s.occurrences(true, w, cx);
+            assert_eq!(s.tabs[0].editor.read(cx).selected_range(), 0..3);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.selections(cx), vec![0..3, 4..7]);
+    app.input(cx, "X");
+    assert_eq!(app.text(cx), "X X");
+    cx.update(|cx| assert_eq!(app.view.read(cx).tabs.len(), 1));
+}
+
+#[gpui_kit::test]
+fn edit_menu_dismissal_does_not_cancel_open_path_at_cursor(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = root.join("log.txt");
+    let target = root.join("child.rs");
+    fs::write(&source, "child.rs:2:1").unwrap();
+    fs::write(&target, "one\ntwo").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&source).unwrap().0, None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("edit", cx);
+        assert!(w.try_find("popup-menu").is_some());
+    })
+    .unwrap();
+    // In plain text the last two enabled entries are Open Path and Bookmarks.
+    for key in ["up", "up", "enter"] {
+        app.key(cx, key);
+    }
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "one\ntwo");
+    assert_eq!(app.selections(cx), vec![4..4]);
+}
+
+#[gpui_kit::test]
+fn save_as_invalidates_a_pending_relative_path_lookup_without_an_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let old = root.join("old");
+    fs::create_dir(&old).unwrap();
+    let source = old.join("log.txt");
+    let copy = root.join("log.txt");
+    let target = old.join("child.rs");
+    fs::write(&source, "child.rs").unwrap();
+    fs::write(&copy, "child.rs").unwrap();
+    fs::write(&target, "old target").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&source).unwrap().0, None);
+    let doc = storage::read(&copy).unwrap().0;
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_path_at_cursor(w, cx);
+            let baseline = s.tabs[0].editor.read(cx).text().clone();
+            let rev = s.tabs[0].revision;
+            assert!(s.complete_write(0, doc, baseline, rev, w, cx));
+            assert_eq!(s.tabs[0].revision, rev);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.open_tab(&target).is_none());
+        assert_eq!(s.tabs[s.layout.active].doc.path.as_ref(), Some(&copy));
+    });
 }

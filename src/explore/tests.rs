@@ -1214,6 +1214,70 @@ mod overlay {
     }
 
     #[gpui_kit::test]
+    fn escape_from_explore_buttons_restores_editor_focus(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "start");
+        for key in ["tab", "shift-tab"] {
+            app.shortcut(cx, "shift-f");
+            app.input(cx, "start");
+            wait_for_results(&app, cx);
+            app.key(cx, key);
+            cx.update_window(app.window.into(), |_, w, cx| {
+                let p = app.view.read(cx).explore.panel.as_ref().unwrap();
+                assert!(p.focus.contains_focused(w, cx));
+                assert!(!p.query.focus_handle(cx).is_focused(w));
+                assert!(!p.filter.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+            app.key(cx, "escape");
+            cx.update_window(app.window.into(), |_, w, cx| {
+                let s = app.view.read(cx);
+                assert!(!s.explore.visible());
+                assert!(s.tabs[0].editor.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn explore_cycles_both_directions_before_jumping_to_editor(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "original");
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "original");
+        wait_for_results(&app, cx);
+        for key in ["tab", "shift-tab"] {
+            let mut visited_filter = false;
+            let mut returned = false;
+            for _ in 0..40 {
+                app.key(cx, key);
+                returned = cx
+                    .update_window(app.window.into(), |_, w, cx| {
+                        let s = app.view.read(cx);
+                        let p = s.explore.panel.as_ref().unwrap();
+                        assert!(p.focus.contains_focused(w, cx), "{key} left the dialog");
+                        assert!(!s.tabs[0].editor.focus_handle(cx).is_focused(w));
+                        visited_filter |= p.filter.focus_handle(cx).is_focused(w);
+                        p.query.focus_handle(cx).is_focused(w)
+                    })
+                    .unwrap();
+                if returned {
+                    break;
+                }
+            }
+            assert!(visited_filter && returned, "{key} did not complete a cycle");
+        }
+        app.key(cx, "tab");
+        app.key(cx, "f4");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let s = app.view.read(cx);
+            assert!(!s.explore.visible());
+            assert!(s.tabs[0].editor.focus_handle(cx).is_focused(w));
+        })
+        .unwrap();
+        assert_eq!(app.selections(cx), vec![0..8]);
+        assert_eq!(app.text(cx), "original");
+    }
+
+    #[gpui_kit::test]
     fn preedit_protects_the_search_field_and_draft(cx: &mut TestAppContext) {
         let app = Fixture::new(cx, "original");
         app.shortcut(cx, "shift-f");
@@ -1236,6 +1300,7 @@ mod overlay {
         app.render(cx);
         for key in [
             "tab",
+            "shift-tab",
             "enter",
             "escape",
             "backspace",
@@ -1245,6 +1310,10 @@ mod overlay {
             "shift-f4",
         ] {
             app.key(cx, key);
+            cx.update_window(app.window.into(), |_, w, cx| {
+                assert!(field.focus_handle(cx).is_focused(w), "{key}");
+            })
+            .unwrap();
         }
         cx.update_window(app.window.into(), |_, w, cx| {
             let s = app.view.read(cx);
@@ -1298,5 +1367,16 @@ fn first_match_after_highlight_limit_still_counts_and_reports_truncation() {
         assert_eq!(report.marks_limited, !suffix.is_empty());
         assert!(!report.limited);
         assert_eq!(report.matching().count(), report.matches);
+    }
+}
+
+#[test]
+fn keyword_search_preserves_literal_tabs_at_both_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    for query in ["\tB|absent", "absent | A\t ", " \t ", " A\tB "] {
+        let mut req = request(dir.path(), Scope::Lines, query);
+        req.options.mode = Mode::Keywords;
+        req.buffers.push(buffer(1, None, "AB\nA\tB\n"));
+        assert_eq!(req.run().unwrap().extract(), "A\tB", "{query:?}");
     }
 }

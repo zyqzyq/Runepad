@@ -243,3 +243,20 @@ fn accepted_batch_interrupts_exit_before_its_tabs_are_published(cx: &mut TestApp
     assert_eq!(state.tabs.len(), 11);
     assert_eq!(state.tabs[0].draft.as_deref(), Some("mine"));
 }
+
+#[gpui_kit::test]
+fn forwarded_activation_without_paths_interrupts_exit_and_keeps_the_draft(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "local draft");
+    let writer = hold_writer(&app, cx);
+    request_exit(&app, cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.activate_window();
+        app.view.update(cx, |s, cx| s.open(vec![], w, cx));
+    })
+    .unwrap();
+    drop(writer);
+    cx.run_until_parked();
+    assert!(cx.update_window(app.window.into(), |_, _, _| ()).is_ok());
+    advance(cx);
+    assert_eq!(saved(&app).tabs[0].draft.as_deref(), Some("local draft"));
+}
