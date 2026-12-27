@@ -156,11 +156,11 @@ impl Workspace {
         if p.job.is_some() || p.location.is_some() || p.report.rows.is_empty() {
             return false;
         }
-        let versions: std::collections::HashMap<_, _> =
-            self.tabs.iter().map(|tab| (tab.id, tab.revision)).collect();
-        let changed = p.remove_sources(
-            |s| matches!(s.version, Version::Editor(id, rev) if versions.get(&id) != Some(&rev)),
-        );
+        let tabs: std::collections::HashMap<_, _> =
+            self.tabs.iter().map(|tab| (tab.id, tab)).collect();
+        let changed = p.remove_sources(|s| {
+            matches!(s.version, Version::Editor(id, _) if !tabs.get(&id).is_some_and(|t| s.matches_editor(t)))
+        });
         if changed {
             p.note = Some(message);
             p.prepare_export(cx);

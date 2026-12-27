@@ -723,6 +723,9 @@ impl Workspace {
             tab.editor.focus_handle(cx).focus(w, cx);
         }
         let id = tab.id;
+        // Activation supersedes any outstanding path read, even a quick
+        // open with no line number. Keep the jump for this tab's restore.
+        self.explore.location_request += 1;
         self.finish_explore_jump(cx);
         self.refresh_preview(cx);
         self.prepare_markdown(cx);

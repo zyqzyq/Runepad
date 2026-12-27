@@ -321,12 +321,8 @@ impl Workspace {
     ) {
         self.explore.jump = None;
         let index = match source.version {
-            Version::Editor(id, rev) => {
-                let Some(i) = self
-                    .tabs
-                    .iter()
-                    .position(|t| t.id == id && t.revision == rev)
-                else {
+            Version::Editor(..) => {
+                let Some(i) = self.tabs.iter().position(|t| source.matches_editor(t)) else {
                     self.focus_before_open(w, cx);
                     return self.warn(
                         self.tr(
@@ -400,7 +396,7 @@ impl Workspace {
             return;
         }
         let valid = match &jump.source.version {
-            Version::Editor(_, rev) => tab.revision == *rev,
+            Version::Editor(..) => jump.source.matches_editor(tab),
             Version::Disk(hash, encoding) => {
                 !tab.dirty
                     && tab.doc.fingerprint.as_ref() == Some(hash)

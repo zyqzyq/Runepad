@@ -378,7 +378,13 @@ impl Workspace {
         let folders = matches!(scope, Scope::Folders | Scope::Names);
         let lines = scope == Scope::Lines;
         let narrow = viewport.width < px(545.);
-        let note = if let Some(s) = panel.note {
+        let note = if panel.invalid_query {
+            self.tr(
+                "请输入不超过 4096 字节的单行查找内容",
+                "Enter a single line up to 4096 bytes",
+            )
+            .to_owned()
+        } else if let Some(s) = panel.note {
             s.to_owned()
         } else if busy {
             self.tr("查找中…", "Searching…").to_owned()
@@ -514,15 +520,34 @@ impl Workspace {
             .gap_1()
             .px_2()
             .py_1()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&panel.query)
-                        .id("explore-query")
-                        .aria_label(title)
-                        .readonly(choices)
-                        .cleanable(!choices && !self.explore.composing(cx))
-                        .small(),
-                ),
+            .child(query_view(
+                "explore-query",
+                &panel.query,
+                title,
+                choices,
+                cx,
+            ))
+            .when(
+                !choices
+                    && !self.explore.composing(cx)
+                    && (panel.invalid_query || !options.query.is_empty()),
+                |row| {
+                    row.child(
+                        tool(
+                            "clear-explore-query",
+                            "x",
+                            self.tr("清空查找内容", "Clear query"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            if s.can_explore(w, cx)
+                                && let Some(p) = &s.explore.panel
+                            {
+                                p.query.update(cx, |q, cx| q.set_value("", w, cx));
+                                p.query.focus_handle(cx).focus(w, cx);
+                            }
+                        })),
+                    )
+                },
             )
             .when(!choices, |row| {
                 row.child(chip(

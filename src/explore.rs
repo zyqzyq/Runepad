@@ -3,6 +3,7 @@
 mod engine;
 mod export;
 mod jump;
+mod query;
 mod recall;
 #[cfg(test)]
 mod tests;
@@ -11,10 +12,14 @@ mod view;
 use super::*;
 use component::{
     WindowExt,
-    input::{self, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle},
+    input::{
+        self, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+        TextareaState,
+    },
 };
 use engine::{Batch, Buffer, Invalid, Mode, Options, Report, Request, Version};
 use export::Export;
+pub(crate) use query::{query_field, query_value, query_view};
 use std::sync::atomic::{AtomicBool, Ordering};
 use ui::Palette;
 
@@ -51,7 +56,8 @@ pub(super) struct Explore {
 }
 
 struct Panel {
-    query: Entity<InputState>,
+    query: Entity<TextareaState>,
+    invalid_query: bool,
     filter: Entity<InputState>,
     _events: [Subscription; 2],
     scope: Scope,
@@ -269,12 +275,7 @@ impl Workspace {
             "文件筛选，如 *.rs,*.log,!build/",
             "Files, e.g. *.rs,*.log,!build/",
         );
-        let query = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(seed.clone())
-                .placeholder(placeholder)
-                .validate(|s, _| s.len() <= 4096)
-        });
+        let query = query_field(seed.clone(), placeholder, w, cx);
         let mask = if matches!(scope, Scope::Folders | Scope::Names) {
             "!.git/,!node_modules/,!target/"
         } else {
@@ -286,26 +287,10 @@ impl Workspace {
                 .placeholder(globs)
                 .validate(|s, _| s.len() <= 1024)
         });
-        let mut observe = |field: &Entity<InputState>| {
-            cx.observe(field, |s, _, cx| {
-                if s.explore.composing(cx) {
-                    return;
-                }
-                let Some(panel) = &mut s.explore.panel else {
-                    return;
-                };
-                let q = panel.query.read(cx).value();
-                let f = panel.filter.read(cx).value();
-                if panel.location.is_none()
-                    && (q.as_ref() != panel.options.query || f.as_ref() != panel.options.globs)
-                {
-                    panel.options.query = q.to_string();
-                    panel.options.globs = f.to_string();
-                    s.run_explore(cx);
-                }
-            })
-        };
-        let events = [observe(&query), observe(&filter)];
+        let events = [
+            cx.observe(&query, |s, _, cx| s.explore_input_changed(cx)),
+            cx.observe(&filter, |s, _, cx| s.explore_input_changed(cx)),
+        ];
         let previous = w.focused(cx);
         query.update(cx, |s, cx| {
             s.focus_handle(cx).focus(w, cx);
@@ -313,6 +298,7 @@ impl Workspace {
         });
         self.explore.panel = Some(Panel {
             query,
+            invalid_query: false,
             filter,
             _events: events,
             previous,
@@ -339,6 +325,28 @@ impl Workspace {
             location: None,
         });
         self.run_explore(cx);
+    }
+
+    fn explore_input_changed(&mut self, cx: &mut Cx) {
+        if self.explore.composing(cx) {
+            return;
+        }
+        let Some(panel) = self.explore.panel.as_mut().filter(|p| p.location.is_none()) else {
+            return;
+        };
+        let value = query_value(panel.query.read(cx), 4096);
+        let invalid = value.is_none();
+        let query = value.unwrap_or_default();
+        let filter = panel.filter.read(cx).value();
+        if invalid != panel.invalid_query
+            || query.as_ref() != panel.options.query
+            || filter.as_ref() != panel.options.globs
+        {
+            panel.invalid_query = invalid;
+            panel.options.query = query.to_string();
+            panel.options.globs = filter.to_string();
+            self.run_explore(cx);
+        }
     }
 
     fn default_search_folder(&self) -> Option<PathBuf> {
@@ -620,8 +628,7 @@ impl Workspace {
             return;
         };
         let tab = &self.tabs[self.layout.active];
-        if !matches!(row.source.version, Version::Editor(id,rev) if tab.id==id && tab.revision==rev)
-        {
+        if !row.source.matches_editor(tab) {
             return self.run_explore(cx);
         }
         let palette = colors(Palette::new(cx));
@@ -639,7 +646,7 @@ impl Workspace {
                             .with_color(palette[*kind].opacity(0.32))
                     })
             })
-            .take(16_384)
+            .take(engine::MAX_MARKS)
             .collect();
         self.explore.clear_marks(cx);
         let marks = tab.editor.update(cx, |s, cx| {

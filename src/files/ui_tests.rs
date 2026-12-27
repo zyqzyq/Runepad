@@ -2108,3 +2108,83 @@ fn batch_close_keeps_the_saving_tab_if_it_becomes_pinned(cx: &mut TestAppContext
         assert!(s.tabs[0].tools.pinned && !s.tabs[0].dirty);
     });
 }
+
+#[gpui_kit::test]
+fn new_draft_supersedes_pending_quick_open_with_or_without_position(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("test.txt");
+    fs::write(&path, "first\nsecond").unwrap();
+    let app = Fixture::new(cx, "original");
+    for line in [Some((2, 1)), None] {
+        let new_id = cx
+            .update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    s.open_quick_path(path.clone(), line, w, cx);
+                    s.new_tab(w, cx);
+                    s.tabs[s.layout.active].id
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let s = app.view.read(cx);
+            let tab = &s.tabs[s.layout.active];
+            assert_eq!(tab.id, new_id);
+            assert!(tab.editor.focus_handle(cx).is_focused(w));
+            assert!(s.open_tab(&path).is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn search_result_does_not_follow_a_tab_saved_under_a_different_path(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    fs::write(&a, "abc\nneedle").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&a).unwrap().0, None);
+    app.shortcut(cx, "shift-f");
+    app.input(cx, "needle");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    app.render(cx);
+    app.key(cx, "escape");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.write_to(
+                0,
+                storage::SaveDestination::save_as(b.clone()),
+                false,
+                None,
+                w,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&b).unwrap(), "abc\nneedle");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(vec![a.clone()], w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    let active = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            s.tabs[s.layout.active].doc.path.clone().unwrap()
+        })
+    };
+    assert!(active(cx) == a);
+    app.key(cx, "f4");
+    cx.run_until_parked();
+    assert_eq!(active(cx), a);
+    cx.update(|cx| assert!(app.view.read(cx).notice.is_some()));
+}

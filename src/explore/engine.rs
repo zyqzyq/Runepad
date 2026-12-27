@@ -12,7 +12,7 @@ use std::{
 const MAX_ROWS: usize = 5000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
-const MAX_MARKS: usize = 16_384;
+pub(super) const MAX_MARKS: usize = 16_384;
 const BATCH_INTERVAL: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +60,14 @@ pub(super) struct Source {
     pub title: String,
     pub path: Option<PathBuf>,
     pub version: Version,
+}
+
+impl Source {
+    pub(super) fn matches_editor(&self, tab: &Tab) -> bool {
+        // Save As changes the file behind a tab without editing the text.
+        matches!(self.version, Version::Editor(id, rev) if id == tab.id && rev == tab.revision)
+            && self.path == tab.doc.path
+    }
 }
 
 pub(super) struct Hit {
@@ -311,8 +319,13 @@ impl Matcher {
     fn matches(&self, text: &str, out: &mut Output<'_>) -> Vec<(Range<usize>, usize)> {
         let mut ranges = vec![];
         let mut record = |range, color| {
-            if ranges.len() >= 128 || (out.marks >= MAX_MARKS && !ranges.is_empty()) {
+            if ranges.len() >= 128 || out.marks >= MAX_MARKS {
                 out.report.marks_limited = true;
+                // Keep the first match for row navigation and extraction even
+                // when no more highlights can be pinned in the editor.
+                if ranges.is_empty() {
+                    ranges.push((range, color));
+                }
                 return false;
             }
             out.marks += 1;

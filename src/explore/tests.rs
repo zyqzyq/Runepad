@@ -1167,6 +1167,53 @@ mod overlay {
     }
 
     #[gpui_kit::test]
+    fn search_preserves_selected_and_pasted_tsv_fields(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "A\tB\nAB\nB\tA\nBA");
+        cx.update(|cx| {
+            let e = app.view.read(cx).tabs[0].editor.clone();
+            e.update(cx, |s, cx| s.set_selected_range(0..3, cx));
+        });
+        app.shortcut(cx, "shift-f");
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let p = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(p.query.read(cx).value().as_ref(), "A\tB");
+            assert_eq!(p.report.extract(), "A\tB");
+            cx.write_to_clipboard(ClipboardItem::new_string("B\tA".into()));
+        });
+        app.shortcut(cx, "a");
+        app.shortcut(cx, "v");
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let p = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(p.report.extract(), "B\tA");
+        });
+        app.key(cx, "enter");
+        assert_eq!(app.selections(cx), vec![7..10]);
+    }
+
+    #[gpui_kit::test]
+    fn multiline_and_oversize_queries_revoke_previous_results(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "found");
+        app.shortcut(cx, "shift-f");
+        for invalid in ["two\nlines".to_owned(), "a".repeat(4097)] {
+            app.shortcut(cx, "a");
+            app.input(cx, "found");
+            wait_for_results(&app, cx);
+            cx.update(|cx| {
+                let p = app.view.read(cx).explore.panel.as_ref().unwrap();
+                assert_eq!(p.report.matches, 1);
+            });
+            app.shortcut(cx, "a");
+            app.input(cx, &invalid);
+            cx.update(|cx| {
+                let p = app.view.read(cx).explore.panel.as_ref().unwrap();
+                assert!(p.invalid_query && p.job.is_none() && p.report.rows.is_empty());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn preedit_protects_the_search_field_and_draft(cx: &mut TestAppContext) {
         let app = Fixture::new(cx, "original");
         app.shortcut(cx, "shift-f");
@@ -1234,5 +1281,22 @@ mod overlay {
         assert_eq!(app.text(cx), "abc WARN and ERROR\nERROR x");
         app.key(cx, "ctrl-tab");
         assert_eq!(app.text(cx), text);
+    }
+}
+
+#[test]
+fn first_match_after_highlight_limit_still_counts_and_reports_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let lines = engine::MAX_MARKS / 128;
+    let body = format!("{}\n", "a".repeat(128)).repeat(lines);
+    for suffix in ["", "a"] {
+        let mut req = request(temp.path(), Scope::Lines, "a");
+        req.buffers
+            .push(buffer(1, None, &format!("{body}{suffix}")));
+        let report = req.run().unwrap();
+        assert_eq!(report.matches, lines + suffix.len());
+        assert_eq!(report.marks_limited, !suffix.is_empty());
+        assert!(!report.limited);
+        assert_eq!(report.matching().count(), report.matches);
     }
 }
