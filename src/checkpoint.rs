@@ -176,6 +176,11 @@ impl Workspace {
     }
 
     fn begin_exit(&mut self) -> u64 {
+        // Exit preserves every remaining tab and checks their disk copies
+        // itself. An earlier close probe must not remove one mid-snapshot.
+        for tab in &mut self.tabs {
+            tab.pending_close = None;
+        }
         self.checkpoints.closing = true;
         self.checkpoints.due = None;
         self.checkpoints.supersede()

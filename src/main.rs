@@ -88,6 +88,7 @@ struct Tab {
     // A discard can revoke queued writes without changing the editor text.
     discard_generation: u64,
     saving: bool,
+    pending_close: Option<Task<()>>,
     words: Option<usize>,
     counter: word_count::Counter,
     _events: [Subscription; 3],
@@ -125,6 +126,7 @@ impl Tab {
         self.revision += 1;
     }
 
+    #[cfg(any(feature = "bench", all(test, feature = "ui-tests")))]
     fn protect_missing(&mut self, cx: &App) {
         if let Some((path, nonempty)) = self.disk_check(cx)
             && !has_disk_copy(path, nonempty)
@@ -486,6 +488,7 @@ impl Workspace {
                 tab.dirty = true;
                 tab.revision += 1;
                 tab.commands.cancel_occurrences();
+                tab.commands.clear_markdown();
                 let editor = tab.editor.read(cx);
                 let lang = tab
                     .tools
@@ -504,6 +507,7 @@ impl Workspace {
                     .is_some_and(|t| t.id == id)
                 {
                     this.refresh_preview(cx);
+                    this.prepare_markdown(cx);
                 }
                 this.schedule(cx);
                 if title_changed {
@@ -542,7 +546,8 @@ impl Workspace {
                 // number of bytes but a different number of characters.
                 let range = state.selected_range();
                 let next = (state.cursor(), range.start, range.end);
-                if last.replace(next) != Some(next) {
+                let moved = last.replace(next) != Some(next);
+                if moved {
                     cx.notify();
                 }
                 if tab
@@ -551,6 +556,9 @@ impl Workspace {
                     .is_some_and(search::Panel::needs_refresh)
                 {
                     this.refresh_preview(cx);
+                }
+                if moved {
+                    this.prepare_markdown(cx);
                 }
             }
         });
@@ -572,6 +580,7 @@ impl Workspace {
             revision: 0,
             discard_generation: 0,
             saving: false,
+            pending_close: None,
             words: None,
             counter: Default::default(),
             _events: [change, observe, edits],
@@ -664,6 +673,7 @@ impl Workspace {
             && let Some(tab) = self.tabs.get_mut(self.layout.active)
         {
             tab.commands.cancel_occurrences();
+            tab.commands.clear_markdown();
             if let Some(search) = &mut tab.search {
                 search.deactivate(cx);
             }
@@ -683,6 +693,7 @@ impl Workspace {
         let id = tab.id;
         self.finish_explore_jump(cx);
         self.refresh_preview(cx);
+        self.prepare_markdown(cx);
         self.sync_title(w);
         // Removing a tab can activate several others during a batch close.
         // Let the close prompt start first and only check the final active tab.

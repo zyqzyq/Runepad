@@ -123,14 +123,13 @@ fn possible_container(text: &Rope, row: usize) -> bool {
     true
 }
 
-pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>> {
+pub(super) fn eligible(state: &EditorState, backspace: bool) -> bool {
     let text = state.text();
     let pos = state.cursor();
     let point = text.offset_to_point(pos);
     if point.column == 0 || text.len() >= LARGE {
-        return None;
+        return false;
     }
-    let line_start = pos - point.column;
     // Most Backspaces are in ordinary prose. Only whitespace and marker
     // suffixes can be handled by this command.
     if backspace
@@ -140,106 +139,115 @@ pub(super) fn layers(state: &EditorState, backspace: bool) -> Option<Vec<Layer>>
             .next()
             .is_some_and(|c| matches!(c, ' ' | '\t' | '>' | '.' | ')'))
     {
-        return None;
+        return false;
     }
-    if !possible_container(text, point.row) {
-        return None;
-    }
-    let parser = if pos == text.len() {
+    possible_container(text, point.row)
+}
+
+// As in syntax::Structure, hold just Kit's immutable tree. The highlighter
+// and temporary input can be released as soon as the parse has finished.
+pub(super) type Blocks = Box<dyn Fn(&Rope, usize, bool) -> Option<Vec<Layer>> + Send + Sync>;
+
+pub(super) fn parse(text: &Rope, eof: bool) -> Option<Blocks> {
+    let parser = if eof {
         // An empty final list item without LF is a Markdown ERROR node in
         // Tree-sitter. Terminate its line only in the temporary parse input.
         let mut snapshot = text.clone();
-        snapshot.insert(pos, "\n");
-        syntax::parse("markdown", &snapshot, Duration::from_millis(50))?
+        snapshot.insert(text.len(), "\n");
+        syntax::parse(BLOCKS, &snapshot, Duration::from_millis(50))?
     } else {
-        syntax::parsed(state)?
+        syntax::parse(BLOCKS, text, Duration::from_millis(50))?
     };
-    let mut current = parser
-        .tree()?
-        .root_node()
-        .descendant_for_byte_range(text.floor_char_boundary(pos - 1), pos);
-    let mut layers = vec![];
-    while let Some(node) = current {
-        current = node.parent();
-        match node.kind() {
-            "fenced_code_block" | "indented_code_block" | "html_block" => return None,
-            "list_item" | "block_quote" => (),
-            _ => continue,
-        }
-        let mark = node.named_child(0)?;
-        let at = mark.start_position();
-        let end = text.line_end_offset(at.row);
-        let line = text.slice(mark.start_byte()..end).to_string();
-        let (mut layer, number) = Layer::read(at.row, at.column, &line)?;
-        if point.column < layer.start {
-            continue;
-        }
-        if !layer.quote {
-            let prev = node.prev_named_sibling();
-            layer.first = prev.is_none();
-            layer.second = prev.is_some_and(|n| n.prev_named_sibling().is_none());
-            if let Some(second) = node.parent()?.named_child(1) {
-                let row = second.start_position().row;
-                layer.loose = row > 0 && blank(text, row - 1);
+    let tree = parser.tree()?.clone();
+    Some(Box::new(move |text, pos, backspace| {
+        let point = text.offset_to_point(pos);
+        let line_start = pos - point.column;
+        let mut current = tree
+            .root_node()
+            .descendant_for_byte_range(text.floor_char_boundary(pos - 1), pos);
+        let mut layers = vec![];
+        while let Some(node) = current {
+            current = node.parent();
+            match node.kind() {
+                "fenced_code_block" | "indented_code_block" | "html_block" => return None,
+                "list_item" | "block_quote" => (),
+                _ => continue,
             }
-            if let Some(mut n) = number.filter(|_| !backspace && layers.len() < 2) {
-                let mut sibling = node.next_named_sibling();
-                while let Some(item) = sibling.filter(|v| v.kind() == "list_item") {
-                    let Some(token) = item
-                        .named_child(0)
-                        .filter(|v| v.kind().starts_with("list_marker_"))
-                    else {
-                        break;
-                    };
-                    let end = token.end_byte().min(text.len());
-                    let source = text.slice(token.start_byte()..end).to_string();
-                    let trimmed = source.trim_start();
-                    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-                    if trimmed[..digits].parse::<usize>().ok() != Some(n + 1) {
-                        break;
+            let mark = node.named_child(0)?;
+            let at = mark.start_position();
+            let end = text.line_end_offset(at.row);
+            let line = text.slice(mark.start_byte()..end).to_string();
+            let (mut layer, number) = Layer::read(at.row, at.column, &line)?;
+            if point.column < layer.start {
+                continue;
+            }
+            if !layer.quote {
+                let prev = node.prev_named_sibling();
+                layer.first = prev.is_none();
+                layer.second = prev.is_some_and(|n| n.prev_named_sibling().is_none());
+                if let Some(second) = node.parent()?.named_child(1) {
+                    let row = second.start_position().row;
+                    layer.loose = row > 0 && blank(text, row - 1);
+                }
+                if let Some(mut n) = number.filter(|_| !backspace && layers.len() < 2) {
+                    let mut sibling = node.next_named_sibling();
+                    while let Some(item) = sibling.filter(|v| v.kind() == "list_item") {
+                        let Some(token) = item
+                            .named_child(0)
+                            .filter(|v| v.kind().starts_with("list_marker_"))
+                        else {
+                            break;
+                        };
+                        let end = token.end_byte().min(text.len());
+                        let source = text.slice(token.start_byte()..end).to_string();
+                        let trimmed = source.trim_start();
+                        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+                        if trimmed[..digits].parse::<usize>().ok() != Some(n + 1) {
+                            break;
+                        }
+                        n += 1;
+                        let offset = token.start_byte() + source.len() - trimmed.len();
+                        layer.following.push((offset..offset + digits, n));
+                        sibling = item.next_named_sibling();
                     }
-                    n += 1;
-                    let offset = token.start_byte() + source.len() - trimmed.len();
-                    layer.following.push((offset..offset + digits, n));
-                    sibling = item.next_named_sibling();
                 }
             }
+            layers.push(layer);
         }
-        layers.push(layer);
-    }
-    layers.reverse();
-    // Lezer permits an empty, same-kind nested list marker to interrupt
-    // its parent's paragraph. Tree-sitter may leave it inside the paragraph
-    // or classify the dash as a setext underline. Only claim marker-only
-    // lines inside a confirmed list, never code or ordinary prose.
-    if let Some(parent) = layers.last()
-        && !parent.quote
-        && parent.row < point.row
-    {
-        let line = text
-            .slice(line_start..text.line_end_offset(point.row))
-            .to_string();
-        // A lazy continuation can have prose where its parent normally
-        // has indentation. Never consume that text as a nested prefix.
-        if let Some(start) = continuation_start(text, parent, &line)
-            && point.column > start
-            && let Some(tail) = line.get(start..)
-            && !tail.starts_with("    ")
-            && let Some((child, number)) = Layer::read(point.row, start, tail)
-            && !child.quote
-            && parent
-                .next
-                .trim_start()
-                .starts_with(|c: char| c.is_ascii_digit())
-                == number.is_some()
-            && line
-                .get(child.content..)
-                .is_some_and(|s| s.trim().is_empty())
+        layers.reverse();
+        // Lezer permits an empty, same-kind nested list marker to interrupt
+        // its parent's paragraph. Tree-sitter may leave it inside the paragraph
+        // or classify the dash as a setext underline. Only claim marker-only
+        // lines inside a confirmed list, never code or ordinary prose.
+        if let Some(parent) = layers.last()
+            && !parent.quote
+            && parent.row < point.row
         {
-            layers.push(child);
+            let line = text
+                .slice(line_start..text.line_end_offset(point.row))
+                .to_string();
+            // A lazy continuation can have prose where its parent normally
+            // has indentation. Never consume that text as a nested prefix.
+            if let Some(start) = continuation_start(text, parent, &line)
+                && point.column > start
+                && let Some(tail) = line.get(start..)
+                && !tail.starts_with("    ")
+                && let Some((child, number)) = Layer::read(point.row, start, tail)
+                && !child.quote
+                && parent
+                    .next
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+                    == number.is_some()
+                && line
+                    .get(child.content..)
+                    .is_some_and(|s| s.trim().is_empty())
+            {
+                layers.push(child);
+            }
         }
-    }
-    Some(layers)
+        Some(layers)
+    }))
 }
 
 #[cfg(test)]

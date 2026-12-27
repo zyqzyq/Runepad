@@ -395,7 +395,7 @@ impl Workspace {
             if self.open_tab(&path).is_some() {
                 continue;
             }
-            self.open_recent(path, w, cx);
+            self.open_closed_path(path, w, cx);
             return;
         }
         self.warn(

@@ -48,6 +48,7 @@ gpui_kit::actions!(
 
 pub(super) fn bind(cx: &mut App) {
     javascript::configure(cx);
+    markdown::register();
     let scope = Some("RunepadBody > Input");
     let mac = cfg!(target_os = "macos");
     if mac {
@@ -288,6 +289,7 @@ pub(crate) struct Commands {
     revision: u64,
     tab_focus: bool,
     structure: Option<Structure>,
+    markdown: Option<Box<markdown::Cache>>,
     occurrences: Option<occurrences::Pending>,
 }
 

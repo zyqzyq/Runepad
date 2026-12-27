@@ -763,6 +763,10 @@ impl Workspace {
     }
 
     fn status(&self, width: Pixels, p: Palette, cx: &mut Cx) -> impl IntoElement {
+        #[cfg(all(test, feature = "ui-tests"))]
+        self.tab_captions
+            .status_renders
+            .set(self.tab_captions.status_renders.get() + 1);
         let t = &self.tabs[self.layout.active];
         let state = t.editor.read(cx);
         // CodeMirror reports UTF-16 units. Use rope indices for both

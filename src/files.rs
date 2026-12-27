@@ -3,7 +3,10 @@ use crate::storage::SaveDestination;
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::collections::VecDeque;
 
+mod close;
+mod opening;
 mod preflight;
+use opening::{CheckedOpen, Placement};
 use preflight::{Rejection, Reservation};
 
 struct Loaded {
@@ -58,15 +61,6 @@ impl Tab {
 }
 
 impl Loaded {
-    fn check_pending(self, pending: Option<&Path>) -> Result<Self, String> {
-        if let (Some(path), Some(pending)) = (self.doc.path.as_deref(), pending)
-            && (storage::same_entry(path, pending) || storage::same_file(path, pending))
-        {
-            return Err("A save is in progress. Try again shortly.".into());
-        }
-        Ok(self)
-    }
-
     fn from_disk(path: &Path) -> Result<Self, String> {
         let (doc, text) = storage::read(path).map_err(|e| format!("{} · {e}", path.display()))?;
         Ok(Self {
@@ -145,10 +139,14 @@ impl Loaded {
 // still be focused and checked if its file was removed or grew past 10 MiB.
 struct Opened {
     path: PathBuf,
-    result: Result<Loaded, String>,
-    // Only ordinary opens can fall back to the UTF-8 browser. An explicit
-    // encoding request must never silently switch to a different decoder.
-    read_only: bool,
+    result: Result<Loaded, OpenIssue>,
+}
+
+enum OpenIssue {
+    Read(String),
+    Preview,
+    // A busy destination doesn't invalidate a recent-file entry.
+    Saving,
 }
 
 impl Opened {
@@ -166,24 +164,34 @@ impl Opened {
         };
         Self {
             path,
-            result,
-            read_only: false,
+            result: result.map_err(OpenIssue::Read),
         }
     }
 
     fn read(path: PathBuf, reserved: &[PathBuf]) -> Self {
-        let result = Loaded::from_disk(&path).and_then(|t| {
-            reserved
-                .iter()
-                .try_fold(t, |file, path| file.check_pending(Some(path)))
-        });
+        let result = Loaded::from_disk(&path);
         let mut opened = Self::new(path, result);
-        opened.read_only = opened.result.is_err()
-            && exceeds_open_limit(&opened.path)
-            && !reserved.iter().any(|p| {
-                storage::same_entry(p, &opened.path) || storage::same_file(p, &opened.path)
-            });
-        opened
+        // Explicit encoding requests must never switch to the UTF-8 browser.
+        if opened.result.is_err() && exceeds_open_limit(&opened.path) {
+            opened.result = Err(OpenIssue::Preview);
+        }
+        opened.exclude(reserved)
+    }
+
+    fn exclude(mut self, reserved: &[PathBuf]) -> Self {
+        let path = self
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|file| file.doc.path.as_deref())
+            .unwrap_or(&self.path);
+        if reserved
+            .iter()
+            .any(|p| storage::same_entry(p, path) || storage::same_file(p, path))
+        {
+            self.result = Err(OpenIssue::Saving);
+        }
+        self
     }
 
     fn batch(mut paths: Vec<PathBuf>, reserved: &[PathBuf]) -> Vec<Self> {
@@ -246,7 +254,7 @@ impl Batch {
 pub(super) struct Startup {
     active: usize,
     restored: Vec<Restored>,
-    opened: Vec<Opened>,
+    opened: Vec<CheckedOpen>,
 }
 
 impl Startup {
@@ -277,7 +285,14 @@ impl Startup {
                     }
                 })
                 .collect::<Vec<_>>();
-            let opened = Opened::batch(paths, &[]);
+            let existing = restored
+                .iter()
+                .filter_map(|entry| match entry {
+                    Restored::Ready(t) => t.doc.path.clone(),
+                    Restored::Deferred(doc, _) => doc.path.clone(),
+                })
+                .collect::<Vec<_>>();
+            let opened = CheckedOpen::prepare(Opened::batch(paths, &[]), &existing, &store);
             Self {
                 active,
                 restored,
@@ -364,13 +379,12 @@ impl Workspace {
         .detach();
     }
 
+    // Fast path for paths already resolved by the worker. Comparing parent
+    // directory identities here would block on unavailable network shares.
     pub(super) fn open_tab(&self, path: &Path) -> Option<usize> {
-        self.tabs.iter().position(|t| {
-            t.doc
-                .path
-                .as_ref()
-                .is_some_and(|p| storage::same_entry(p, path))
-        })
+        self.tabs
+            .iter()
+            .position(|t| t.doc.path.as_deref() == Some(path))
     }
 
     // A dialog, file operation or IME can intervene after the request.
@@ -401,7 +415,7 @@ impl Workspace {
 
     fn accept_files(
         &mut self,
-        batch: Vec<Opened>,
+        batch: Vec<CheckedOpen>,
         opening: Option<watch::Opening>,
         w: &mut Window,
         cx: &mut Cx,
@@ -410,44 +424,33 @@ impl Workspace {
         let mut recent = Vec::with_capacity(batch.len());
         let mut preview = None;
         let mut skipped = 0;
-        for Opened {
-            path,
-            result,
-            read_only,
-        } in batch
-        {
-            match result.and_then(|t| t.check_pending(self.pending_save.as_deref())) {
+        for CheckedOpen { entry, placement } in batch {
+            let Opened { path, result } = entry;
+            if matches!(placement, Placement::Internal) {
+                self.warn(
+                    self.tr(
+                        "文件由会话管理器使用，无法打开。",
+                        "This file is reserved for session recovery.",
+                    )
+                    .into(),
+                    cx,
+                );
+                continue;
+            }
+            if let Ok(t) = &result
+                && let Some(path) = &t.doc.path
+            {
+                recent.push(path.clone());
+            }
+            if let Placement::Existing(existing) = placement
+                && let Some(i) = self.open_tab(&existing)
+            {
+                active = Some(i);
+                self.reopen_tab(i, w, cx);
+                continue;
+            }
+            match result {
                 Ok(t) => {
-                    if t.doc
-                        .path
-                        .as_ref()
-                        .is_some_and(|p| self.store.is_internal(p))
-                    {
-                        self.warn(
-                            self.tr(
-                                "文件由会话管理器使用，无法打开。",
-                                "This file is reserved for session recovery.",
-                            )
-                            .into(),
-                            cx,
-                        );
-                        continue;
-                    }
-                    if let Some(path) = &t.doc.path {
-                        recent.push(path.clone());
-                    }
-                    // Atomic saves replace one directory entry. A different
-                    // hard link must keep its own name, even for identical bytes.
-                    if let Some(path) = &t.doc.path
-                        && let Some(i) = self.open_tab(path)
-                    {
-                        active = Some(i);
-                        self.watch.reopen(self.tabs[i].id);
-                        if !self.tabs[i].awaiting_restore() {
-                            self.read_again(i, false, None, w, cx);
-                        }
-                        continue;
-                    }
                     if self.tabs.len() == 1
                         && !self.tabs[0].tools.pinned
                         && self.tabs[0].doc.path.is_none()
@@ -472,26 +475,24 @@ impl Workspace {
                         self.read_again(index, false, None, w, cx);
                     }
                 }
-                Err(_) if let Some(i) = self.open_tab(&path) => {
-                    active = Some(i);
-                    self.watch.reopen(self.tabs[i].id);
-                    if !self.tabs[i].awaiting_restore() {
-                        self.read_again(i, false, None, w, cx);
-                    }
-                }
-                Err(_)
-                    if read_only
-                        && !self.pending_save.as_ref().is_some_and(|p| {
-                            storage::same_entry(p, &path) || storage::same_file(p, &path)
-                        }) =>
-                {
+                Err(OpenIssue::Preview) => {
                     if preview.is_none() {
                         preview = Some(path);
                     } else {
                         skipped += 1;
                     }
                 }
-                Err(e) => self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx),
+                Err(OpenIssue::Saving) => self.warn(
+                    self.tr(
+                        "文件正在保存，请稍后重试。",
+                        "A save is in progress. Try again shortly.",
+                    )
+                    .into(),
+                    cx,
+                ),
+                Err(OpenIssue::Read(e)) => {
+                    self.warn(format!("{} · {e}", self.tr("打开失败", "Open failed")), cx)
+                }
             }
         }
         if let Some(i) = active {
@@ -518,123 +519,6 @@ impl Workspace {
                 );
             }
         }
-    }
-
-    pub(super) fn open_recent(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
-        if self.loading || self.native_dialog || self.composing(cx) {
-            return;
-        }
-        if let Some(index) = self.open_tab(&path) {
-            self.watch.reopen(self.tabs[index].id);
-            self.activate(index, w, cx);
-            if !self.tabs[index].awaiting_restore() {
-                self.read_again(index, false, None, w, cx);
-            }
-            return;
-        }
-        if self.file_action {
-            return self.when_ui_ready(w, cx, move |s, w, cx| s.open_recent(path, w, cx));
-        }
-        let epoch = self.file_epoch;
-        let opening = self.watch.begin_open();
-        let pending = self.pending_save.clone();
-        let requested = path.clone();
-        let work = cx.background_spawn(async move { Opened::read(path, pending.as_slice()) });
-        cx.spawn_in(w, async move |weak, cx| {
-            let opened = work.await;
-            let _ = weak.update_in(cx, |this, w, cx| {
-                if epoch != this.file_epoch
-                    || this.file_action
-                    || this.native_dialog
-                    || this.composing(cx)
-                {
-                    return this
-                        .when_ui_ready(w, cx, move |s, w, cx| s.open_recent(requested, w, cx));
-                }
-                if opened.result.is_err()
-                    && !opened.read_only
-                    && this.open_tab(&opened.path).is_none()
-                {
-                    this.layout.recent.retain(|p| p != &requested);
-                    menus::native(&this.layout, cx);
-                    this.schedule(cx);
-                }
-                this.accept_files(vec![opened], Some(opening), w, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn open(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Cx) {
-        self.open_requested(paths, Vec::new(), w, cx);
-    }
-
-    // A mixed drop may have waited for directory classification. Keep the
-    // original save reservation until the files reach the normal open path.
-    pub(super) fn open_requested(
-        &mut self,
-        paths: Vec<PathBuf>,
-        reserved: Vec<PathBuf>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        self.open_batch(paths, reserved, None, w, cx);
-    }
-
-    // A slow F4 or Quick Open request must not take focus or consume the
-    // next navigation's line and column. Normal opens are independent.
-    pub(super) fn open_batch(
-        &mut self,
-        paths: Vec<PathBuf>,
-        mut reserved: Vec<PathBuf>,
-        navigation: Option<u64>,
-        w: &mut Window,
-        cx: &mut Cx,
-    ) {
-        if paths.is_empty()
-            || self.loading
-            || navigation.is_some_and(|n| n != self.explore.location_request)
-        {
-            return;
-        }
-        // Different saves may span classification, reading and deferred
-        // retries. Keep every distinct reservation until the batch settles.
-        if let Some(path) = &self.pending_save
-            && !reserved.contains(path)
-        {
-            reserved.push(path.clone());
-        }
-        if self.file_action {
-            return self.when_ui_ready(w, cx, move |s, w, cx| {
-                s.open_batch(paths, reserved, navigation, w, cx)
-            });
-        }
-        let epoch = self.file_epoch;
-        let opening = self.watch.begin_open();
-        let work = cx.background_spawn(async move { (Opened::batch(paths, &reserved), reserved) });
-        cx.spawn_in(w, async move |weak, cx| {
-            let (batch, reserved) = work.await;
-            let _ = weak.update_in(cx, |this, w, cx| {
-                if navigation.is_some_and(|n| n != this.explore.location_request) {
-                    return;
-                }
-                if epoch != this.file_epoch
-                    || this.file_action
-                    || this.native_dialog
-                    || this.composing(cx)
-                {
-                    let paths = batch.into_iter().map(|entry| entry.path).collect();
-                    return this.when_ui_ready(w, cx, move |s, w, cx| {
-                        s.open_batch(paths, reserved, navigation, w, cx)
-                    });
-                }
-                if navigation.is_some() && batch.iter().all(|entry| entry.result.is_err()) {
-                    this.cancel_location_request();
-                }
-                this.accept_files(batch, Some(opening), w, cx);
-            });
-        })
-        .detach();
     }
 
     pub(super) fn show_dialog<T: 'static>(
@@ -763,44 +647,6 @@ impl Workspace {
         );
     }
 
-    fn open_as(&mut self, path: PathBuf, encoding: String, w: &mut Window, cx: &mut Cx) {
-        if self.file_action {
-            return self.when_ui_ready(w, cx, move |s, w, cx| s.open_as(path, encoding, w, cx));
-        }
-        let epoch = self.file_epoch;
-        let opening = self.watch.begin_open();
-        let pending = self.pending_save.clone();
-        let task = cx.background_spawn(async move {
-            let result = storage::read_as(&path, Some(&encoding)).and_then(|(doc, text)| {
-                Loaded {
-                    doc,
-                    text,
-                    dirty: false,
-                    pos: None,
-                    unavailable: None,
-                }
-                .check_pending(pending.as_deref())
-            });
-            (Opened::new(path, result), encoding)
-        });
-        cx.spawn_in(w, async move |weak, cx| {
-            let (entry, encoding) = task.await;
-            let _ = weak.update_in(cx, |this, w, cx| {
-                if epoch != this.file_epoch
-                    || this.file_action
-                    || this.native_dialog
-                    || this.composing(cx)
-                {
-                    return this.when_ui_ready(w, cx, move |s, w, cx| {
-                        s.open_as(entry.path, encoding, w, cx)
-                    });
-                }
-                this.accept_files(vec![entry], Some(opening), w, cx);
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn save(
         &mut self,
         index: usize,
@@ -901,6 +747,11 @@ impl Workspace {
     ) {
         if self.native_dialog {
             return;
+        }
+        // Even a clean Save or a cancelled Save As supersedes an outstanding
+        // close. A later disk check must not remove the tab behind the picker.
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.pending_close = None;
         }
         let Some(tab) = self.tabs.get(index) else {
             return;
@@ -1022,6 +873,11 @@ impl Workspace {
             .position(|t| t.id == id && t.revision == revision && !t.saving)
     }
 
+    fn owns_reservation(&self, id: usize, path: &Path) -> bool {
+        self.pending_save.as_deref() == Some(path)
+            && self.tabs.iter().any(|t| t.id == id && t.saving)
+    }
+
     fn write_to(
         &mut self,
         index: usize,
@@ -1058,12 +914,9 @@ impl Workspace {
             close,
             batch,
         };
-        let reservation = match Reservation::new(&mut attempt.destination, &doc) {
-            Ok(t) => t,
-            Err(e) => return self.save_failed(attempt, e, w, cx),
-        };
-        // These are the paths present at invocation. New opens check
-        // pending_save again in accept_files, including already-read batches.
+        let mut reserved = Reservation::pending(&attempt.destination).to_owned();
+        let picking = matches!(attempt.destination, SaveDestination::SaveAs { .. });
+        // New opens must recheck pending_save before installing their tabs.
         let other_paths: Vec<_> = self
             .tabs
             .iter()
@@ -1071,22 +924,11 @@ impl Workspace {
             .filter_map(|t| t.doc.path.clone())
             .collect();
         let store = self.store.clone();
-        let reserved = reservation.path().to_owned();
-        let confirming = reservation.confirm();
-        let approval = confirming.then(|| {
-            AsyncMessageDialog::new()
-                .set_parent(w)
-                .set_title("Runepad")
-                .set_description(format!(
-                    "{}\n{}",
-                    self.tr("确认替换现有文件？", "Replace the existing file?"),
-                    reserved.display()
-                ))
-                .set_buttons(MessageButtons::YesNo)
-        });
-        let history = self.history.enabled(&reserved) && doc.path.as_ref() == Some(&reserved);
+        let history = doc.path.as_deref().is_some_and(|p| self.history.enabled(p));
         let previous = history.then(|| tab.baseline.clone()).flatten();
-        if confirming {
+        // Keep ownership of the picker while the requested name might still
+        // be an alias. Publish the resolved reservation before allowing opens.
+        if picking {
             self.native_dialog = true;
         }
         self.pending_save = Some(reserved.clone());
@@ -1094,21 +936,61 @@ impl Workspace {
         let (id, rev) = (tab.id, tab.revision);
         let text = tab.editor.read(cx).text().clone();
         let baseline = text.clone();
+        tab.pending_close = None;
         tab.saving = true;
         self.watch.cancel_read(id);
         cx.notify();
-        let inspect = cx.background_spawn(async move {
-            let inspected = reservation.inspect(&doc, &store, &other_paths);
-            (inspected, doc, store)
-        });
         cx.spawn_in(w, async move |weak, cx| {
-            let (inspected, doc, store) = inspect.await;
+            let mut approval = None;
+            let (attempt, doc, plan) = if picking {
+                let (attempt, doc, selected) = cx.background_spawn(async move {
+                    let selected = Reservation::new(&mut attempt.destination, &doc);
+                    (attempt, doc, selected)
+                }).await;
+                let Ok(true) = weak.update_in(cx, |this, w, cx| {
+                    if !this.owns_reservation(id, &reserved) {
+                        return false;
+                    }
+                    if let Ok(plan) = &selected {
+                        reserved = plan.path().to_owned();
+                        this.pending_save = Some(reserved.clone());
+                        approval = plan.confirm().then(|| {
+                            AsyncMessageDialog::new()
+                                .set_parent(w)
+                                .set_title("Runepad")
+                                .set_description(format!(
+                                    "{}\n{}",
+                                    this.tr("确认替换现有文件？", "Replace the existing file?"),
+                                    reserved.display()
+                                ))
+                                .set_buttons(MessageButtons::YesNo)
+                        });
+                    }
+                    // A new file no longer needs a dialog. Do not hold up
+                    // unrelated opens while checking other tabs' identities.
+                    this.native_dialog = approval.is_some();
+                    cx.notify();
+                    true
+                }) else {
+                    return;
+                };
+                (attempt, doc, selected)
+            } else {
+                (attempt, doc, Ok(Reservation::Original(reserved.clone())))
+            };
+            let confirming = approval.is_some();
+            let history = history && doc.path.as_ref() == Some(&reserved);
+            let (inspected, doc, store) = match plan {
+                Err(error) => (Err(Rejection::Storage(error)), doc, store),
+                Ok(plan) => cx.background_spawn(async move {
+                    let inspected = plan.inspect(&doc, &store, &other_paths);
+                    (inspected, doc, store)
+                }).await,
+            };
             // New input may change the revision while we save the captured
             // Rope. Only a confirmation requires the draft to remain unchanged.
             let Ok(true) = weak.update_in(cx, |this, w, cx| {
-                if this.pending_save.as_ref() != Some(&reserved)
-                    || !this.tabs.iter().any(|t| t.id == id && t.saving)
-                {
+                if !this.owns_reservation(id, &reserved) {
                     return false;
                 }
                 !confirming || inspected.is_err() || this.check_confirmation(&attempt, w, cx)
@@ -1129,7 +1011,12 @@ impl Workspace {
                             return;
                         };
                     }
+                    let alias = (picking && attempt.destination.path() != target.path)
+                        .then(|| attempt.destination.path().to_owned());
                     cx.background_spawn(async move {
+                        if let Some(requested) = alias {
+                            Reservation::verify_alias(&doc, requested, &target)?;
+                        }
                         let text = text.to_string();
                         let doc = storage::write_checked(&doc, target, &text, |path| {
                             store.is_internal(path)
@@ -1189,22 +1076,7 @@ impl Workspace {
                         if settled && batch.is_none() && !this.tabs[index].doc.over_open_limit {
                             this.notice = None;
                         }
-                        if close && settled {
-                            // The target may disappear between rename and the
-                            // UI callback, before a watch event can reach us.
-                            this.tabs[index].protect_missing(cx);
-                            if this.tabs[index].dirty {
-                                settled = false;
-                                this.warn_tab(
-                                    index,
-                                    this.tr(
-                                        "写入后文件已丢失或被截空。已保留草稿，请另存。",
-                                        "The file disappeared or was truncated after saving. Draft kept. Save As elsewhere.",
-                                    ),
-                                    cx,
-                                );
-                            }
-                        }
+                        let check_after_save = close && settled;
                         // Focus can change during the write. Never replay a
                         // close later, even if the save itself succeeded.
                         if close && let Some(reason) = this.close_blocked(cx) {
@@ -1218,17 +1090,15 @@ impl Workspace {
                             this.warn(message, cx);
                             settled = false;
                         }
-                        if close && settled {
-                            this.remove(index, w, cx);
-                        } else {
-                            this.sync_watch();
-                            if recheck {
-                                this.read_again(index, false, None, w, cx);
-                            }
-                            this.sync_title(w);
-                            this.schedule(cx);
-                            cx.notify();
+                        // Saving is complete even if the user edits again or
+                        // cancels the pending close before the probe returns.
+                        this.sync_watch();
+                        if recheck {
+                            this.read_again(index, false, None, w, cx);
                         }
+                        this.sync_title(w);
+                        this.schedule(cx);
+                        cx.notify();
                         if let Some(err) = history_error {
                             let detail = this.notice.take().unwrap_or_default();
                             let message = this.tr(
@@ -1236,6 +1106,10 @@ impl Workspace {
                                 "File saved, but history is incomplete",
                             );
                             this.warn(format!("{message} · {err} {detail}"), cx);
+                        }
+                        if check_after_save {
+                            let resume = settled.then(|| batch.unwrap_or(Batch::CloseOne(None)));
+                            return this.probe_close(index, close::Action::AfterSave(resume), w, cx);
                         }
                         if let Some(batch) = batch
                             && settled
@@ -1507,18 +1381,17 @@ impl Workspace {
             if matches!(batch, Batch::Close(_)) && self.tabs[index].tools.pinned {
                 continue;
             }
-            if close && !self.tabs[index].dirty {
-                self.tabs[index].protect_missing(cx);
-                if self.tabs[index].dirty {
-                    // A cancelled prompt or ongoing composition can leave
-                    // this newly protected copy open without another edit.
-                    self.sync_title(w);
-                    self.schedule(cx);
-                    cx.notify();
-                }
+            if close {
+                // A second request supersedes this tab's entire earlier queue.
+                self.tabs[index].pending_close = None;
             }
             let tab = &self.tabs[index];
             if close && let Some(reason) = self.close_blocked(cx) {
+                // Detect a missing copy even during composition, but never
+                // replay the close after the candidate window goes away.
+                if !tab.saving && !self.watch.reloading(id) {
+                    self.probe_close(index, close::Action::ProtectOnly, w, cx);
+                }
                 return self.warn(reason.into(), cx);
             }
             if tab.saving {
@@ -1528,11 +1401,11 @@ impl Workspace {
                     cx,
                 );
             }
+            if close && self.watch.reloading(id) {
+                return self.warn_reloading(index, cx);
+            }
             if tab.dirty {
                 if close {
-                    if self.watch.reloading(id) {
-                        return self.warn_reloading(index, cx);
-                    }
                     let dialog = AsyncMessageDialog::new()
                         .set_parent(w)
                         .set_title("Runepad")
@@ -1581,6 +1454,9 @@ impl Workspace {
                 return self.save_next(index, false, false, Some(batch), w, cx);
             }
             if close {
+                if tab.disk_check(cx).is_some() {
+                    return self.probe_close(index, close::Action::Requested(batch), w, cx);
+                }
                 self.remove(index, w, cx);
             }
         }
@@ -1659,7 +1535,15 @@ impl Workspace {
     fn remove(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
         let removed = self.tabs.remove(index);
         if let Some(path) = removed.doc.path {
-            self.closed_paths.retain(|p| !storage::same_entry(p, &path));
+            // Keep removal free of disk access. Reopen resolves directory
+            // aliases in its worker before deciding whether a tab is open.
+            #[cfg(windows)]
+            {
+                let key = storage::path_key(&path);
+                self.closed_paths.retain(|p| storage::path_key(p) != key);
+            }
+            #[cfg(not(windows))]
+            self.closed_paths.retain(|p| p != &path);
             self.closed_paths.push(path);
             if self.closed_paths.len() > 30 {
                 self.closed_paths.remove(0);
@@ -1677,7 +1561,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::Loaded;
+    use super::{Loaded, OpenIssue, Opened};
     use crate::{
         session::{Saved, Store},
         storage,
@@ -1702,30 +1586,29 @@ mod tests {
         let file = dir.path().join("target.txt");
         std::fs::write(&file, "before").unwrap();
         let target = storage::select(&storage::Document::default(), &file).unwrap();
-        let loaded = Loaded::from_disk(&file).unwrap();
-        assert!(loaded.check_pending(Some(&target.path)).is_err());
+        let reserved = std::slice::from_ref(&target.path);
+        assert!(matches!(
+            Opened::read(file.clone(), reserved).result,
+            Err(OpenIssue::Saving)
+        ));
         let alias = dir.path().join("alias.txt");
         std::fs::hard_link(&file, &alias).unwrap();
-        assert!(
-            Loaded::from_disk(&alias)
-                .unwrap()
-                .check_pending(Some(&target.path))
-                .is_err()
-        );
-        assert!(
-            Loaded::from_disk(&file)
-                .unwrap()
-                .check_pending(None)
-                .is_ok()
-        );
+        assert!(matches!(
+            Opened::read(alias, reserved).result,
+            Err(OpenIssue::Saving)
+        ));
+        assert!(Opened::read(file.clone(), &[]).result.is_ok());
         #[cfg(windows)]
         {
             // The name is still reserved if the file disappeared between
             // the worker read and accepting its result on the UI thread.
-            let loaded = Loaded::from_disk(&file).unwrap();
+            let loaded = Opened::read(file.clone(), &[]);
             std::fs::remove_file(&file).unwrap();
             let pending = target.path.with_file_name("TARGET.txt");
-            assert!(loaded.check_pending(Some(&pending)).is_err());
+            assert!(matches!(
+                loaded.exclude(&[pending]).result,
+                Err(OpenIssue::Saving)
+            ));
         }
     }
 

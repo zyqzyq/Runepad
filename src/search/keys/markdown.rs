@@ -1,24 +1,154 @@
 //! The old Markdown language package installed an editor keymap and a
 //! paste handler. Only claim a keystroke when the parser confirms its context.
 use super::*;
-use component::highlighter::SyntaxHighlighter;
+use component::highlighter::{LanguageConfig, LanguageRegistry, SyntaxHighlighter};
+use std::sync::{Once, OnceLock};
 mod context;
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;
 use context::Layer;
 
+const BLOCKS: &str = "runepad-markdown-blocks";
+const PREPARE_MIN: usize = 32 * 1024;
+const PAUSE: Duration = Duration::from_millis(160);
+
+// Marker commands use the Markdown block grammar, never highlighting or
+// injections. Avoid parsing every inline span and fenced language again.
+pub(super) fn register() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        let registry = LanguageRegistry::singleton();
+        if let Some(grammar) = registry.language("markdown").and_then(|c| c.language) {
+            registry.register(
+                BLOCKS,
+                &LanguageConfig::new(BLOCKS, grammar, vec![], "", "", ""),
+            );
+        }
+    });
+}
+
+// The tab owns its jobs. A background parser can only publish to that exact
+// job's cell, even when the same tab is reactivated at the same revision.
+struct Job {
+    result: Arc<OnceLock<Option<context::Blocks>>>,
+    _task: Task<()>,
+}
+
+pub(super) struct Cache {
+    revision: u64,
+    len: usize,
+    // EOF needs a virtual LF for empty final list items. Keep that tree
+    // separate so moving back into the document never changes its syntax.
+    jobs: [Option<Job>; 2],
+}
+
+impl Commands {
+    pub(crate) fn clear_markdown(&mut self) {
+        self.markdown = None;
+    }
+
+    fn markdown_job(&self, revision: u64, len: usize, eof: bool) -> Option<&Job> {
+        let cache = self.markdown.as_ref()?;
+        if cache.revision != revision || cache.len != len {
+            return None;
+        }
+        cache.jobs[usize::from(eof)].as_ref()
+    }
+}
+
 impl Workspace {
+    pub(crate) fn prepare_markdown(&mut self, cx: &mut Cx) {
+        let Some(tab) = self.tabs.get_mut(self.layout.active) else {
+            return;
+        };
+        let state = tab.editor.read(cx);
+        let len = state.text().len();
+        if !(PREPARE_MIN..LARGE).contains(&len)
+            || state.language_name() != "markdown"
+            || state.is_composing()
+        {
+            tab.commands.clear_markdown();
+            return;
+        }
+        let revision = tab.revision;
+        let eof = state.cursor() == len;
+        if tab.commands.markdown_job(revision, len, eof).is_some()
+            || !state.selected_range().is_empty()
+            || !context::eligible(state, false)
+        {
+            return;
+        }
+        let cache = &mut tab.commands.markdown;
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.revision != revision || c.len != len)
+        {
+            *cache = None;
+        }
+        let cache = cache.get_or_insert_with(|| {
+            Box::new(Cache {
+                revision,
+                len,
+                jobs: [None, None],
+            })
+        });
+        let text = state.text().clone();
+        let result = Arc::new(OnceLock::new());
+        let owner = Arc::downgrade(&result);
+        let pause = cx.background_executor().timer(PAUSE);
+        let task = cx.background_spawn(async move {
+            pause.await;
+            if owner.strong_count() == 0 {
+                return;
+            }
+            let blocks = context::parse(&text, eof);
+            if let Some(slot) = owner.upgrade() {
+                let _ = slot.set(blocks);
+            }
+        });
+        cache.jobs[usize::from(eof)] = Some(Job {
+            result,
+            _task: task,
+        });
+    }
+
     pub(super) fn markdown_marker(&self, backspace: bool, w: &mut Window, cx: &mut Cx) {
-        let editor = &self.tabs[self.layout.active].editor;
+        let tab = &self.tabs[self.layout.active];
+        let editor = &tab.editor;
         let state = editor.read(cx);
         if state.language_name() != "markdown"
             || !editor.focus_handle(cx).is_focused(w)
             || self.composing(cx)
             || !state.selected_range().is_empty()
             || state.selections().len() != 1
+            || !context::eligible(state, backspace)
         {
             return;
         }
+        let text = state.text();
+        let pos = state.cursor();
+        let eof = pos == text.len();
+        let ready = tab
+            .commands
+            .markdown_job(tab.revision, text.len(), eof)
+            .and_then(|job| job.result.get());
+        // Never wait on a background job. For a cold keypress resolve the
+        // same grammar synchronously within the existing command budget.
+        let cold;
+        let blocks = match ready {
+            Some(Some(blocks)) => blocks,
+            Some(None) => return,
+            None => {
+                cold = context::parse(text, eof);
+                let Some(blocks) = &cold else { return };
+                blocks
+            }
+        };
+        let Some(levels) = blocks(text, pos, backspace) else {
+            return;
+        };
         let mut changes = edits::Changes::default();
-        let Some(caret) = plan(state, backspace, &mut changes) else {
+        let Some(caret) = plan(state, backspace, &levels, &mut changes) else {
             return;
         };
         cx.stop_propagation();
@@ -84,8 +214,12 @@ fn padding(parents: &[Layer], width: usize, prefix: &[u8]) -> String {
     value
 }
 
-fn plan(state: &EditorState, backspace: bool, changes: &mut edits::Changes) -> Option<usize> {
-    let levels = context::layers(state, backspace)?;
+fn plan(
+    state: &EditorState,
+    backspace: bool,
+    levels: &[Layer],
+    changes: &mut edits::Changes,
+) -> Option<usize> {
     let (current, parents) = levels.split_last()?;
     let text = state.text();
     let pos = state.cursor();
@@ -188,7 +322,7 @@ fn plan(state: &EditorState, backspace: bool, changes: &mut edits::Changes) -> O
             .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_digit() || b".)-+*>".contains(b))
             .count();
         if prefix_len >= current.content {
-            insert.push_str(&padding(&levels, current.content, prefix(current)));
+            insert.push_str(&padding(levels, current.content, prefix(current)));
         }
     } else {
         insert.push_str(&padding(parents, current.start, prefix(current)));

@@ -41,6 +41,27 @@ fn slow_writer_coalesces_expired_timers_before_taking_the_next_snapshot(cx: &mut
 }
 
 #[gpui_kit::test]
+fn exit_supersedes_a_tab_close_and_protects_its_last_copy(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last.txt");
+    fs::write(&path, "only copy").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.request_close(0, w, cx);
+            assert!(s.tabs[0].pending_close.is_some());
+            fs::remove_file(&path).unwrap();
+            assert!(!s.request_exit(w, cx));
+            assert!(s.tabs[0].pending_close.is_none());
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(saved(&app).tabs[0].draft.as_deref(), Some("only copy"));
+    assert!(cx.update_window(app.window.into(), |_, _, _| ()).is_err());
+}
+
+#[gpui_kit::test]
 fn duplicate_exit_waits_for_the_writer_and_durable_latest_draft(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, "");
     let writer = hold_writer(&app, cx);

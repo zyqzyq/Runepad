@@ -786,6 +786,9 @@ impl Workspace {
             None
         };
         let old = tab.doc.clone();
+        if explicit {
+            self.tabs[index].pending_close = None;
+        }
         let label = encoding.map(str::to_owned);
         let use_previous_decoder = !explicit || (confirmed.is_some() && label.is_none());
         let store = self.store.clone();

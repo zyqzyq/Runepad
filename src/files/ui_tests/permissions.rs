@@ -52,6 +52,67 @@ fn save_and_close(app: &Fixture, cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn picker_reserves_before_resolution_and_releases_a_failed_selection(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let requested = tmp.path().join("missing").join("copy.txt");
+    let app = Fixture::new(cx, "keep");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let picker = storage::SaveDestination::save_as(requested.clone());
+            s.write_to(0, picker, true, None, w, cx);
+            // An unavailable parent used to fail synchronously on the UI
+            // thread. Until the worker replies the unresolved name is held.
+            assert!(s.native_dialog && s.tabs[0].saving);
+            assert_eq!(s.pending_save.as_ref(), Some(&requested));
+            s.show_dialog(w, cx, async {}, |_, (), _, _| panic!("nested prompt"));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "keep");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.native_dialog && !s.tabs[0].saving && s.pending_save.is_none());
+        assert!(s.tabs[0].dirty && s.tabs[0].doc.path.is_none());
+        assert!(s.notice.as_deref().unwrap().contains("copy.txt"));
+    });
+}
+
+#[gpui_kit::test]
+fn picker_keeps_the_invoked_snapshot_when_an_open_and_an_edit_intervene(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let requested = tmp.path().join("copy.txt");
+    let resolved = tmp.path().canonicalize().unwrap().join("copy.txt");
+    let app = Fixture::new(cx, "first");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            let picker = storage::SaveDestination::save_as(requested.clone());
+            s.write_to(0, picker, false, None, w, cx);
+            assert!(s.native_dialog && s.tabs[0].saving);
+            assert_eq!(s.pending_save.as_ref(), Some(&requested));
+            s.open(vec![resolved.clone()], w, cx);
+            s.tabs[0]
+                .editor
+                .update(cx, |e, cx| e.insert("later ", w, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert_eq!(fs::read(&resolved).unwrap(), b"first");
+    assert_eq!(app.text(cx), "later first");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        let tab = &s.tabs[0];
+        assert!(tab.dirty && !tab.saving && !s.native_dialog && s.pending_save.is_none());
+        assert_eq!(tab.doc.path.as_ref(), Some(&resolved));
+        assert_eq!(tab.baseline.as_ref().unwrap().to_string(), "first");
+    });
+}
+
+#[gpui_kit::test]
 fn keep_editing_and_cancelled_save_as_preserve_the_checkpoint(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("只读.txt");

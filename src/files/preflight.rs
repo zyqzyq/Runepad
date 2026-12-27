@@ -1,4 +1,4 @@
-//! Reserve exactly one path before yielding to another workspace action.
+//! Reserve a name immediately, then resolve and inspect the target off the UI thread.
 use crate::{
     session::Store,
     storage::{self, Document, SaveDestination, SaveError, Target},
@@ -24,6 +24,19 @@ impl From<SaveError> for Rejection {
 }
 
 impl Reservation {
+    // Retries protect the previously resolved name until the picker path
+    // has been checked against it again. A first attempt only knows the
+    // requested name, so opens must wait until resolution completes.
+    pub(super) fn pending(destination: &SaveDestination) -> &Path {
+        match destination {
+            SaveDestination::SaveAs {
+                resolved: Some(path),
+                ..
+            } => path,
+            _ => destination.path(),
+        }
+    }
+
     pub(super) fn new(
         destination: &mut SaveDestination,
         doc: &Document,
@@ -31,8 +44,8 @@ impl Reservation {
         match destination {
             // An original already has a fixed path. Validate it on the worker.
             SaveDestination::Original(path) => Ok(Self::Original(path.clone())),
-            // Pin the resolved picker path now. Opens during preflight must
-            // see the same reservation, even if the picker alias moves later.
+            // Update the original request even when inspection subsequently
+            // fails so a retry cannot silently change destinations.
             SaveDestination::SaveAs { .. } => destination.select(doc).map(Self::Selected),
         }
     }
@@ -46,6 +59,22 @@ impl Reservation {
 
     pub(super) fn confirm(&self) -> bool {
         matches!(self, Self::Selected(target) if target.confirm)
+    }
+
+    // An alias can move while the user considers an overwrite prompt. Use
+    // the same comparison as Retry, keeping the already inspected target
+    // (and its identity/byte expectations) for the actual atomic write.
+    pub(super) fn verify_alias(
+        doc: &Document,
+        requested: PathBuf,
+        target: &Target,
+    ) -> Result<(), SaveError> {
+        SaveDestination::SaveAs {
+            requested,
+            resolved: Some(target.path.clone()),
+        }
+        .select(doc)?;
+        Ok(())
     }
 
     pub(super) fn inspect(
@@ -78,6 +107,24 @@ impl Reservation {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn retry_reserves_the_first_resolved_target_even_when_the_requested_name_is_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let selected = dir.join("first.txt");
+        let requested = dir.join("other.txt");
+        let doc = Document::default();
+        let first = storage::select(&doc, &selected).unwrap();
+        assert!(Reservation::verify_alias(&doc, requested.clone(), &first).is_err());
+        let mut retry = SaveDestination::SaveAs {
+            requested,
+            resolved: Some(selected.clone()),
+        };
+        assert_eq!(Reservation::pending(&retry), selected);
+        assert!(Reservation::new(&mut retry, &doc).is_err());
+        assert_eq!(Reservation::pending(&retry), selected);
+    }
 
     #[test]
     fn original_path_is_reserved_before_checking_an_offline_directory() {

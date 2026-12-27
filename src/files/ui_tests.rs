@@ -42,13 +42,7 @@ fn profile_tab_workloads(cx: &mut TestAppContext) {
         cx.update_window(app.window.into(), |_, w, cx| {
             app.view.update(cx, |s, cx| {
                 let t = Instant::now();
-                for opened in &batch {
-                    assert!(
-                        !s.store.is_internal(
-                            opened.result.as_ref().unwrap().doc.path.as_deref().unwrap()
-                        )
-                    );
-                }
+                let batch = super::CheckedOpen::prepare(batch, &[], &s.store);
                 identity.push(t.elapsed().as_secs_f64() * 1000.);
                 s.tabs.clear();
                 s.layout.active = 0;
@@ -102,7 +96,7 @@ fn profile_tab_workloads(cx: &mut TestAppContext) {
         }
     }
     eprintln!(
-        "tabs32 median/p95 ms: disk {:?}, identity alone {:?}, apply incl. identity {:?}, visible switch+frame {:?}, full switch+frame {:?}",
+        "tabs32 median/p95 ms: disk {:?}, identity {:?}, apply after identity {:?}, visible switch+frame {:?}, full switch+frame {:?}",
         summary(disk),
         summary(identity),
         summary(apply),
@@ -407,6 +401,94 @@ fn opening_many_files_updates_recent_once_in_last_use_order(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn recent_open_keeps_an_entry_when_save_starts_during_read(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().canonicalize().unwrap().join("recent.txt");
+    fs::write(&file, "disk").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.remember(&file, cx);
+            s.open_recent(file.clone(), w, cx);
+            s.pending_save = Some(file.clone());
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.layout.recent, std::slice::from_ref(&file));
+            assert!(s.notice.is_some());
+            s.pending_save = None;
+            s.open_recent(file.clone(), w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "disk");
+}
+
+#[gpui_kit::test]
+fn open_checks_a_save_started_after_dispatch_including_its_hard_links(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let target = root.join("target.txt");
+    let alias = root.join("alias.txt");
+    let other = root.join("other.txt");
+    fs::write(&target, "before").unwrap();
+    fs::hard_link(&target, &alias).unwrap();
+    fs::write(&other, "other").unwrap();
+    let app = Fixture::new(cx, "draft");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open(vec![alias.clone(), other.clone()], w, cx);
+            // Hold this reservation across both worker callbacks.
+            s.pending_save = Some(target);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 2);
+        assert!(s.open_tab(&alias).is_none());
+        assert_eq!(s.open_tab(&other), Some(s.layout.active));
+    });
+}
+
+#[gpui_kit::test]
+fn open_rechecks_directory_aliases_when_a_draft_arrives_during_the_read(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    permissions::link_destination(tmp.path());
+    let file = source.join("same.txt");
+    let alias = tmp.path().join("destination").join("same.txt");
+    fs::write(&file, "disk").unwrap();
+    let mut doc = storage::read(&file).unwrap().0;
+    doc.path = Some(alias);
+    let app = Fixture::new(cx, "first");
+    let mut id = None;
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open(vec![file], w, cx);
+            s.append(doc, "keep me".into(), true, None, w, cx);
+            id = Some(s.tabs[1].id);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "keep me");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(Some(s.tabs[s.layout.active].id), id);
+        assert!(s.tabs[s.layout.active].dirty);
+    });
+}
+
+#[gpui_kit::test]
 fn repeated_open_paths_keep_first_tab_order_and_last_activation(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("A.txt");
@@ -659,13 +741,18 @@ fn save_race_blocked_close_checkpoints_a_missing_file_after_ime(cx: &mut TestApp
                 state.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
             });
             s.request_close(0, w, cx);
-            assert!(s.tabs[0].dirty && !s.native_dialog);
+            assert!(s.tabs[0].pending_close.is_some() && !s.native_dialog);
             query.update(cx, |state, cx| {
                 state.replace_text_in_range(None, "中", w, cx)
             });
         });
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(s.tabs[0].dirty && s.tabs[0].pending_close.is_none() && !s.native_dialog);
+    });
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
@@ -970,7 +1057,12 @@ fn open_in_a_watched_folder_rechecks_only_the_changed_resolved_path(cx: &mut Tes
             let unchanged = super::Opened::read(sibling.clone(), &[]);
             fs::write(&file, "newer").unwrap();
             s.simulate_watch_write(&file, w, cx);
-            s.accept_files(vec![unchanged, resolved], Some(opening), w, cx);
+            let batch = super::CheckedOpen::prepare(
+                vec![unchanged, resolved],
+                std::slice::from_ref(&existing),
+                &s.store,
+            );
+            s.accept_files(batch, Some(opening), w, cx);
             assert!(!s.watch.reading(s.tabs[0].id));
             assert!(!s.watch.reading(s.tabs[1].id));
             assert!(s.watch.reading(s.tabs[2].id));
@@ -1034,7 +1126,15 @@ fn save_race_preflight_blocks_a_late_alias_but_allows_an_unrelated_open(cx: &mut
             s.save(0, false, false, w, cx);
             assert_eq!(s.pending_save.as_ref(), Some(&original));
             assert!(s.tabs[0].saving);
-            // Deliver a batch that already finished reading before Save.
+            // Model the worker's reservation recheck for already-read bytes.
+            let opened = super::CheckedOpen::prepare(
+                opened
+                    .into_iter()
+                    .map(|o| o.exclude(s.pending_save.as_slice()))
+                    .collect(),
+                std::slice::from_ref(&original),
+                &s.store,
+            );
             s.accept_files(opened, None, w, cx);
             assert_eq!(s.tabs.len(), 2);
             assert!(s.open_tab(&alias).is_none());
@@ -1101,7 +1201,10 @@ fn save_race_missing_entry_behind_a_directory_alias_stays_reserved(cx: &mut Test
     assert_eq!(app.text(cx), "draft");
     cx.update(|cx| {
         let s = app.view.read(cx);
-        assert_eq!(s.open_tab(&target), Some(0));
+        assert!(storage::same_entry(
+            s.tabs[0].doc.path.as_ref().unwrap(),
+            &target
+        ));
         assert_eq!(s.tabs[0].doc.path.as_ref(), Some(&reserved));
         assert!(s.tabs[0].placeholder() && !s.tabs[0].dirty);
         assert!(s.tabs[1].dirty && s.tabs[1].doc.path.is_none());
@@ -1611,10 +1714,16 @@ fn batch_close_respects_pins_added_while_saving(cx: &mut TestAppContext) {
             assert_eq!(s.tabs.len(), 1);
             assert!(s.tabs[0].tools.pinned);
             s.request_close(0, w, cx);
-            assert!(s.open_tab(&file).is_none());
+            assert!(s.tabs[0].pending_close.is_some());
         });
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert_eq!(s.tabs.len(), 1);
+        assert!(s.tabs[0].doc.path.is_none());
+    });
 }
 
 #[gpui_kit::test]

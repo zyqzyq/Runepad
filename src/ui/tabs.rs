@@ -8,7 +8,15 @@ const NAME_LIMIT: f32 = 186.;
 const FOLDER_LIMIT: f32 = 104.;
 
 #[derive(Default)]
-pub(crate) struct CaptionCache(RefCell<Option<Measured>>);
+pub(crate) struct CaptionCache {
+    snapshot: RefCell<Option<Measured>>,
+    #[cfg(all(test, feature = "ui-tests"))]
+    strip_renders: std::cell::Cell<usize>,
+    #[cfg(all(test, feature = "ui-tests"))]
+    measurements: std::cell::Cell<usize>,
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) status_renders: std::cell::Cell<usize>,
+}
 
 struct Measured {
     font: Font,
@@ -23,7 +31,9 @@ impl CaptionCache {
     fn entries(&self, workspace: &Workspace, font: Font, w: &Window) -> Rc<[Caption]> {
         let scale = w.scale_factor();
         let tabs = &workspace.tabs;
-        if let Some(previous) = self.0.borrow().as_ref()
+        #[cfg(all(test, feature = "ui-tests"))]
+        self.strip_renders.set(self.strip_renders.get() + 1);
+        if let Some(previous) = self.snapshot.borrow().as_ref()
             && previous.font == font
             && previous.scale == scale
             && previous.entries.len() == tabs.len()
@@ -32,6 +42,8 @@ impl CaptionCache {
             return previous.entries.clone();
         }
         let mut hints = workspace.tab_hints();
+        #[cfg(all(test, feature = "ui-tests"))]
+        self.measurements.set(self.measurements.get() + tabs.len());
         let entries: Rc<[Caption]> = tabs
             .iter()
             .map(|tab| {
@@ -39,7 +51,7 @@ impl CaptionCache {
                 Caption::measure(tab, folder, &font, w)
             })
             .collect();
-        *self.0.borrow_mut() = Some(Measured {
+        *self.snapshot.borrow_mut() = Some(Measured {
             font,
             scale,
             entries: entries.clone(),
@@ -440,13 +452,59 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, px, size};
 
     #[gpui_kit::test]
+    fn cursor_steps_across_same_named_tabs_reuse_all_caption_widths(cx: &mut TestAppContext) {
+        let app = Fixture::new(cx, "0123456789abcdef".repeat(3).as_str());
+        cx.simulate_window_resize(app.window.into(), size(px(800.), px(600.)));
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                for _ in 1..32 {
+                    s.new_tab(w, cx);
+                }
+                for (i, t) in s.tabs.iter_mut().enumerate() {
+                    t.doc.path = Some(app._home.path().join(format!("{i}/log.txt")));
+                }
+                s.activate(0, w, cx);
+            });
+        })
+        .unwrap();
+        app.render(cx);
+        let counts = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let cache = &app.view.read(cx).tab_captions;
+                (
+                    cache.strip_renders.get(),
+                    cache.status_renders.get(),
+                    cache.measurements.get(),
+                )
+            })
+        };
+        let before = counts(cx);
+        for _ in 0..32 {
+            app.key(cx, "right");
+        }
+        let after = counts(cx);
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.tabs[0].editor.read(cx).cursor(), 32);
+        });
+        assert!(after.1 > before.1);
+        assert_eq!(after.2, before.2);
+        eprintln!(
+            "32 cursor steps: strip {}, status {}, captions measured {}",
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2
+        );
+    }
+
+    #[gpui_kit::test]
     fn caption_measurements_follow_names_order_and_scale_but_not_edits(cx: &mut TestAppContext) {
         let app = Fixture::new(cx, "notes");
         app.shortcut(cx, "n");
         let cached = |cx: &mut TestAppContext| {
             cx.update(|cx| {
                 let cache = &app.view.read(cx).tab_captions;
-                cache.0.borrow().as_ref().unwrap().entries.clone()
+                cache.snapshot.borrow().as_ref().unwrap().entries.clone()
             })
         };
         let initial = cached(cx);
