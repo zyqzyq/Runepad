@@ -99,7 +99,7 @@ impl Request {
             let path = self.paths[0].clone();
             let result = storage::read_as(&path, Some(label)).map(|(doc, text)| Loaded {
                 doc,
-                text,
+                text: text.into(),
                 dirty: false,
                 pos: None,
                 unavailable: None,
@@ -196,7 +196,7 @@ impl Staging {
         if self.next == self.rows.len() {
             // Publish once, in request order. Focus, MRU, watcher matching
             // and removal of an untouched scratch all depend on current UI.
-            return s.accept_ready(self.rows.into_iter(), Some(self.opening), w, cx);
+            return s.accept_ready(self.rows.into_iter(), Some(self.opening), None, w, cx);
         }
         cx.spawn_in(w, async move |weak, cx| {
             // A deferred callback can run in the same event-loop turn.

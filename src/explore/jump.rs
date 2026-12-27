@@ -233,7 +233,7 @@ impl Workspace {
                         .into_iter()
                         .map(|path| {
                             let line = menus::display_path(&path);
-                            Hit {
+                            Arc::new(Hit {
                                 source: Arc::new(Source {
                                     title: line.clone(),
                                     path: Some(path),
@@ -243,7 +243,7 @@ impl Workspace {
                                 start: 0,
                                 line,
                                 spans: vec![],
-                            }
+                            })
                         })
                         .collect();
                     p.rebuild_rows();

@@ -43,6 +43,91 @@ fn job(app: &Fixture, cx: &mut TestAppContext) -> Weak<OnceLock<Option<context::
     })
 }
 
+fn numbered() -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for i in 1..=180 {
+        writeln!(text, "{i}. 项目{i}").unwrap();
+    }
+    // A discontinuous number ends a run even in the same syntax list.
+    text.push_str("900. 保留\n\n");
+    text.push_str(&"prose ".repeat(5600));
+    text
+}
+
+#[gpui_kit::test]
+fn markdown_prepared_numbering_is_bound_to_the_caret_and_one_undo(cx: &mut TestAppContext) {
+    use std::fmt::Write;
+    let initial = numbered();
+    let app = markdown(cx, initial.clone());
+    let ready = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let tab = &app.view.read(cx).tabs[0];
+            let job = tab
+                .commands
+                .markdown_job(tab.revision, initial.len(), false)
+                .unwrap();
+            let pending = job.pending.as_ref().unwrap();
+            assert_eq!(pending.pos, tab.editor.read(cx).cursor());
+            !pending.edit.is_empty()
+        })
+    };
+    let first = "1. 项目1".len();
+    select(&app, cx, first..first);
+    let tree = job(&app, cx);
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert!(ready(cx));
+    assert_eq!(app.text(cx), initial);
+
+    let pos = initial.find("\n10. ").unwrap();
+    select(&app, cx, pos..pos);
+    assert!(!ready(cx));
+    assert!(tree.ptr_eq(&job(&app, cx)));
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert!(ready(cx));
+    app.key(cx, "enter");
+    let mut expected = format!("{}\n10. ", &initial[..pos]);
+    let caret = expected.len();
+    for i in 10..=180 {
+        write!(expected, "\n{}. 项目{i}", i + 1).unwrap();
+    }
+    expected.push_str(&initial[initial.find("\n900. ").unwrap()..]);
+    assert_eq!(app.text(cx), expected);
+    assert_eq!(app.selections(cx), vec![caret..caret]);
+    assert!(tree.upgrade().is_none());
+    app.shortcut(cx, "z");
+    assert_eq!(app.text(cx), initial);
+    assert_eq!(app.selections(cx), vec![pos..pos]);
+}
+
+#[gpui_kit::test]
+fn markdown_interrupted_numbering_discards_the_entire_edit(cx: &mut TestAppContext) {
+    let text = numbered();
+    let pos = "1. 项目1".len();
+    let app = markdown(cx, text.clone());
+    select(&app, cx, pos..pos);
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let tab = &app.view.read(cx).tabs[0];
+        let rope = tab.editor.read(cx).text();
+        let job = tab
+            .commands
+            .markdown_job(tab.revision, text.len(), false)
+            .unwrap();
+        let blocks = job.result.get().unwrap().as_ref().unwrap();
+        // Force cancellation after walking part of the numbered run.
+        assert!(blocks(rope, pos, false, &|| true).is_none());
+        let levels = blocks(rope, pos, false, &|| false).unwrap();
+        let checked = std::cell::Cell::new(false);
+        assert!(super::prepare(rope, pos, false, &levels, &|| checked.replace(true)).is_none());
+        assert!(checked.get());
+    });
+    assert_eq!(app.text(cx), text);
+}
+
 #[gpui_kit::test]
 fn markdown_cold_nested_numbering_and_immediate_backspace_undo(cx: &mut TestAppContext) {
     let prose = format!("{}\n", "前言".repeat(16)).repeat(180);

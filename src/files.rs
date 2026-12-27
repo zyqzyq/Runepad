@@ -12,7 +12,9 @@ use preflight::{Rejection, Reservation};
 
 struct Loaded {
     doc: Document,
-    text: String,
+    // Kit builds the editor Rope on the UI thread. Prepare its immutable
+    // string argument on the reader, including the allocation for long text.
+    text: SharedString,
     dirty: bool,
     // Positions and view offsets are only meaningful for the saved body.
     pos: Option<(u32, u32)>,
@@ -66,7 +68,7 @@ impl Loaded {
         let (doc, text) = storage::read(path).map_err(|e| format!("{} · {e}", path.display()))?;
         Ok(Self {
             doc,
-            text,
+            text: text.into(),
             dirty: false,
             pos: None,
             unavailable: None,
@@ -116,7 +118,7 @@ impl Loaded {
                                 over_open_limit: exceeds_open_limit(path),
                                 ..tab.doc
                             },
-                            text: String::new(),
+                            text: SharedString::default(),
                             dirty: false,
                             pos: None,
                             unavailable: Some(error),
@@ -128,7 +130,7 @@ impl Loaded {
         };
         Self {
             doc,
-            text,
+            text: text.into(),
             dirty,
             pos,
             unavailable: None,
@@ -304,6 +306,19 @@ impl Startup {
 }
 
 impl Workspace {
+    pub(super) fn append_prepared(
+        &mut self,
+        doc: Document,
+        text: SharedString,
+        dirty: bool,
+        restored: Option<(usize, (u32, u32))>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let tab = self.build_tab(doc, text, dirty, restored, w, cx);
+        self.tabs.push(tab);
+    }
+
     pub(super) fn startup(&mut self, work: Task<Startup>, w: &mut Window, cx: &mut Cx) {
         cx.spawn_in(w, async move |weak, cx| {
             let Startup {
@@ -321,12 +336,11 @@ impl Workspace {
                             if let Some(tab) = this.tabs.last_mut() {
                                 tab.pending_restore = Some(DeferredView { position, view });
                                 tab.baseline = None;
-                                tab.count = None;
                             }
                         }
                         Restored::Ready(t) => {
                             let missing = t.unavailable;
-                            this.append(
+                            this.append_prepared(
                                 t.doc,
                                 t.text,
                                 t.dirty,
@@ -361,10 +375,16 @@ impl Workspace {
                 this.layout.scratch.clear();
                 this.layout.tab_tools.clear();
                 this.loading = false;
-                if !this.tabs.is_empty() {
-                    this.activate(active, w, cx);
-                }
-                this.accept_files(opened, None, w, cx);
+                // Choose the final tab before activating. Even a transient
+                // activation would prewrap the entire restored large buffer.
+                let fallback = (!this.tabs.is_empty()).then_some(active);
+                this.accept_ready(
+                    opened.into_iter().map(ReadyOpen::new),
+                    None,
+                    fallback,
+                    w,
+                    cx,
+                );
                 if this.tabs.is_empty() {
                     this.new_tab(w, cx);
                 }
@@ -424,13 +444,14 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        self.accept_ready(batch.into_iter().map(ReadyOpen::new), opening, w, cx);
+        self.accept_ready(batch.into_iter().map(ReadyOpen::new), opening, None, w, cx);
     }
 
     fn accept_ready(
         &mut self,
         batch: impl ExactSizeIterator<Item = ReadyOpen>,
         opening: Option<watch::Opening>,
+        restored_active: Option<usize>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
@@ -486,9 +507,9 @@ impl Workspace {
                     let index = self.tabs.len();
                     active = Some(index);
                     if let Some(tab) = tab {
-                        self.install_tab(*tab, w, cx);
+                        self.tabs.push(*tab);
                     } else {
-                        self.append(t.doc, t.text, false, None, w, cx);
+                        self.append_prepared(t.doc, t.text, false, None, w, cx);
                     }
                     if recheck {
                         self.read_again(index, false, None, w, cx);
@@ -518,6 +539,10 @@ impl Workspace {
             self.remember_batch(recent, cx);
             self.activate(i, w, cx);
             self.sync_watch();
+        } else if let Some(i) = restored_active {
+            // All launch arguments failed or selected a read-only preview.
+            // Restore the editor first so the preview can retain focus.
+            self.activate(i, w, cx);
         }
         if let Some(path) = preview {
             if self.tabs.is_empty() {
@@ -688,7 +713,6 @@ impl Workspace {
         cx: &mut Cx,
     ) -> bool {
         let tab = &mut self.tabs[index];
-        let id = tab.id;
         let renamed = tab.doc.path != doc.path;
         tab.baseline = Some(baseline);
         tab.doc = doc;
@@ -705,7 +729,9 @@ impl Workspace {
         let settled = !tab.dirty && !composing;
         if tab.dirty {
             tab.revision += 1;
-            self.count_words(id, w, cx);
+            // Only the save point changed. The live editor may contain
+            // uncommitted IME text that cancellation removes silently.
+            self.schedule_revision_checks(index, w, cx);
         }
         if renamed {
             // A longer name (or a newly required parent hint on another
@@ -1537,8 +1563,7 @@ impl Workspace {
         tab.dirty = true;
         tab.revision += 1;
         tab.baseline = None;
-        let id = tab.id;
-        self.count_words(id, w, cx);
+        self.schedule_revision_checks(self.layout.active, w, cx);
         self.sync_title(w);
         self.schedule(cx);
         self.warn(

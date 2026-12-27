@@ -84,7 +84,9 @@ pub(super) struct Group {
 
 #[derive(Default)]
 pub(super) struct Report {
-    pub rows: Vec<Hit>,
+    // Immutable once published. Export workers share only the matching
+    // rows, without copying their lines or changing visible row indices.
+    pub rows: Vec<Arc<Hit>>,
     pub groups: Vec<Group>,
     pub matches: usize,
     pub skipped: usize,
@@ -112,10 +114,12 @@ impl Report {
         }
     }
 
+    pub fn matching(&self) -> impl Iterator<Item = &Arc<Hit>> {
+        self.rows.iter().filter(|h| !h.spans.is_empty())
+    }
+
     pub fn extract(&self) -> String {
-        self.rows
-            .iter()
-            .filter(|h| !h.spans.is_empty())
+        self.matching()
             .map(|h| h.line.as_str())
             .collect::<Vec<_>>()
             .join("\n")
@@ -156,7 +160,7 @@ impl Output<'_> {
             group.rows.end += 1;
             group.matches += matched;
         }
-        self.report.rows.push(hit);
+        self.report.rows.push(Arc::new(hit));
         if matched != 0 {
             self.publish();
         }

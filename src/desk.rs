@@ -307,7 +307,7 @@ impl TabTools {
     pub fn end_preedit(&mut self) {
         self.bulk.preedit = None;
     }
-    pub fn track(&mut self, event: &InputEditsEvent, previous: Option<&Rope>) {
+    pub fn track(&mut self, event: &InputEditsEvent, previous: &Rope) {
         let mut marks = self.marks.0.borrow_mut();
         let bulk = &mut self.bulk;
         let undo = bulk.replay.take();
@@ -339,10 +339,10 @@ impl TabTools {
                 local.new_end_byte -= tail;
                 local.start_position = text.offset_to_point(start);
                 local.new_end_position = text.offset_to_point(local.new_end_byte);
-                if let Some(before) = previous.filter(|t| {
-                    t.len() == edit.old_end_byte && t.lines_len() == edit.old_end_position.row + 1
-                }) {
-                    local.old_end_position = before.offset_to_point(local.old_end_byte);
+                if previous.len() == edit.old_end_byte
+                    && previous.lines_len() == edit.old_end_position.row + 1
+                {
+                    local.old_end_position = previous.offset_to_point(local.old_end_byte);
                 } else {
                     local.old_end_position.row = edit
                         .old_end_position

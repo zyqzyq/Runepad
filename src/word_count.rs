@@ -1,34 +1,114 @@
 //! Count individual CJK letters and word starts in other scripts. Each
 //! contribution depends on at most the two preceding Unicode scalars.
-use gpui_kit::component::input::{InputEditsEvent, Rope};
+use crate::{Cx, Workspace};
+use gpui_kit::{
+    AppContext, Task,
+    component::input::{InputEditsEvent, Rope},
+};
+use std::{sync::Arc, time::Duration};
 use unicode_normalization::char::is_combining_mark;
 
-#[derive(Default)]
+// Only the visible status bar needs a full recount. A stale worker has
+// only a weak reference, even after switching back to the same revision.
+pub(super) struct Job {
+    target: (usize, u64),
+    _owner: Arc<()>,
+    _task: Task<()>,
+}
+
+impl Workspace {
+    pub(super) fn count_active_words(&mut self, cx: &mut Cx) {
+        let tab = &self.tabs[self.layout.active];
+        let target = (tab.id, tab.revision);
+        if tab.words.is_some() || tab.placeholder() {
+            self.word_count = None;
+            return;
+        }
+        if self
+            .word_count
+            .as_ref()
+            .is_some_and(|job| job.target == target)
+        {
+            return;
+        }
+        let owner = Arc::new(());
+        let token = Arc::downgrade(&owner);
+        let text = tab.counter.committed().clone();
+        let delay = cx.background_executor().timer(Duration::from_millis(320));
+        let task = cx.spawn(async move |weak, cx| {
+            delay.await;
+            let stop = token.clone();
+            let count = cx
+                .background_spawn(async move { scan(&text, || stop.strong_count() == 0) })
+                .await;
+            let Some(count) = count else { return };
+            let _ = weak.update(cx, |s, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                s.word_count = None;
+                if let Some(tab) = s.tabs.get_mut(s.layout.active)
+                    && (tab.id, tab.revision) == target
+                {
+                    tab.words = Some(count);
+                    cx.notify();
+                } else if !s.tabs.is_empty() {
+                    // Recovering a missing file as a draft can advance the
+                    // revision without sending an editor change event.
+                    s.count_active_words(cx);
+                }
+            });
+        });
+        self.word_count = Some(Job {
+            target,
+            _owner: owner,
+            _task: task,
+        });
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;
+
 pub(super) struct Counter {
-    // One shared immutable rope, not a second mutable buffer.
-    previous: Option<Rope>,
-    pending: Option<usize>,
+    // Shared snapshot of the last committed edit. The live editor can
+    // temporarily include an IME candidate without advancing the revision.
+    committed: Rope,
+    pending: Option<(Rope, Option<usize>)>,
 }
 
 impl Counter {
-    pub(super) fn previous(&self) -> Option<&Rope> {
-        self.previous.as_ref()
+    pub(super) fn new(text: Rope) -> Self {
+        Self {
+            committed: text,
+            pending: None,
+        }
+    }
+
+    pub(super) fn committed(&self) -> &Rope {
+        &self.committed
     }
 
     pub(super) fn record(&mut self, event: &InputEditsEvent, words: Option<usize>) {
-        self.pending = None;
+        // A queued Change may already see the next IME candidate. Preserve
+        // this batch's final text even when it needs a full recount.
+        self.pending = event.edits().last().map(|(_, after)| {
+            let count = words.and_then(|n| self.incremental(event, n));
+            (after.clone(), count)
+        });
+    }
+
+    fn incremental(&self, event: &InputEditsEvent, mut count: usize) -> Option<usize> {
         let edits = event.edits();
-        if edits.is_empty() || edits.len() > 256 {
-            return;
+        if edits.len() > 256 {
+            return None;
         }
-        let (Some(mut previous), Some(mut count)) = (self.previous.as_ref(), words) else {
-            return;
-        };
+        let mut previous = &self.committed;
         // Kit emits whole-document replacements on IME commit. Keep those
         // and very large paste/replace-all operations off the UI thread.
         let mut budget = 64 * 1024;
         for (edit, after) in edits {
-            let Some(next) = updated(
+            count = updated(
                 count,
                 previous,
                 after,
@@ -36,24 +116,18 @@ impl Counter {
                 edit.old_end_byte,
                 edit.new_end_byte,
                 &mut budget,
-            ) else {
-                return;
-            };
-            count = next;
+            )?;
             previous = after;
         }
-        self.pending = Some(count);
-        self.previous = Some(previous.clone());
+        Some(count)
     }
 
     // Kit emits the immutable batch immediately before InputEvent::Change.
     // A missing batch (including a silent reload) requires a new baseline.
     pub(super) fn take(&mut self, live: &Rope) -> Option<usize> {
-        if let Some(count) = self.pending.take() {
-            return Some(count);
-        }
-        self.previous = Some(live.clone());
-        None
+        let (text, count) = self.pending.take().unwrap_or_else(|| (live.clone(), None));
+        self.committed = text;
+        count.or_else(|| (self.committed.len() == 0).then_some(0))
     }
 }
 
@@ -140,20 +214,40 @@ fn measure(text: &Rope, start: usize, end: usize) -> Option<usize> {
     Some(changed.chars().chain(right).map(|ch| tail.push(ch)).sum())
 }
 
-pub(super) fn full(text: &Rope) -> usize {
+fn scan(text: &Rope, cancelled: impl Fn() -> bool) -> Option<usize> {
     let mut tail = Tail::default();
     let mut words = 0;
     for chunk in text.chunks() {
+        if cancelled() {
+            return None;
+        }
         for ch in chunk.chars() {
             words += tail.push(ch);
         }
     }
-    words
+    Some(words)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full(text: &Rope) -> usize {
+        scan(text, || false).unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_recount_stops_between_chunks_without_a_partial_count() {
+        let text = Rope::from("中 one ".repeat(4096));
+        let checks = std::cell::Cell::new(0);
+        let result = scan(&text, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert_eq!(result, None);
+        assert_eq!(checks.get(), 2);
+        assert_eq!(full(&text), 8192);
+    }
 
     #[test]
     fn mixed_writing_counts_cjk_letters_and_other_words() {
@@ -261,6 +355,6 @@ mod tests {
         assert_eq!(updated(1, &text, &text, 0, 6, 6, &mut budget), None);
         assert_eq!(updated(1, &text, &text, 1, 1, 1, &mut budget), None);
         assert_eq!(updated(1, &text, &text, 0, 1, 2, &mut budget), None);
-        assert_eq!(Counter::default().take(&text), None);
+        assert_eq!(Counter::new(text.clone()).take(&text), None);
     }
 }

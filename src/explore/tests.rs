@@ -517,6 +517,158 @@ mod overlay {
     }
 
     #[gpui_kit::test]
+    fn large_export_only_writes_or_opens_on_a_ready_click(cx: &mut TestAppContext) {
+        // Split the line in the middle of a multibyte character at 64 KiB.
+        let expected = format!("hit {}\nhit two", "中🙂".repeat(9600));
+        let body = format!("before\n{expected}\nafter");
+        let app = Fixture::new(cx, &body);
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hit");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-context", cx))
+            .unwrap();
+        wait_for_results(&app, cx);
+        let copy = |cx: &mut TestAppContext| {
+            cx.update_window(app.window.into(), |_, w, cx| {
+                app.view.update(cx, |s, cx| {
+                    let panel = s.explore.panel.as_ref().unwrap();
+                    assert_eq!(panel.report.rows.len(), 4);
+                    assert!(matches!(&panel.export, Export::Ready(text) if text == &expected));
+                    s.collect_lines(false, w, cx);
+                    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+                    assert!(matches!(
+                        s.explore.panel.as_ref().unwrap().export,
+                        Export::Preparing { .. }
+                    ));
+                    cx.write_to_clipboard(ClipboardItem::new_string("later".into()));
+                    s.collect_lines(false, w, cx);
+                    s.collect_lines(true, w, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "later");
+                assert_eq!(app.view.read(cx).tabs.len(), 1);
+            });
+        };
+        copy(cx);
+        copy(cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                s.collect_lines(true, w, cx);
+                assert!(matches!(
+                    s.explore.saved.as_ref().unwrap().export,
+                    Export::Inline
+                ));
+            });
+        })
+        .unwrap();
+        assert_eq!(app.text(cx), expected);
+        recall(&app, cx);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert!(matches!(&panel.export, Export::Ready(text) if text == &expected));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn short_row_export_is_revoked_on_exclusion_stash_and_source_change(cx: &mut TestAppContext) {
+        let first = "hit one\n".repeat(520);
+        let second = "hit two\n".repeat(520);
+        let app = Fixture::new(cx, &first);
+        app.shortcut(cx, "n");
+        app.input(cx, &second);
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hit");
+        wait_for_results(&app, cx);
+        let pending = |panel: &Panel| {
+            let Export::Preparing { ticket, .. } = &panel.export else {
+                panic!("expected pending export");
+            };
+            Arc::downgrade(ticket)
+        };
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_mut().unwrap();
+                assert!(matches!(panel.export, Export::Ready(_)));
+                let source = panel.source_at(0).unwrap().clone();
+                panel.prepare_export(cx);
+                let old = pending(panel);
+                s.exclude_file(0, &source, w, cx);
+                assert!(old.upgrade().is_none());
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_mut().unwrap();
+                assert!(matches!(&panel.export, Export::Ready(text) if text == second.trim_end()));
+                panel.prepare_export(cx);
+                let old = pending(panel);
+                s.dismiss_explore(w, cx);
+                assert!(old.upgrade().is_none());
+            });
+        })
+        .unwrap();
+        app.render(cx);
+        app.input(cx, "edited ");
+        recall(&app, cx);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.report.matches, 0);
+            assert!(matches!(panel.export, Export::Inline));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn large_export_ignores_context_and_releases_on_new_query(cx: &mut TestAppContext) {
+        let body = format!("{}\nhit", "other ".repeat(12000));
+        let app = Fixture::new(cx, &body);
+        app.shortcut(cx, "shift-f");
+        app.input(cx, "hit");
+        cx.update_window(app.window.into(), |_, w, cx| w.click("explore-context", cx))
+            .unwrap();
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.report.rows.len(), 2);
+            assert!(matches!(panel.export, Export::Inline));
+        });
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let query = app
+                .view
+                .read(cx)
+                .explore
+                .panel
+                .as_ref()
+                .unwrap()
+                .query
+                .clone();
+            query.update(cx, |q, cx| q.set_value("other", w, cx));
+        })
+        .unwrap();
+        wait_for_results(&app, cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                let panel = s.explore.panel.as_mut().unwrap();
+                assert!(matches!(panel.export, Export::Ready(_)));
+                panel.prepare_export(cx);
+                panel.query.update(cx, |q, cx| q.set_value("hit", w, cx));
+            });
+        })
+        .unwrap();
+        wait_for_results(&app, cx);
+        cx.update(|cx| {
+            let panel = app.view.read(cx).explore.panel.as_ref().unwrap();
+            assert_eq!(panel.report.extract(), "hit");
+            assert!(matches!(panel.export, Export::Inline));
+        });
+    }
+
+    #[gpui_kit::test]
     fn enter_starts_at_first_match_after_leading_context(cx: &mut TestAppContext) {
         let app = Fixture::new(cx, "context\nhit\nend");
         app.shortcut(cx, "shift-f");

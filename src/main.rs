@@ -31,7 +31,7 @@ mod word_count;
 use gpui_kit::{
     component::{
         self, ActiveTheme, Theme, ThemeMode, TitleBar,
-        input::{EditorState, InputEvent, Position, Rope},
+        input::{EditorState, InputEvent, Position, Rope, RopeExt},
     },
     *,
 };
@@ -92,7 +92,7 @@ struct Tab {
     words: Option<usize>,
     counter: word_count::Counter,
     _events: [Subscription; 3],
-    count: Option<Task<()>>,
+    save_point_check: Option<Task<()>>,
 }
 
 impl Tab {
@@ -265,6 +265,7 @@ struct Workspace {
     layout: Layout,
     editor_font: SharedString,
     tabs: Vec<Tab>,
+    word_count: Option<word_count::Job>,
     next_id: usize,
     next_scratch: u64,
     store: Arc<Store>,
@@ -376,6 +377,7 @@ impl Workspace {
             editor_font: Self::resolve_font(&layout, cx),
             layout,
             tabs: vec![],
+            word_count: None,
             next_id: 0,
             next_scratch,
             checkpoints: Default::default(),
@@ -425,14 +427,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let tab = self.build_tab(doc, text, dirty, restored, w, cx);
-        self.install_tab(tab, w, cx);
+        self.append_prepared(doc, text.into(), dirty, restored, w, cx);
     }
 
     fn build_tab(
         &mut self,
         doc: Document,
-        text: String,
+        text: SharedString,
         dirty: bool,
         restored: Option<(usize, (u32, u32))>,
         w: &mut Window,
@@ -481,15 +482,18 @@ impl Workspace {
         });
         tools.attach(&editor, cx);
         if pos != (0, 0) {
+            // Restoring an offscreen caret must not focus each editor or
+            // start its blink timer. Only activate() picks the final focus.
             editor.update(cx, |s, cx| {
-                s.set_cursor_position(Position::new(pos.0, pos.1), w, cx)
+                let at = s.text().position_to_offset(&Position::new(pos.0, pos.1));
+                s.set_selected_range(at..at, cx);
             });
         }
         let edits = cx.subscribe(
             &editor,
             move |this, _, evt: &component::input::InputEditsEvent, _| {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.tools.track(evt, tab.counter.previous());
+                    tab.tools.track(evt, tab.counter.committed());
                     tab.counter.record(evt, tab.words);
                 }
             },
@@ -514,7 +518,7 @@ impl Workspace {
                         .update(cx, |s, cx| desk::apply_language(s, lang, w, cx));
                 }
                 this.notice = None;
-                this.count_words(id, w, cx);
+                this.refresh_text_stats(id, w, cx);
                 // Kit can notify observers before emitting Change. Re-index
                 // after advancing the revision, including replace-all/undo.
                 if this
@@ -578,7 +582,10 @@ impl Workspace {
                 }
             }
         });
-        let baseline = (!dirty).then(|| editor.read(cx).text().clone());
+        // Bookmark tracking needs the initial snapshot even if this tab
+        // never becomes active and no word count is requested.
+        let body = editor.read(cx).text().clone();
+        let baseline = (!dirty).then(|| body.clone());
         Tab {
             tools,
             changes: Default::default(),
@@ -597,57 +604,59 @@ impl Workspace {
             discard_generation: 0,
             saving: false,
             pending_close: None,
-            words: None,
-            counter: Default::default(),
+            words: (body.len() == 0).then_some(0),
+            counter: word_count::Counter::new(body),
             _events: [change, observe, edits],
-            count: None,
+            save_point_check: None,
         }
     }
 
-    fn install_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Cx) {
-        let id = tab.id;
-        self.tabs.push(tab);
-        self.count_words(id, w, cx);
-    }
-
-    fn count_words(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
-        let Some(tab) = self.tabs.iter_mut().rev().find(|t| t.id == id) else {
+    fn refresh_text_stats(&mut self, id: usize, w: &mut Window, cx: &mut Cx) {
+        let Some((index, tab)) = self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == id) else {
             return;
         };
+        tab.words = tab.counter.take(tab.editor.read(cx).text());
+        self.schedule_revision_checks(index, w, cx);
+    }
+
+    fn schedule_revision_checks(&mut self, index: usize, w: &mut Window, cx: &mut Cx) {
+        let tab = &mut self.tabs[index];
+        let id = tab.id;
         let rev = tab.revision;
-        let rope = tab.editor.read(cx).text().clone();
-        let incremental = tab.counter.take(&rope);
-        tab.words = incremental;
-        let baseline = tab.dirty.then(|| tab.baseline.clone()).flatten();
-        if incremental.is_some() && baseline.as_ref().is_none_or(|b| b.len() != rope.len()) {
-            tab.count = None;
-            return;
-        }
-        let delay = cx.background_executor().timer(Duration::from_millis(320));
-        tab.count = Some(cx.spawn_in(w, async move |weak, cx| {
-            delay.await;
-            let (count, at_save_point) = cx
-                .background_spawn(async move {
-                    let words = incremental.unwrap_or_else(|| word_count::full(&rope));
-                    (words, baseline.as_ref() == Some(&rope))
-                })
-                .await;
-            let _ = weak.update_in(cx, |this, w, cx| {
-                if let Some(t) = this
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.id == id && t.revision == rev)
-                {
-                    t.words = Some(count);
-                    if at_save_point && !t.saving && t.baseline.is_some() {
-                        t.dirty = false;
-                        this.sync_title(w);
-                        this.schedule(cx);
+        let rope = tab.counter.committed();
+        let baseline = tab
+            .baseline
+            .as_ref()
+            .filter(|b| tab.dirty && b.len() == rope.len())
+            .cloned();
+        // Undo may return a background tab to its save point. This check
+        // belongs to the tab and must survive a switch of the status bar.
+        tab.save_point_check = baseline.map(|baseline| {
+            let rope = rope.clone();
+            let delay = cx.background_executor().timer(Duration::from_millis(320));
+            cx.spawn_in(w, async move |weak, cx| {
+                delay.await;
+                let at_save_point = cx.background_spawn(async move { baseline == rope }).await;
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if let Some(t) = this
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == id && t.revision == rev)
+                    {
+                        t.save_point_check = None;
+                        if at_save_point && t.dirty && !t.saving && t.baseline.is_some() {
+                            t.dirty = false;
+                            this.sync_title(w);
+                            this.schedule(cx);
+                            cx.notify();
+                        }
                     }
-                    cx.notify();
-                }
-            });
-        }));
+                });
+            })
+        });
+        if self.layout.active == index {
+            self.count_active_words(cx);
+        }
     }
 
     fn sync_title(&self, w: &mut Window) {
@@ -702,6 +711,7 @@ impl Workspace {
         }
         self.title_menu = None;
         self.layout.active = index;
+        self.count_active_words(cx);
         let tab = &self.tabs[index];
         self.reveal_tab(index);
         self.prewrap_active(w, cx);

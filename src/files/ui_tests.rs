@@ -132,6 +132,71 @@ fn inactive_file(doc: storage::Document) -> Snapshot<String> {
 }
 
 #[gpui_kit::test]
+fn startup_command_file_defers_prewrap_of_the_restored_large_draft(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = batch_files(dir.path(), 2);
+    let mut saved = inactive_file(storage::read(&paths[0]).unwrap().0);
+    saved.tabs[1].draft = Some("0123456789abcde\n".repeat(crate::LARGE / 16));
+    let app = Fixture::with_launch(
+        cx,
+        saved,
+        vec![paths[0].clone(), paths[1].clone(), paths[0].clone()],
+    );
+    assert_eq!(app.text(cx), "document 0");
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            assert_eq!(s.layout.active, 0);
+            assert_eq!(s.layout.recent, paths);
+            assert_eq!(s.tabs.len(), 3);
+            assert_eq!(s.tabs[0].editor.read(cx).selections(), [(1..5, true)]);
+            let draft = &s.tabs[1];
+            assert!(draft.dirty);
+            let state = draft.editor.read(cx);
+            assert_eq!(state.text().len(), crate::LARGE);
+            assert_eq!(state.display_map().text().len(), 0);
+            s.activate(1, w, cx);
+            let state = s.tabs[1].editor.read(cx);
+            assert_eq!(state.display_map().text().len(), crate::LARGE);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn startup_failed_or_preview_only_opens_keep_the_saved_active_tab(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.txt");
+    let log = dir.path().join("large.log");
+    fs::write(&log, "example\n".repeat(17_000)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(storage::OPEN_LIMIT + 1)
+        .unwrap();
+    for preview in [false, true] {
+        let mut paths = vec![missing.clone()];
+        if preview {
+            paths.push(log.clone());
+        }
+        let mut saved = inactive_file(crate::Document::default());
+        saved.tabs[0].draft = Some("other".into());
+        let app = Fixture::with_launch(cx, saved, paths);
+        assert_eq!(app.text(cx), "draft");
+        cx.update_window(app.window.into(), |_, w, cx| {
+            let s = app.view.read(cx);
+            assert_eq!(s.layout.active, 1);
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.layout.recent.is_empty());
+            assert_eq!(s.previewer.browser_focused(w, cx), preview);
+            assert_eq!(s.tabs[1].editor.focus_handle(cx).is_focused(w), !preview);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn opening_and_closing_under_a_live_tab_filter_never_redirects_typing(cx: &mut TestAppContext) {
     use gpui_kit::test::TestWindowExt;
     let dir = tempfile::tempdir().unwrap();
@@ -369,6 +434,49 @@ fn batch_files(dir: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
             p.canonicalize().unwrap()
         })
         .collect()
+}
+
+#[gpui_kit::test]
+fn prepared_open_and_reload_keep_unicode_encoding_and_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prepared.txt");
+    let write = |line: &str| {
+        let text = format!("{line}\n").repeat(4096);
+        fs::write(&file, format!("\u{feff}{}", text.replace('\n', "\r\n"))).unwrap();
+        text
+    };
+    let original = write("中文 🙂 first");
+    let app = Fixture::with_tab(cx, crate::Document::default(), None);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open(vec![file.clone()], w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(app.text(cx) == original);
+    let editor = cx.update(|cx| app.view.read(cx).tabs[0].editor.entity_id());
+    // The first recheck must not replace the buffer. An equal-sized rewrite
+    // still changes its fingerprint and updates the same editor exactly once.
+    for (revision, expected) in [(0, "中文 🙂 first"), (1, "中文 🙂 other")] {
+        let expected = write(expected);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view
+                .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(app.text(cx) == expected);
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            let tab = &s.tabs[0];
+            assert_eq!(tab.editor.entity_id(), editor);
+            assert_eq!(tab.revision, revision);
+            assert_eq!(tab.doc.encoding, "UTF-8-BOM");
+            assert_eq!(tab.doc.eol, "CRLF");
+            assert!(!tab.dirty);
+            assert!(tab.baseline.as_ref() == Some(tab.editor.read(cx).text()));
+        });
+    }
 }
 
 #[gpui_kit::test]

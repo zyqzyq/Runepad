@@ -45,15 +45,31 @@ impl Fixture {
     }
 
     pub(super) fn with_snapshot(cx: &mut TestAppContext, saved: Snapshot<String>) -> Self {
+        Self::with_launch(cx, saved, vec![])
+    }
+
+    pub(super) fn with_launch(
+        cx: &mut TestAppContext,
+        saved: Snapshot<String>,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Self {
         cx.update(|cx| {
             gpui_kit::init(cx);
             ui::bind(cx);
             search::bind(cx);
         });
-        Self::open(cx, saved)
+        Self::open_paths(cx, saved, paths)
     }
 
     fn open(cx: &mut TestAppContext, saved: Snapshot<String>) -> Self {
+        Self::open_paths(cx, saved, vec![])
+    }
+
+    fn open_paths(
+        cx: &mut TestAppContext,
+        saved: Snapshot<String>,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let owner = instance::Instance::acquire(home.path(), &[])
             .unwrap()
@@ -66,7 +82,7 @@ impl Fixture {
                 &store,
                 saved.tabs,
                 saved.layout.active,
-                vec![],
+                paths,
                 cx.background_executor(),
             );
             let workspace =

@@ -1,6 +1,6 @@
 use super::*;
 use component::{
-    Selectable, Sizable,
+    Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::Input,
@@ -373,6 +373,7 @@ impl Workspace {
         let choices = panel.location.is_some();
         let title = self.tr("跨文件查找", "Search files");
         let busy = panel.job.is_some();
+        let preparing = matches!(panel.export, Export::Preparing { .. });
         let names = scope == Scope::Names;
         let folders = matches!(scope, Scope::Folders | Scope::Names);
         let lines = scope == Scope::Lines;
@@ -427,6 +428,9 @@ impl Workspace {
         };
         let summary = if panel.rows.is_empty() {
             self.tr("Esc 关闭", "Esc to close").to_owned()
+        } else if preparing && panel.note.is_none() {
+            self.tr("正在准备匹配行…", "Preparing matching lines…")
+                .to_owned()
         } else if !choices && !panel.complete() {
             format!("{} · {}", note, report.matches)
         } else if report.limited && panel.note.is_none() {
@@ -775,6 +779,7 @@ impl Workspace {
                         |row| {
                             row.child(
                                 Button::new("copy-matches")
+                                    .disabled(preparing)
                                     .small()
                                     .compact()
                                     .ghost()
@@ -785,6 +790,7 @@ impl Workspace {
                             )
                             .child(
                                 Button::new("open-matches")
+                                    .disabled(preparing)
                                     .small()
                                     .compact()
                                     .ghost()

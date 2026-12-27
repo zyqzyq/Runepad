@@ -1,6 +1,7 @@
 //! A read-only search overlay, independent of the per-tab find/replace state.
 //! Queries, excerpts and decorations stay in memory and out of checkpoints.
 mod engine;
+mod export;
 mod jump;
 mod recall;
 #[cfg(test)]
@@ -13,6 +14,7 @@ use component::{
     input::{self, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle},
 };
 use engine::{Batch, Buffer, Invalid, Mode, Options, Report, Request, Version};
+use export::Export;
 use std::sync::atomic::{AtomicBool, Ordering};
 use ui::Palette;
 
@@ -63,6 +65,7 @@ struct Panel {
     job: Option<Task<()>>,
     cancelled: Arc<AtomicBool>,
     report: Report,
+    export: Export,
     // Collapsing a group changes only the visible list. Copy and export
     // still use all matching lines, excluding headers and context.
     rows: Vec<ResultRow>,
@@ -183,6 +186,7 @@ impl Panel {
     fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.job = None;
+        self.export = Export::Inline;
     }
 }
 
@@ -326,6 +330,7 @@ impl Workspace {
             job: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             report: Report::default(),
+            export: Export::Inline,
             rows: Vec::new(),
             collapsed: Default::default(),
             folded_files: Default::default(),
@@ -507,6 +512,7 @@ impl Workspace {
                         p.append(tail);
                     }
                     p.job = None;
+                    p.prepare_export(cx);
                     cx.notify();
                 }
             });
@@ -568,7 +574,7 @@ impl Workspace {
     }
 
     fn collect_lines(&mut self, open: bool, w: &mut Window, cx: &mut Cx) {
-        if !self.can_explore(w, cx) || self.prune_explore() {
+        if !self.can_explore(w, cx) || self.prune_explore(cx) {
             cx.notify();
             return;
         }
@@ -576,16 +582,25 @@ impl Workspace {
         let Some(p) = &mut self.explore.panel else {
             return;
         };
-        if !p.complete() || p.report.matches == 0 {
+        if !p.complete() || p.report.matches == 0 || p.scope == Scope::Names {
             return;
         }
-        let text = p.report.extract();
+        // A worker must never overwrite a newer clipboard item, redirect
+        // input or open a tab. Only consume the prepared text on a click.
+        let text = match &mut p.export {
+            Export::Inline => p.report.extract(),
+            Export::Preparing { .. } => return,
+            Export::Ready(text) => std::mem::take(text),
+        };
         if open {
             self.explore.stash();
             self.append(Document::default(), text, true, None, w, cx);
             self.activate(self.tabs.len() - 1, w, cx);
         } else {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if matches!(p.export, Export::Ready(_)) {
+                p.prepare_export(cx);
+            }
             if !p.report.limited {
                 p.note = Some(copied);
             }

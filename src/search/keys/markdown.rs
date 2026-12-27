@@ -5,6 +5,7 @@ use component::highlighter::{LanguageConfig, LanguageRegistry, SyntaxHighlighter
 use std::{
     borrow::Cow,
     sync::{Once, OnceLock},
+    time::Instant,
 };
 mod context;
 #[cfg(all(test, feature = "ui-tests"))]
@@ -14,6 +15,7 @@ use context::Layer;
 const BLOCKS: &str = "runepad-markdown-blocks";
 const PREPARE_MIN: usize = 32 * 1024;
 const PAUSE: Duration = Duration::from_millis(160);
+const KEY_BUDGET: Duration = Duration::from_millis(8);
 
 // Marker commands use the Markdown block grammar, never highlighting or
 // injections. Avoid parsing every inline span and fenced language again.
@@ -32,10 +34,21 @@ pub(super) fn register() {
 
 // The tab owns its jobs. A background parser can only publish to that exact
 // job's cell, even when the same tab is reactivated at the same revision.
+#[derive(Default)]
 struct Job {
     result: Arc<OnceLock<Option<context::Blocks>>>,
+    pending: Option<Pending>,
+}
+
+// A syntactic tree is valid across caret moves. A replacement is valid for
+// exactly one caret on that tree. Only Enter can consume it, never a callback.
+struct Pending {
+    pos: usize,
+    edit: async_channel::Receiver<Edit>,
     _task: Task<()>,
 }
+
+type Edit = (edits::Prepared, usize);
 
 pub(super) struct Cache {
     revision: u64,
@@ -74,19 +87,27 @@ impl Workspace {
             return;
         }
         let revision = tab.revision;
-        let eof = state.cursor() == len;
-        if tab.commands.markdown_job(revision, len, eof).is_some()
-            || !state.selected_range().is_empty()
-            || !context::eligible(state, false)
-        {
-            return;
-        }
+        let pos = state.cursor();
+        let eof = pos == len;
         let cache = &mut tab.commands.markdown;
         if cache
             .as_ref()
             .is_some_and(|c| c.revision != revision || c.len != len)
         {
             *cache = None;
+        }
+        let eligible = state.selected_range().is_empty()
+            && context::eligible(state, false)
+            && state.selections().len() == 1;
+        if let Some(cache) = cache {
+            for job in cache.jobs.iter_mut().flatten() {
+                if !eligible || job.pending.as_ref().is_some_and(|p| p.pos != pos) {
+                    job.pending = None;
+                }
+            }
+        }
+        if !eligible {
+            return;
         }
         let cache = cache.get_or_insert_with(|| {
             Box::new(Cache {
@@ -95,22 +116,37 @@ impl Workspace {
                 jobs: [None, None],
             })
         });
+        let job = cache.jobs[usize::from(eof)].get_or_insert_with(Job::default);
+        if job.pending.is_some() || matches!(job.result.get(), Some(None)) {
+            return;
+        }
         let text = state.text().clone();
-        let result = Arc::new(OnceLock::new());
-        let owner = Arc::downgrade(&result);
+        let owner = Arc::downgrade(&job.result);
+        let (send, edit) = async_channel::bounded(1);
         let pause = cx.background_executor().timer(PAUSE);
         let task = cx.background_spawn(async move {
             pause.await;
-            if owner.strong_count() == 0 {
+            let Some(result) = owner.upgrade() else {
                 return;
-            }
-            let blocks = context::parse(&text, eof, Duration::from_millis(50));
-            if let Some(slot) = owner.upgrade() {
-                let _ = slot.set(blocks);
+            };
+            // Only workers initialize this cell. The UI uses get() and
+            // never waits for a parse or a prepared replacement.
+            let blocks =
+                result.get_or_init(|| context::parse(&text, eof, Duration::from_millis(50)));
+            let stopped = || send.is_closed();
+            if !eof
+                && !stopped()
+                && let Some(blocks) = blocks
+                && let Some(levels) = blocks(&text, pos, false, &stopped)
+                && levels.iter().any(|level| level.large_run(pos))
+                && let Some(edit) = prepare(&text, pos, false, &levels, &stopped)
+            {
+                let _ = send.try_send(edit);
             }
         });
-        cache.jobs[usize::from(eof)] = Some(Job {
-            result,
+        job.pending = Some(Pending {
+            pos,
+            edit,
             _task: task,
         });
     }
@@ -130,23 +166,14 @@ impl Workspace {
         }
         let text = state.text();
         let pos = state.cursor();
-        let eof = pos == text.len();
-        let ready = tab
+        let job = tab
             .commands
-            .markdown_job(tab.revision, text.len(), eof)
-            .and_then(|job| job.result.get());
-        // Never wait on a job or replay the key after it finishes. If we
-        // cannot establish the context in time, Kit handles the original key.
-        let levels = match ready {
-            Some(Some(blocks)) => blocks(text, pos, backspace),
-            Some(None) => None,
-            None => context::cold(text, pos, backspace),
-        };
-        let Some(levels) = levels else {
-            return;
-        };
-        let mut changes = edits::Changes::default();
-        let Some(caret) = plan(state, backspace, &levels, &mut changes) else {
+            .markdown_job(tab.revision, text.len(), pos == text.len());
+        let ready = job
+            .and_then(|job| job.pending.as_ref())
+            .filter(|p| !backspace && p.pos == pos)
+            .and_then(|p| p.edit.try_recv().ok());
+        let Some((changes, caret)) = ready.or_else(|| inline(text, pos, backspace, job)) else {
             return;
         };
         cx.stop_propagation();
@@ -189,6 +216,36 @@ impl Workspace {
     }
 }
 
+// No partial renumbering or deferred key replay. Losing the race against the
+// deadline lets Kit handle this very key once, before any mutation starts.
+fn inline(text: &Rope, pos: usize, backspace: bool, job: Option<&Job>) -> Option<Edit> {
+    let deadline = Instant::now() + KEY_BUDGET;
+    let stopped = || Instant::now() >= deadline;
+    let levels = match job.and_then(|job| job.result.get()) {
+        Some(Some(blocks)) => blocks(text, pos, backspace, &stopped),
+        Some(None) => None,
+        None => context::cold(text, pos, backspace, deadline),
+    }?;
+    let large = levels.iter().any(|level| level.large_run(pos));
+    prepare(text, pos, backspace, &levels, &|| large && stopped())
+}
+
+fn prepare(
+    text: &Rope,
+    pos: usize,
+    backspace: bool,
+    levels: &[Layer],
+    stopped: &dyn Fn() -> bool,
+) -> Option<Edit> {
+    let mut changes = edits::Changes::default();
+    let caret = plan(text, pos, backspace, levels, &mut changes, stopped)?;
+    let edit = changes.prepare(text, stopped);
+    if matches!(edit, edits::Prepared::Empty) || stopped() {
+        return None;
+    }
+    Some((edit, caret))
+}
+
 // In a nested list, continuation columns are spaces except where a quote
 // marker has to be carried forward. Empty separator lines omit final padding.
 fn padding(parents: &[Layer], width: usize, prefix: &[u8]) -> String {
@@ -213,14 +270,14 @@ fn padding(parents: &[Layer], width: usize, prefix: &[u8]) -> String {
 }
 
 fn plan(
-    state: &EditorState,
+    text: &Rope,
+    pos: usize,
     backspace: bool,
     levels: &[Layer],
     changes: &mut edits::Changes,
+    stopped: &dyn Fn() -> bool,
 ) -> Option<usize> {
     let (current, parents) = levels.split_last()?;
-    let text = state.text();
-    let pos = state.cursor();
     let point = text.offset_to_point(pos);
     let row = point.row;
     let start = pos - point.column;
@@ -283,9 +340,9 @@ fn plan(
         }
         let caret = start + from + value.len();
         changes.push(start + from..pos, value);
-        current.renumber(changes, false);
+        current.renumber(changes, false, stopped)?;
         if let Some(p) = parents.last() {
-            p.renumber(changes, true)
+            p.renumber(changes, true, stopped)?;
         }
         return Some(caret);
     }
@@ -329,7 +386,7 @@ fn plan(
     let from = start + line.get(..point.column)?.trim_end().len();
     let caret = from + insert.len();
     changes.push(from..pos, insert);
-    current.renumber(changes, true);
+    current.renumber(changes, true, stopped)?;
     Some(caret)
 }
 

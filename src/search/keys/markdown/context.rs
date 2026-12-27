@@ -2,7 +2,9 @@
 //! within the ASCII marker prefix. All document offsets remain UTF-8 offsets.
 use super::*;
 use regex::Regex;
-use std::{sync::LazyLock, time::Instant};
+use std::sync::LazyLock;
+
+const RUN_CHECK: usize = 64;
 
 static PREFIX: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^( *)(?:(>)( ?)|([0-9]{1,9})([.)])( *)|([-+*])((?: {1,4}\[[xX ]\])?)( +))").ok()
@@ -73,11 +75,28 @@ impl Layer {
         ))
     }
 
-    pub fn renumber(&self, changes: &mut edits::Changes, increase: bool) {
-        for (range, number) in &self.following {
+    pub(super) fn large_run(&self, pos: usize) -> bool {
+        self.following.len() >= RUN_CHECK
+            || self
+                .following
+                .last()
+                .is_some_and(|(range, _)| range.end.saturating_sub(pos) >= 64 * 1024)
+    }
+
+    pub(super) fn renumber(
+        &self,
+        changes: &mut edits::Changes,
+        increase: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        for (i, (range, number)) in self.following.iter().enumerate() {
+            if i.is_multiple_of(RUN_CHECK) && stopped() {
+                return None;
+            }
             let new = if increase { number + 1 } else { number - 1 };
             changes.push(range.clone(), new.to_string());
         }
+        Some(())
     }
 }
 
@@ -212,8 +231,12 @@ fn cold_window(text: &Rope, pos: usize, deadline: Instant) -> Option<Range<usize
     candidate.then_some(span)
 }
 
-pub(super) fn cold(text: &Rope, pos: usize, backspace: bool) -> Option<Vec<Layer>> {
-    let deadline = Instant::now() + Duration::from_millis(8);
+pub(super) fn cold(
+    text: &Rope,
+    pos: usize,
+    backspace: bool,
+    deadline: Instant,
+) -> Option<Vec<Layer>> {
     let span = if text.len() >= PREPARE_MIN {
         cold_window(text, pos, deadline)?
     } else {
@@ -228,7 +251,9 @@ pub(super) fn cold(text: &Rope, pos: usize, backspace: bool) -> Option<Vec<Layer
     };
     let budget = deadline.checked_duration_since(Instant::now())?;
     let blocks = parse(input, pos == text.len(), budget)?;
-    let mut levels = blocks(input, pos - span.start, backspace)?;
+    let mut levels = blocks(input, pos - span.start, backspace, &|| {
+        Instant::now() >= deadline
+    })?;
     if span.start != 0 {
         let rows = text.offset_to_point(span.start).row;
         for layer in &mut levels {
@@ -244,7 +269,8 @@ pub(super) fn cold(text: &Rope, pos: usize, backspace: bool) -> Option<Vec<Layer
 
 // As in syntax::Structure, hold just Kit's immutable tree. The highlighter
 // and temporary input can be released as soon as the parse has finished.
-pub(super) type Blocks = Box<dyn Fn(&Rope, usize, bool) -> Option<Vec<Layer>> + Send + Sync>;
+pub(super) type Blocks =
+    Box<dyn Fn(&Rope, usize, bool, &dyn Fn() -> bool) -> Option<Vec<Layer>> + Send + Sync>;
 
 pub(super) fn parse(text: &Rope, eof: bool, budget: Duration) -> Option<Blocks> {
     let parser = if eof {
@@ -257,7 +283,10 @@ pub(super) fn parse(text: &Rope, eof: bool, budget: Duration) -> Option<Blocks> 
         syntax::parse(BLOCKS, text, budget)?
     };
     let tree = parser.tree()?.clone();
-    Some(Box::new(move |text, pos, backspace| {
+    Some(Box::new(move |text, pos, backspace, stopped| {
+        // Enter may traverse this revision while a worker prepares the
+        // same run. Tree-sitter requires a shallow copy per traversal.
+        let tree = tree.clone();
         let point = text.offset_to_point(pos);
         let line_start = pos - point.column;
         let mut current = tree
@@ -299,6 +328,12 @@ pub(super) fn parse(text: &Rope, eof: bool, budget: Duration) -> Option<Blocks> 
                         return None;
                     }
                     while cursor.goto_next_sibling() {
+                        if layer.following.len() >= RUN_CHECK
+                            && layer.following.len().is_multiple_of(RUN_CHECK)
+                            && stopped()
+                        {
+                            return None;
+                        }
                         let item = cursor.node();
                         if !item.is_named() {
                             continue;

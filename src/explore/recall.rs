@@ -11,6 +11,7 @@ impl Explore {
             && !panel.report.rows.is_empty()
         {
             panel.previous = None;
+            panel.export = Export::Inline;
             if panel.job.is_some() {
                 panel.cancel();
             }
@@ -144,7 +145,7 @@ impl Panel {
 impl Workspace {
     // Unsaved text from an edited/closed tab must not reappear on reopening
     // the results or get exported from an obsolete snapshot.
-    pub(super) fn prune_explore(&mut self) -> bool {
+    pub(super) fn prune_explore(&mut self, cx: &mut Cx) -> bool {
         let message = self.tr(
             "已移除有变化的文档，请刷新查找。",
             "Changed documents removed. Refresh the search.",
@@ -162,6 +163,7 @@ impl Workspace {
         );
         if changed {
             p.note = Some(message);
+            p.prepare_export(cx);
         }
         changed
     }
@@ -185,7 +187,11 @@ impl Workspace {
             query.select_all(w, cx);
         });
         self.explore.panel = Some(*saved);
-        self.prune_explore();
+        if !self.prune_explore(cx)
+            && let Some(panel) = &mut self.explore.panel
+        {
+            panel.prepare_export(cx);
+        }
         cx.notify();
     }
 
@@ -242,6 +248,7 @@ impl Workspace {
             return;
         }
         panel.remove_sources(|s| Arc::ptr_eq(s, source));
+        panel.prepare_export(cx);
         panel.note = None;
         panel.query.focus_handle(cx).focus(w, cx);
         cx.notify();

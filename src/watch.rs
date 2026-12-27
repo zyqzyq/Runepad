@@ -817,7 +817,11 @@ impl Workspace {
                 }
                 Ok(Some((doc, body)))
             };
-            load().map_err(|message| ReadFailure {
+            // Match the editor's set_value argument before returning to the
+            // foreground. An unchanged fingerprint still yields no body.
+            let loaded =
+                load().map(|change| change.map(|(doc, text)| (doc, SharedString::from(text))));
+            loaded.map_err(|message| ReadFailure {
                 message,
                 over_open_limit: placeholder && !probe && files::exceeds_open_limit(&path),
                 // A manual reload can beat the watcher. Preserve the only
@@ -1022,7 +1026,7 @@ impl Workspace {
                 tab.prune_bookmarks(cx);
                 tab.revision += 1;
                 let name = tab.name();
-                this.count_words(id, w, cx);
+                this.refresh_text_stats(id, w, cx);
                 if active {
                     if pending {
                         this.prewrap_active(w, cx);
