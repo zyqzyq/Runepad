@@ -7,13 +7,18 @@ $new = Join-Path $temp 'new.xml'
 $old = Join-Path $temp 'old.xml'
 $scriptPath = Join-Path $PSScriptRoot 'write-manifest.ps1'
 $publisher = 'CN=Runepad Upgrade Test'
+[xml]$template = Get-Content -Raw -LiteralPath "$root/packaging/windows/Package.appxmanifest"
+$packageVersion = $template.Package.Identity.Version
 & $scriptPath -Destination $new -Publisher $publisher
 [xml]$baseline = Get-Content -LiteralPath $new -Raw
 
-function Assert-DesktopManifest([xml]$Manifest) {
+function Assert-DesktopManifest([xml]$Manifest, [string]$ExpectedVersion) {
     $app = $Manifest.Package.Applications.Application
     $capabilities = $Manifest.Package.Capabilities.SelectNodes('*')
     $identity = $Manifest.Package.Identity
+    if ($identity.Version -cne $ExpectedVersion) {
+        throw "Expected package version $ExpectedVersion, got $($identity.Version)."
+    }
     $target = $Manifest.Package.Dependencies.TargetDeviceFamily
     $class = $app.SelectSingleNode(".//*[local-name()='Class']")
     $verb = $app.SelectSingleNode(".//*[local-name()='Verb' and @Clsid]")
@@ -41,9 +46,9 @@ function Assert-DesktopManifest([xml]$Manifest) {
     }
 }
 
-function Assert-UpgradeRejected([string]$Reason, [switch]$Development, [switch]$Legacy) {
+function Assert-UpgradeRejected([string]$Reason, [switch]$Development) {
     try {
-        & $scriptPath -Destination $new -Publisher $publisher -Store:(!$Development) -PreviousManifest $old -LegacyStoreVersion:$Legacy
+        & $scriptPath -Destination $new -Publisher $publisher -Store:(!$Development) -PreviousManifest $old
     } catch {
         if ($_.Exception.Message -notlike "*$Reason*") { throw }
         return
@@ -51,21 +56,18 @@ function Assert-UpgradeRejected([string]$Reason, [switch]$Development, [switch]$
     throw "Accepted an invalid upgrade: $Reason."
 }
 
-Assert-DesktopManifest $baseline
-$packageVersion = $baseline.Package.Identity.Version
+Assert-DesktopManifest $baseline $packageVersion
+& $scriptPath -Destination $new -Publisher $publisher -Store -WarningAction SilentlyContinue
+Assert-DesktopManifest ([xml](Get-Content -LiteralPath $new -Raw)) $packageVersion
 $baseline.Save($old)
 Assert-UpgradeRejected 'higher package version' -Development
 $baseline.Package.Identity.Version = '0.6.4.0'
 $baseline.Save($old)
-Assert-UpgradeRejected 'requires -Store' -Legacy -Development
-Assert-UpgradeRejected 'previous package at or above' -Legacy
 & $scriptPath -Destination $new -Publisher $publisher -PreviousManifest $old
+Assert-DesktopManifest ([xml](Get-Content -LiteralPath $new -Raw)) $packageVersion
 & $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old
 [xml]$candidate = Get-Content -LiteralPath $new -Raw
-Assert-DesktopManifest $candidate
-if ($candidate.Package.Identity.Version -cne $packageVersion) {
-    throw "Expected Store version $packageVersion, got $($candidate.Package.Identity.Version)."
-}
+Assert-DesktopManifest $candidate $packageVersion
 $candidate.Save($old)
 Assert-UpgradeRejected 'higher package version'
 $baseline.Package.Identity.Version = '65535.0.0.0'
@@ -74,12 +76,12 @@ Assert-UpgradeRejected 'higher package version'
 $baseline.Package.Identity.Version = '0.6.4.0'
 # A previous package may have requested an extra capability. Dropping it
 # must not change the upgrade identity or carry it into the Store manifest.
-$legacy = $baseline.Package.Capabilities.SelectSingleNode('*').Clone()
-$legacy.SetAttribute('Name', 'allowElevation')
-[void]$baseline.Package.Capabilities.AppendChild($legacy)
+$oldCapability = $baseline.Package.Capabilities.SelectSingleNode('*').Clone()
+$oldCapability.SetAttribute('Name', 'allowElevation')
+[void]$baseline.Package.Capabilities.AppendChild($oldCapability)
 $baseline.Save($old)
 & $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old
-Assert-DesktopManifest ([xml](Get-Content -LiteralPath $new -Raw))
+Assert-DesktopManifest ([xml](Get-Content -LiteralPath $new -Raw)) $packageVersion
 foreach ($field in 'Name','Publisher','ProcessorArchitecture','ResourceId') {
     $changed = $baseline.Clone()
     $changed.Package.Identity.SetAttribute($field, 'different')
@@ -102,7 +104,6 @@ $packaging = Join-Path $temp 'packaging/windows'
 [void][IO.Directory]::CreateDirectory($packaging)
 Copy-Item -LiteralPath $scriptPath -Destination $fixture
 $scriptPath = Join-Path $fixture 'write-manifest.ps1'
-[xml]$template = Get-Content -Raw -LiteralPath "$root/packaging/windows/Package.appxmanifest"
 $template.Package.Identity.Version = '0.7.1.0'
 $template.Save((Join-Path $packaging 'Package.appxmanifest'))
 @'
@@ -131,21 +132,21 @@ $candidate.Package.Identity.Version = '0.7.0.0'
 $candidate.Save($old)
 Assert-UpgradeRejected 'Explorer extension version differs' -Development
 Assert-UpgradeRejected 'Explorer extension version differs'
-$candidate.Package.Identity.Version = '1.7.0.0'
-$candidate.Save($old)
-Assert-UpgradeRejected 'Explorer extension version differs' -Legacy
 $extensionManifest.Replace('0.7.0', '0.7.1') | Set-Content -Encoding ascii -LiteralPath "$extension/Cargo.toml"
-Assert-UpgradeRejected 'higher package version'
-& $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old -LegacyStoreVersion
-[xml]$next = Get-Content -LiteralPath $new -Raw
-Assert-DesktopManifest $next
-if ($next.Package.Identity.Version -cne '1.7.1.0') { throw 'Legacy Store upgrade version mismatch.' }
-$next.Save($old)
-Assert-UpgradeRejected 'higher package version' -Legacy
-$next.Package.Identity.Version = '1.8.0.0'
-$next.Save($old)
-Assert-UpgradeRejected 'higher package version' -Legacy
-$candidate.Package.Identity.Name = 'other'
-$candidate.Save($old)
-Assert-UpgradeRejected 'Name' -Legacy
+foreach ($store in $false, $true) {
+    & $scriptPath -Destination $new -Publisher $publisher -Store:$store -PreviousManifest $old
+    Assert-DesktopManifest ([xml](Get-Content -LiteralPath $new -Raw)) '0.7.1.0'
+}
+# A previous manifest can reject an upgrade, never change the new version.
+foreach ($priorVersion in '0.7.1.0', '0.8.0.0') {
+    $candidate.Package.Identity.Version = $priorVersion
+    $candidate.Save($old)
+    Assert-UpgradeRejected 'higher package version' -Development
+    Assert-UpgradeRejected 'higher package version'
+}
+# Even a higher fourth component cannot override the Cargo version.
+$template.Package.Identity.Version = '0.7.1.1'
+$template.Save((Join-Path $packaging 'Package.appxmanifest'))
+Assert-UpgradeRejected 'MSIX template' -Development
+Assert-UpgradeRejected 'MSIX template'
 Write-Output 'MSIX version, capability, file association and upgrade checks passed.'

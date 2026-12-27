@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param(
     [string]$Exe,
     [ValidateSet("x64","arm64")][string]$Architecture = "x64",
@@ -6,8 +7,7 @@ param(
     [switch]$Store,
     [switch]$SkipSigning,
     [string]$CertificatePath,
-    [string]$OutputDir = "target/msix",
-    [switch]$LegacyStoreVersion
+    [string]$OutputDir = "target/msix"
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
@@ -57,14 +57,12 @@ $assets = Join-Path $layout "Assets"
 [IO.Directory]::CreateDirectory($assets) | Out-Null
 [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
 $manifestPath = Join-Path $layout "AppxManifest.xml"
-& "$PSScriptRoot/write-manifest.ps1" -Destination $manifestPath -Publisher $Publisher -Store:$Store -Architecture $Architecture -PreviousManifest $PreviousManifest -LegacyStoreVersion:$LegacyStoreVersion
+& "$PSScriptRoot/write-manifest.ps1" -Destination $manifestPath -Publisher $Publisher -Store:$Store -Architecture $Architecture -PreviousManifest $PreviousManifest
 [xml]$manifest = Get-Content -Raw -LiteralPath $manifestPath
 $version = $manifest.Package.Identity.Version
 $info = (Get-Item -LiteralPath $Exe).VersionInfo
-# The template is checked against Cargo by write-manifest. The Store package
-# may use the legacy offset, but the executable must always match the product.
-[xml]$template = Get-Content -Raw -LiteralPath "$windows/Package.appxmanifest"
-if ($info.ProductName -cne "Runepad" -or "$($info.ProductVersion).0" -cne $template.Package.Identity.Version) {
+# Check the actual package identity against the executable for every channel.
+if ($info.ProductName -cne "Runepad" -or "$($info.ProductVersion).0" -cne $version) {
     throw "Build the matching Runepad release before packaging."
 }
 $app = $manifest.Package.Applications.Application
