@@ -60,12 +60,20 @@ fn segments<'a>(lines: &[&'a str], ix: Option<usize>, offset: usize) -> Segments
 
 impl Comparison {
     pub fn build(old: String, new: String) -> Result<Self, String> {
-        for text in [&old, &new] {
-            if text.len() > super::MAX_DIFF_BYTES
-                || text.lines().take(MAX_LINES + 1).count() > MAX_LINES
-            {
-                return Err("对比上限为每份 10 MiB、20 万行 / Compare up to 10 MiB and 200,000 lines per side".into());
-            }
+        const LIMIT: &str =
+            "对比上限为每份 10 MiB、20 万行 / Compare up to 10 MiB and 200,000 lines per side";
+        if old.len() > super::MAX_DIFF_BYTES || new.len() > super::MAX_DIFF_BYTES {
+            return Err(LIMIT.into());
+        }
+        // Similar also splits lone CR, unlike str::lines(). Count and diff
+        // the same logical lines, including in previously restored drafts.
+        let old = crate::storage::normalize_lines(old);
+        let new = crate::storage::normalize_lines(new);
+        if [&old, &new]
+            .iter()
+            .any(|text| text.lines().take(MAX_LINES + 1).count() > MAX_LINES)
+        {
+            return Err(LIMIT.into());
         }
         let diff = TextDiff::configure()
             .timeout(Duration::from_millis(800))
@@ -150,5 +158,15 @@ mod tests {
             [0]
         );
         assert!(Comparison::build("\n".repeat(MAX_LINES + 1), String::new()).is_err());
+    }
+
+    #[test]
+    fn line_budget_and_alignment_include_standalone_carriage_returns() {
+        let dense = "x\r".repeat(MAX_LINES) + "hit";
+        assert!(Comparison::build(String::new(), dense.clone()).is_err());
+        assert!(Comparison::build(dense, String::new()).is_err());
+        let same = Comparison::build("a\rb\r\nc".into(), "a\nb\nc".into()).unwrap();
+        assert!(same.hunks.is_empty());
+        assert_eq!(same.rows.len(), 3);
     }
 }

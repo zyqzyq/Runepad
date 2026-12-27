@@ -27,6 +27,8 @@ struct Source {
     id: usize,
     revision: u64,
     path: Option<PathBuf>,
+    // Only a side read from disk depends on the file's current bytes.
+    disk_fingerprint: Option<String>,
 }
 
 impl Source {
@@ -35,12 +37,21 @@ impl Source {
             id: tab.id,
             revision: tab.revision,
             path: tab.doc.path.clone(),
+            disk_fingerprint: None,
         }
     }
 
     fn find<'a>(&self, tabs: &'a [Tab]) -> Option<&'a Tab> {
         tabs.iter()
             .find(|t| t.id == self.id && t.revision == self.revision && t.doc.path == self.path)
+    }
+
+    fn current(&self, s: &Workspace) -> bool {
+        self.find(&s.tabs).is_some_and(|tab| {
+            self.disk_fingerprint
+                .as_deref()
+                .is_none_or(|hash| s.watch.disk_matches(tab, hash))
+        })
     }
 }
 
@@ -51,11 +62,25 @@ enum Before {
 }
 
 impl Before {
-    fn read(self) -> Result<String, String> {
+    fn read(self, store: &Store) -> Result<(String, Option<String>), String> {
         match self {
-            Self::Text(value) => Ok(value.replace("\r\n", "\n").replace('\r', "\n")),
-            Self::Buffer(value) => Ok(value.to_string()),
-            Self::Disk(doc) => storage::restore_clean(&doc).map(|(_, text)| text),
+            Self::Text(value) => Ok((value, None)),
+            Self::Buffer(value) => Ok((value.to_string(), None)),
+            Self::Disk(doc) => {
+                let path = doc.path.as_deref().ok_or("Missing path.")?;
+                if store.is_internal(path) {
+                    return Err("会话保留路径。Reserved session path.".into());
+                }
+                let (loaded, text) = storage::restore_clean(&doc)?;
+                if !loaded
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| watch::same_reload_path(path, p))
+                {
+                    return Err("路径指向已改变。The file path now points elsewhere.".into());
+                }
+                Ok((text, loaded.fingerprint))
+            }
         }
     }
 }
@@ -192,6 +217,15 @@ impl Previewer {
 }
 
 impl Workspace {
+    pub(super) fn stale_disk_comparison(&self, id: usize) -> bool {
+        let Some(Content::Diff(diff)) = &self.previewer.content else {
+            return false;
+        };
+        diff.sources.iter().any(|source| {
+            source.id == id && source.disk_fingerprint.is_some() && !source.current(self)
+        })
+    }
+
     pub(super) fn show_preview(&mut self, kind: Kind, w: &mut Window, cx: &mut Cx) {
         if self.loading
             || self.native_dialog
@@ -342,6 +376,7 @@ impl Workspace {
         let mut sources = vec![Source::new(active)];
         sources.extend(other);
         let after = active.editor.read(cx).text().clone();
+        let store = self.store.clone();
         let serial = self.previewer.reset(Some(Content::Loading));
         let task = cx.background_spawn(async move {
             let too_long = match &before {
@@ -352,7 +387,9 @@ impl Workspace {
             if too_long || after.len() > MAX_DIFF_BYTES {
                 return Err("每侧对比上限为 10 MiB / Compare up to 10 MiB per side".to_string());
             }
-            compare::Comparison::build(before.read()?, after.to_string())
+            let (before, disk_fingerprint) = before.read(&store)?;
+            let model = compare::Comparison::build(before, after.to_string())?;
+            Ok((model, disk_fingerprint))
         });
         self.previewer.task = Some(cx.spawn(async move |weak, cx| {
             let model = task.await;
@@ -368,7 +405,12 @@ impl Workspace {
                 } else {
                     match model {
                         Err(e) => Content::Error(e),
-                        Ok(model) => {
+                        Ok((model, disk_fingerprint)) => {
+                            // Disk is either the active tab's backing file or
+                            // the second tab's deferred body in a tab comparison.
+                            if let Some(source) = sources.last_mut() {
+                                source.disk_fingerprint = disk_fingerprint;
+                            }
                             if let Some(&first) = model.hunks.first() {
                                 s.previewer
                                     .scroll

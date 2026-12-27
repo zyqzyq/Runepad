@@ -1,11 +1,12 @@
 //! Search the disk snapshot independently of the editable tab. A query is
 //! only run on explicit submission: typing must not repeatedly scan a big log.
 use super::*;
+use crate::explore::{query_field, query_value, query_view};
 use component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{self, Input, InputState},
+    input::{self, TextareaState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -21,14 +22,16 @@ struct Scan {
 }
 
 pub(super) struct FileFind {
-    pub input: Entity<InputState>,
+    pub input: Entity<TextareaState>,
     _changes: Subscription,
-    query: String,
+    query: Option<String>,
     sensitive: bool,
     scan: Arc<Scan>,
     task: Option<Task<()>>,
     repaint: Option<Task<()>>,
     export: Option<Task<()>>,
+    preparing: Option<Task<()>>,
+    prepared: Option<Result<String, String>>,
     pub results: Option<(pages::Stamp, Arc<search::Report>)>,
     pub selected: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -44,11 +47,13 @@ impl FileFind {
         self.task = None;
         self.repaint = None;
         self.export = None;
+        self.preparing = None;
         self.message = None;
     }
 
     fn reset(&mut self) {
         self.stop();
+        self.prepared = None;
         self.results = None;
         self.selected = None;
         self.highlight = None;
@@ -64,7 +69,7 @@ impl FileFind {
     }
 
     fn ready(&self) -> bool {
-        !self.query.is_empty()
+        self.query.as_ref().is_some_and(|q| !q.is_empty())
     }
 }
 
@@ -108,11 +113,7 @@ impl Workspace {
         };
         b.selection = tail::Selection::default();
         let f = b.find.get_or_insert_with(|| {
-            let input = cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder(hint)
-                    .validate(|s, _| s.len() <= 8192 && !s.contains(['\r', '\n']))
-            });
+            let input = query_field(String::new(), hint, w, cx);
             let changes = cx.observe(&input, |s, input, cx| {
                 let Some(f) = s.previewer.file_find() else {
                     return;
@@ -120,22 +121,24 @@ impl Workspace {
                 if f.input != input || input.read(cx).is_composing() {
                     return;
                 }
-                let value = input.read(cx).value();
-                if value.as_ref() != f.query {
+                let value = query_value(input.read(cx), search::MAX_QUERY);
+                if value.as_deref() != f.query.as_deref() {
                     f.reset();
-                    f.query = value.to_string();
+                    f.query = value.map(|s| s.to_string());
                     cx.notify();
                 }
             });
             Box::new(FileFind {
                 input,
                 _changes: changes,
-                query: String::new(),
+                query: Some(String::new()),
                 sensitive: false,
                 scan: Arc::default(),
                 task: None,
                 repaint: None,
                 export: None,
+                preparing: None,
+                prepared: None,
                 results: None,
                 selected: None,
                 scroll: UniformListScrollHandle::new(),
@@ -199,7 +202,10 @@ impl Workspace {
         } else {
             None
         };
-        let Some(page) = b.page.as_ref().filter(|_| f.ready()) else {
+        let Some(page) = b.page.as_ref() else {
+            return;
+        };
+        let Some(query) = f.query.clone().filter(|q| !q.is_empty()) else {
             return;
         };
         let visible = (page.stamp, page.nominal);
@@ -219,7 +225,6 @@ impl Workspace {
         }
         let scan = f.scan.clone();
         let path = b.path.clone();
-        let query = f.query.clone();
         let sensitive = f.sensitive;
         let store = self.store.clone();
         let work = cx.background_spawn(async move {
@@ -286,9 +291,11 @@ impl Workspace {
                         }
                         let found = !report.hits.is_empty();
                         f.scroll = UniformListScrollHandle::new();
+                        f.prepared = None;
                         f.results = Some((stamp, Arc::new(report)));
                         if found {
                             s.jump_file_hit(0, cx);
+                            s.prepare_file_copy(cx);
                         }
                     }
                 }
@@ -380,10 +387,54 @@ impl Workspace {
         cx.notify();
     }
 
+    // Prepare one bounded snapshot for this batch. Completion never writes
+    // to the clipboard, even if a later copy happened in another application.
+    fn prepare_file_copy(&mut self, cx: &mut Cx) {
+        let reserved = self.tr("会话保留路径", "Reserved session path");
+        let Some(Content::Browser(b)) = &mut self.previewer.content else {
+            return;
+        };
+        let Some(f) = b.find.as_deref_mut() else {
+            return;
+        };
+        let Some((stamp, report)) = f.results.clone().filter(|(_, r)| !r.hits.is_empty()) else {
+            return;
+        };
+        let path = b.path.clone();
+        let token = f.scan.clone();
+        let scan = token.clone();
+        let store = self.store.clone();
+        let work = cx.background_spawn(async move {
+            if store.is_internal(&path) {
+                return Err(reserved.to_owned());
+            }
+            search::extract(&path, stamp, &report.hits, &scan.cancel)
+        });
+        f.preparing = Some(cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |s, cx| {
+                if let Some(f) = s.previewer.file_find()
+                    && Arc::ptr_eq(&f.scan, &token)
+                    && !token.cancel.load(Ordering::Relaxed)
+                {
+                    f.preparing = None;
+                    f.prepared = Some(result);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn extract_file_matches(&mut self, open: bool, w: &mut Window, cx: &mut Cx) {
-        if self.composing(cx) || self.native_dialog || w.has_active_dialog(cx) {
+        if self.composing(cx)
+            || self.native_dialog
+            || w.has_active_dialog(cx)
+            || self.navigator.is_some()
+            || self.explore.visible()
+        {
             return;
         }
+        let copied = self.tr("已复制匹配行", "Matching lines copied");
         let reserved = self.tr("会话保留路径", "Reserved session path");
         let Some(Content::Browser(b)) = &mut self.previewer.content else {
             return;
@@ -397,6 +448,21 @@ impl Workspace {
         if f.scanning() || f.export.is_some() || report.hits.is_empty() {
             return;
         }
+        if !open {
+            match &f.prepared {
+                Some(Ok(text)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    f.message = Some(copied.into());
+                }
+                Some(Err(error)) => f.message = Some(error.clone()),
+                // Stopping a continuation or export may have cancelled
+                // preparation before the previous batch became available.
+                None if f.preparing.is_none() => self.prepare_file_copy(cx),
+                None => return,
+            }
+            cx.notify();
+            return;
+        }
         let source = Source::new(&self.tabs[self.layout.active]);
         let path = b.path.clone();
         let token = f.scan.clone();
@@ -406,7 +472,7 @@ impl Workspace {
             if store.is_internal(&path) {
                 return Err(reserved.to_owned());
             }
-            search::extract(&path, stamp, &report.hits, &scan.cancel)
+            search::extract(&path, stamp, &report.hits, &scan.cancel).map(storage::normalize_lines)
         });
         f.message = None;
         f.export = Some(cx.spawn_in(w, async move |weak, cx| {
@@ -422,7 +488,6 @@ impl Workspace {
                         .get(s.layout.active)
                         .is_some_and(|t| Source::new(t) == source);
                 let stopped = s.tr("已停止提取", "Extraction stopped");
-                let copied = s.tr("已复制匹配行", "Matching lines copied");
                 let Some(f) = s.previewer.file_find() else {
                     return;
                 };
@@ -434,13 +499,9 @@ impl Workspace {
                     f.message = Some(stopped.into());
                 } else {
                     match result {
-                        Ok(text) if open => {
+                        Ok(text) => {
                             s.append(Document::default(), text, true, None, w, cx);
                             s.activate(s.tabs.len() - 1, w, cx);
-                        }
-                        Ok(text) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            f.message = Some(copied.into());
                         }
                         Err(error) => f.message = Some(error),
                     }
@@ -461,10 +522,13 @@ impl Workspace {
     ) -> AnyElement {
         let busy = f.scanning() || f.export.is_some();
         let case = self.tr("区分大小写", "Match case");
-        let query = Input::new(&f.input)
-            .id("file-find-input")
-            .small()
-            .aria_label(self.tr("在整个只读文件中查找", "Find in read-only file"));
+        let query = query_view(
+            "file-find-input",
+            &f.input,
+            self.tr("在整个只读文件中查找", "Find in read-only file"),
+            false,
+            cx,
+        );
         let submit = if f.export.is_some() {
             self.tr("停止提取", "Stop extraction")
         } else if busy {
@@ -478,10 +542,7 @@ impl Workspace {
             .px_1()
             .w_full()
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(query)
+                query
                     .capture_action(cx.listener(|s, a: &input::Enter, w, cx| {
                         cx.stop_propagation();
                         if s.previewer.file_find().is_some_and(|f| {
@@ -534,7 +595,13 @@ impl Workspace {
         let report = f.results.as_ref().map(|(_, r)| r);
         let count = report.map_or(0, |r| r.hits.len());
         let more = report.is_some_and(|r| r.next.is_some());
-        let status = if let Some(error) = f.message.as_ref() {
+        let status = if f.query.is_none() {
+            self.tr(
+                "请输入不超过 8192 字节的单行关键词",
+                "Enter a single line of up to 8192 bytes",
+            )
+            .to_owned()
+        } else if let Some(error) = f.message.as_ref() {
             error.clone()
         } else if f.export.is_some() {
             self.tr("正在提取…", "Extracting…").to_owned()
@@ -592,8 +659,21 @@ impl Workspace {
                     tool(
                         "file-find-copy",
                         "copy",
-                        self.tr("复制本批匹配行", "Copy matching lines in this batch"),
+                        if f.preparing.is_some() {
+                            self.tr("正在准备匹配行…", "Preparing matching lines…")
+                        } else if f.prepared.is_none() {
+                            self.tr(
+                                "准备本批匹配行以供复制",
+                                "Prepare matching lines for copying",
+                            )
+                        } else {
+                            self.tr(
+                                "复制本批匹配行快照",
+                                "Copy matching lines from this batch snapshot",
+                            )
+                        },
                     )
+                    .disabled(f.preparing.is_some())
                     .on_click(cx.listener(|s, _, w, cx| s.extract_file_matches(false, w, cx))),
                 )
                 .child(

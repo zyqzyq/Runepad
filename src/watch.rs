@@ -54,6 +54,17 @@ struct ReadFailure {
     protect: bool,
 }
 
+impl Tab {
+    // The observed disk state is transient. Only adding a draft changes the
+    // session and must interrupt exit, even on a continuously changing log.
+    fn retain_as_draft(&mut self) -> bool {
+        self.baseline = None;
+        let newly_dirty = !self.dirty;
+        self.dirty = true;
+        newly_dirty
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Conflict {
     fingerprint: Option<String>,
@@ -98,6 +109,18 @@ impl Monitor {
 
     pub(super) fn reloading(&self, id: usize) -> bool {
         self.reads.reloading(id)
+    }
+
+    // A conflict changes the observed disk bytes without moving the editor's
+    // revision or the fingerprint used to authorize its next save.
+    pub(super) fn disk_matches(&self, tab: &Tab, fingerprint: &str) -> bool {
+        !self.unavailable.contains(&tab.id)
+            && self
+                .conflicts
+                .get(&tab.id)
+                .and_then(|c| c.fingerprint.as_deref())
+                .or(tab.doc.fingerprint.as_deref())
+                .is_none_or(|known| known == fingerprint)
     }
 
     pub fn mark_unavailable(&mut self, id: usize) {
@@ -401,7 +424,7 @@ enum Action {
 // Windows returns the extended-length spelling from canonicalize(). A
 // legacy path whose directory did not yet exist can lack that prefix.
 // Keep the comparison case-sensitive, including on case-sensitive NTFS.
-fn same_reload_path(expected: &Path, canonical: &Path) -> bool {
+pub(super) fn same_reload_path(expected: &Path, canonical: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -650,10 +673,17 @@ impl Workspace {
         let encoding = encoding.map(str::to_owned);
         let buttons = MessageButtons::YesNo;
         let discard = MessageDialogResult::Yes;
-        let prompt = self.tr(
-            "丢弃所有未保存的修改，重新加载磁盘文件？",
-            "Discard all unsaved edits and reload from disk?",
-        );
+        let prompt = if self.stale_disk_comparison(id) {
+            self.tr(
+                "当前对比已过期。建议先取消并重新比较。仍要丢弃所有未保存的修改，重新加载磁盘文件吗？",
+                "The comparison is out of date. Cancel to compare again. Discard all unsaved edits and reload from disk anyway?",
+            )
+        } else {
+            self.tr(
+                "丢弃所有未保存的修改，重新加载磁盘文件？",
+                "Discard all unsaved edits and reload from disk?",
+            )
+        };
         let dialog = AsyncMessageDialog::new()
             .set_parent(w)
             .set_title("Runepad")
@@ -896,8 +926,8 @@ impl Workspace {
                 let (doc, body) = match result {
                     Ok(Some(data)) => data,
                     Ok(None) => {
-                        this.watch.unavailable.remove(&id);
-                        if this.watch.conflicts.remove(&id).is_some() {
+                        let recovered = this.watch.unavailable.remove(&id);
+                        if this.watch.conflicts.remove(&id).is_some() || recovered {
                             cx.notify();
                         }
                         return;
@@ -938,9 +968,7 @@ impl Workspace {
                             this.watch.unavailable.insert(id);
                             // A vanished file's open buffer may now be the only
                             // remaining copy. Keep it in the next checkpoint.
-                            if tab.doc.fingerprint.is_some() {
-                                tab.baseline = None;
-                                tab.dirty = true;
+                            if tab.doc.fingerprint.is_some() && tab.retain_as_draft() {
                                 this.schedule(cx);
                                 this.sync_title(w);
                             }
@@ -972,10 +1000,10 @@ impl Workspace {
                     Action::Ignore => return,
                     Action::Conflict => {
                         this.watch.record_conflict(id, doc.fingerprint);
-                        tab.dirty = true;
-                        tab.baseline = None;
-                        this.schedule(cx);
-                        this.sync_title(w);
+                        if tab.retain_as_draft() {
+                            this.schedule(cx);
+                            this.sync_title(w);
+                        }
                         this.check_conflict(w, cx);
                         cx.notify();
                         return;

@@ -303,8 +303,10 @@ impl Workspace {
     fn diff_view(&self, diff: &SideBySide, width: Pixels, p: Palette, cx: &mut Cx) -> AnyElement {
         let (left, right) = diff.folder_hints();
         let count = diff.model.hunks.len();
-        let changed = diff.sources.iter().any(|k| k.find(&self.tabs).is_none());
-        let indicator = if count == 0 {
+        let changed = diff.sources.iter().any(|k| !k.current(self));
+        let indicator = if changed && count == 0 {
+            self.tr("请重新比较", "Compare again").to_owned()
+        } else if count == 0 {
             self.tr("内容相同", "Identical").to_owned()
         } else {
             format!("{} / {count}", diff.selected + 1)

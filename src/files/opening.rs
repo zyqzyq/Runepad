@@ -294,6 +294,7 @@ impl Workspace {
         if request.paths.is_empty() || self.loading || request.superseded(self) {
             return;
         }
+        self.interrupt_exit_for_open(cx);
         request.reserve(self);
         if self.file_action {
             return self

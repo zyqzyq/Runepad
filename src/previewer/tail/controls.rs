@@ -1,9 +1,10 @@
 use super::*;
+use crate::explore::{query_field, query_value, query_view};
 use component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
-    input::{Input, InputState},
+    input::{self, TextareaState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -13,13 +14,14 @@ use ui::{Palette, tool};
 const SAVED: usize = 8;
 
 pub(in crate::previewer) struct Panel {
-    pub include: Entity<InputState>,
-    pub exclude: Entity<InputState>,
+    pub include: Entity<TextareaState>,
+    pub exclude: Entity<TextareaState>,
     _subscriptions: [Subscription; 2],
     rule: Rule,
     visible: Option<Arc<Index>>,
     latest: Option<Arc<Index>>,
     added: Option<usize>,
+    invalid: bool,
     error: bool,
     request: u64,
     task: Option<(Rule, Task<()>)>,
@@ -31,6 +33,9 @@ impl Panel {
     }
 
     pub fn get(&self, page: &Arc<Page>) -> Option<&Arc<Index>> {
+        if self.invalid {
+            return None;
+        }
         [self.visible.as_ref(), self.latest.as_ref()]
             .into_iter()
             .flatten()
@@ -38,16 +43,10 @@ impl Panel {
     }
 
     fn new(owner: &Workspace, w: &mut Window, cx: &mut Cx) -> Box<Self> {
-        let mut field = |hint| {
-            cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder(hint)
-                    .validate(|input, _| valid(input))
-            })
-        };
+        let mut field = |hint| query_field(String::new(), hint, w, cx);
         let include = field(owner.tr("包含 · ERROR|超时", "Include · ERROR|WARN"));
         let exclude = field(owner.tr("排除 · 用 | 分隔", "Exclude · separate with |"));
-        let mut watch = |input: &Entity<InputState>| {
+        let mut watch = |input: &Entity<TextareaState>| {
             cx.observe(input, |s, input, cx| {
                 let Some(Content::Browser(b)) = &mut s.previewer.content else {
                     return;
@@ -58,10 +57,26 @@ impl Panel {
                 if panel.composing(cx) || (input != panel.include && input != panel.exclude) {
                     return;
                 }
-                let include = panel.include.read(cx).value();
-                let exclude = panel.exclude.read(cx).value();
-                if include.as_ref() != panel.rule.include || exclude.as_ref() != panel.rule.exclude
+                let term = |q: &Entity<TextareaState>| {
+                    query_value(q.read(cx), MAX_RULE_BYTES).filter(|s| valid(s))
+                };
+                let (Some(include), Some(exclude)) = (term(&panel.include), term(&panel.exclude))
+                else {
+                    if !panel.invalid {
+                        panel.invalid = true;
+                        panel.request = panel.request.wrapping_add(1);
+                        panel.task = None;
+                        panel.latest = None;
+                        b.selection = Selection::default();
+                        cx.notify();
+                    }
+                    return;
+                };
+                if panel.invalid
+                    || include.as_ref() != panel.rule.include
+                    || exclude.as_ref() != panel.rule.exclude
                 {
+                    panel.invalid = false;
                     panel.rule.include = include.to_string();
                     panel.rule.exclude = exclude.to_string();
                     s.refresh_log_filter(cx);
@@ -76,6 +91,7 @@ impl Panel {
             visible: None,
             latest: None,
             added: None,
+            invalid: false,
             error: false,
             request: 0,
             task: None,
@@ -249,6 +265,9 @@ impl Workspace {
         let Some(panel) = b.filter.as_deref_mut() else {
             return;
         };
+        if panel.invalid {
+            return;
+        }
         let Some(page) = b.page.clone() else { return };
         let pending = b.pending.clone();
         if panel
@@ -358,6 +377,9 @@ impl Workspace {
             return;
         };
         let saved = &mut self.previewer.tail_rules;
+        if f.invalid && !matches!(edit, Edit::Next) {
+            return;
+        }
         match edit {
             Edit::Case => f.rule.sensitive = !f.rule.sensitive,
             Edit::Context => f.rule.context = !f.rule.context,
@@ -376,6 +398,7 @@ impl Workspace {
                     .position(|rule| *rule == f.rule)
                     .map_or(0, |i| (i + 1) % saved.len());
                 f.rule = saved[i].clone();
+                f.invalid = false;
                 f.include.update(cx, |field, cx| {
                     field.set_value(f.rule.include.clone(), w, cx)
                 });
@@ -396,11 +419,32 @@ impl Workspace {
         p: Palette,
         cx: &mut Cx,
     ) -> AnyElement {
+        let include = query_view(
+            "tail-include",
+            &f.include,
+            self.tr(
+                "包含任一关键词，用竖线分隔",
+                "Include any keyword, separated by |",
+            ),
+            false,
+            cx,
+        );
+        let exclude = query_view(
+            "tail-exclude",
+            &f.exclude,
+            self.tr(
+                "排除任一关键词，用竖线分隔",
+                "Exclude any keyword, separated by |",
+            ),
+            false,
+            cx,
+        );
         let chip = |id: &'static str, label: &'static str, hint: &'static str, active, edit| {
             Button::new(id)
                 .small()
                 .compact()
                 .ghost()
+                .disabled(f.invalid)
                 .label(label)
                 .selected(active)
                 .toggled(active)
@@ -409,50 +453,22 @@ impl Workspace {
                 .when(active, |el| el.bg(p.selected).text_color(p.accent))
                 .on_click(cx.listener(move |s, _, w, cx| s.edit_filter(edit, w, cx)))
         };
-        let include = h_flex()
-            .h(px(33.))
-            .gap_1()
-            .child(
-                div().min_w_0().flex_1().child(
-                    Input::new(&f.include)
-                        .id("tail-include")
-                        .small()
-                        .aria_label(self.tr(
-                            "包含任一关键词，用竖线分隔",
-                            "Include any keyword, separated by |",
-                        )),
-                ),
-            )
-            .child(chip(
-                "tail-case",
-                "Aa",
-                self.tr("区分大小写", "Match case"),
-                f.rule.sensitive,
-                Edit::Case,
-            ));
-        let exclude = h_flex()
-            .h(px(33.))
-            .gap_1()
-            .child(
-                div().min_w_0().flex_1().child(
-                    Input::new(&f.exclude)
-                        .id("tail-exclude")
-                        .small()
-                        .aria_label(self.tr(
-                            "排除任一关键词，用竖线分隔",
-                            "Exclude any keyword, separated by |",
-                        )),
-                ),
-            )
-            .child(chip(
-                "tail-only",
-                self.tr("仅匹配", "Only"),
-                self.tr("只显示命中行", "Show matching lines only"),
-                !f.rule.context,
-                Edit::Context,
-            ));
+        let include = h_flex().h(px(33.)).gap_1().child(include).child(chip(
+            "tail-case",
+            "Aa",
+            self.tr("区分大小写", "Match case"),
+            f.rule.sensitive,
+            Edit::Case,
+        ));
+        let exclude = h_flex().h(px(33.)).gap_1().child(exclude).child(chip(
+            "tail-only",
+            self.tr("仅匹配", "Only"),
+            self.tr("只显示命中行", "Show matching lines only"),
+            !f.rule.context,
+            Edit::Context,
+        ));
         let saved = &self.previewer.tail_rules;
-        let active = saved.contains(&f.rule);
+        let active = !f.invalid && saved.contains(&f.rule);
         let empty =
             terms(&f.rule.include).next().is_none() && terms(&f.rule.exclude).next().is_none();
         let save = if active {
@@ -468,7 +484,13 @@ impl Workspace {
             .filter_view()
             .map(|index| format!("{} {}", index.hits.len(), self.tr("行", "lines")))
             .unwrap_or_else(|| {
-                if f.error {
+                if f.invalid {
+                    self.tr(
+                        "每框限单行、512 字节、6 个词",
+                        "One line, 512 bytes and 6 terms per field",
+                    )
+                    .into()
+                } else if f.error {
                     self.tr("规则过长", "Rule too long").into()
                 } else {
                     "…".into()
@@ -495,7 +517,7 @@ impl Workspace {
                 tool("tail-save", "save", save)
                     .selected(active)
                     .toggled(active)
-                    .disabled(empty)
+                    .disabled(f.invalid || empty)
                     .when(active, |el| el.bg(p.selected).text_color(p.accent))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.edit_filter(if active { Edit::Remove } else { Edit::Save }, w, cx)
@@ -510,6 +532,7 @@ impl Workspace {
             .px_1()
             .flex_shrink_0()
             .bg(p.chrome)
+            .capture_action(cx.listener(|_, _: &input::Enter, _, cx| cx.stop_propagation()))
             .child(include)
             .child(exclude)
             .child(summary)
@@ -568,6 +591,7 @@ impl Workspace {
         // bytes, even if a paused log has since been replaced on disk.
         let selected = b.selection.extract(page);
         if open {
+            let selected = storage::normalize_lines(selected);
             self.append(Document::default(), selected, true, None, w, cx);
             self.activate(self.tabs.len() - 1, w, cx);
         } else {

@@ -73,6 +73,14 @@ impl Workspace {
         }
     }
 
+    // A forwarded request has already been acknowledged. Invalidate an older
+    // exit before yielding to file I/O, even if none of its tabs exist yet.
+    pub(super) fn interrupt_exit_for_open(&mut self, cx: &mut Cx) {
+        if self.checkpoints.closing {
+            self.schedule(cx);
+        }
+    }
+
     fn write_snapshot(&mut self, cx: &mut Cx) -> Task<Result<(), String>> {
         let snapshot = self.snapshot(cx);
         let store = self.store.clone();

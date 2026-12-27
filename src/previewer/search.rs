@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const MAX_HITS: usize = 5000;
-const MAX_QUERY: usize = 8192;
+pub(super) const MAX_QUERY: usize = 8192;
 const MAX_EXTRACT: usize = 16 * 1024 * 1024;
 const BEFORE: usize = 48;
 const AFTER: usize = 144;

@@ -152,3 +152,94 @@ fn failed_exit_keeps_the_window_and_retries_without_closing_it(cx: &mut TestAppC
     assert_eq!(saved(&app).tabs[0].draft.as_deref(), Some("before after"));
     cx.update(|cx| assert!(app.view.read(cx).checkpoint_error.is_none()));
 }
+
+#[gpui_kit::test]
+fn repeated_conflicts_do_not_block_exit_or_replace_the_local_draft(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("test.log");
+    fs::write(&path, "one").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, None);
+    app.input(cx, "mine");
+    let notify = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view
+                .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    fs::write(&path, "two").unwrap();
+    notify(cx);
+    let writer = hold_writer(&app, cx);
+    request_exit(&app, cx);
+    let draft = app.text(cx);
+    fs::write(&path, "three").unwrap();
+    notify(cx);
+    drop(writer);
+    cx.run_until_parked();
+    assert!(cx.update_window(app.window.into(), |_, _, _| ()).is_err());
+    assert_eq!(saved(&app).tabs[0].draft.as_deref(), Some(draft.as_str()));
+    assert_eq!(fs::read_to_string(path).unwrap(), "three");
+}
+
+#[gpui_kit::test]
+fn missing_file_interrupts_exit_only_when_its_draft_is_first_needed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.log");
+    fs::write(&path, "last copy").unwrap();
+    let app = Fixture::with_tab(cx, storage::read(&path).unwrap().0, None);
+    fs::remove_file(&path).unwrap();
+    for first_failure in [true, false] {
+        let writer = hold_writer(&app, cx);
+        request_exit(&app, cx);
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view
+                .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        drop(writer);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update_window(app.window.into(), |_, _, _| ()).is_ok(),
+            first_failure
+        );
+    }
+    assert_eq!(saved(&app).tabs[0].draft.as_deref(), Some("last copy"));
+}
+
+#[gpui_kit::test]
+fn accepted_batch_interrupts_exit_before_its_tabs_are_published(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let paths: Vec<_> = (0..10)
+        .map(|i| {
+            let path = root.join(format!("{i}.log"));
+            fs::write(&path, "file").unwrap();
+            path
+        })
+        .collect();
+    let app = Fixture::new(cx, "mine");
+    let writer = hold_writer(&app, cx);
+    request_exit(&app, cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.open(paths.clone(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(app.view.read(cx).building_tabs.is_some()));
+    drop(writer);
+    cx.run_until_parked();
+    assert!(cx.update_window(app.window.into(), |_, _, _| ()).is_ok());
+    advance(cx);
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        assert!(!s.checkpoints.closing);
+        assert!(s.tabs.iter().filter_map(|t| t.doc.path.as_ref()).eq(&paths));
+    });
+    request_exit(&app, cx);
+    assert!(cx.update_window(app.window.into(), |_, _, _| ()).is_err());
+    let state = saved(&app);
+    assert_eq!(state.tabs.len(), 11);
+    assert_eq!(state.tabs[0].draft.as_deref(), Some("mine"));
+}

@@ -954,3 +954,269 @@ fn markdown_limit_tracks_disk_size_in_both_directions_after_save(cx: &mut TestAp
         });
     }
 }
+
+#[gpui_kit::test]
+fn disk_comparison_tracks_conflict_bytes_even_when_the_editor_stays_unchanged(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("test.txt");
+    fs::write(&path, "first").unwrap();
+    let doc = crate::storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, Some("second".into()));
+    let check = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view
+                .update(cx, |s, cx| s.read_again(0, false, None, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+    };
+    let compare = |cx: &mut TestAppContext| {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            w.click("conflict-compare", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.render(cx);
+    };
+    let snapshot = |cx: &mut TestAppContext, old: &str, current: bool| {
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            let Some(Content::Diff(d)) = &s.previewer.content else {
+                panic!("expected a disk snapshot")
+            };
+            assert_eq!(d.model.old, old);
+            assert_eq!(d.model.new, "second");
+            assert_eq!(d.model.hunks.is_empty(), old == "second");
+            assert_eq!(d.sources.iter().all(|k| k.current(s)), current);
+            assert_eq!(s.stale_disk_comparison(s.tabs[0].id), !current);
+        });
+    };
+    fs::write(&path, "second").unwrap();
+    check(cx);
+    compare(cx);
+    snapshot(cx, "second", true);
+    check(cx);
+    snapshot(cx, "second", true);
+    fs::write(&path, "third").unwrap();
+    check(cx);
+    snapshot(cx, "second", false);
+    compare(cx);
+    snapshot(cx, "third", true);
+    fs::remove_file(&path).unwrap();
+    check(cx);
+    snapshot(cx, "third", false);
+    assert_eq!(app.text(cx), "second");
+}
+
+#[gpui_kit::test]
+fn saving_without_an_edit_invalidates_the_previous_disk_side(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.txt");
+    fs::write(&path, "original").unwrap();
+    let doc = crate::storage::read(&path).unwrap().0;
+    let app = Fixture::with_tab(cx, doc, Some("edited".into()));
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.show_preview(Kind::Disk, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| s.save(0, false, false, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    cx.update(|cx| {
+        let s = app.view.read(cx);
+        let Some(Content::Diff(d)) = &s.previewer.content else {
+            panic!("expected the previous snapshot")
+        };
+        assert_eq!(d.model.old, "original");
+        assert!(d.sources.iter().any(|k| !k.current(s)));
+    });
+}
+
+#[gpui_kit::test]
+fn log_filters_and_file_find_keep_literal_tabs_and_reject_multiline_queries(
+    cx: &mut TestAppContext,
+) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("tabs.log");
+    fs::write(&path, "AB\nA\tB\nA\tB\tC\n").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path, true, w, cx);
+            s.toggle_log_filter(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "A\tB");
+    app.key(cx, "enter");
+    browser(cx, &app, |b| {
+        assert_eq!(b.filter_view().unwrap().visible_text(), "A\tB\nA\tB\tC");
+    });
+    app.input(cx, "\nC");
+    browser(cx, &app, |b| assert!(b.filter_view().is_none()));
+    app.shortcut(cx, "a");
+    app.input(cx, "A\tB");
+    browser(cx, &app, |b| {
+        assert_eq!(b.filter_view().unwrap().visible.len(), 2)
+    });
+    app.shortcut(cx, "f");
+    app.input(cx, "A\tB\nC");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        assert!(b.find.as_ref().unwrap().results.is_none());
+        assert!(b.following);
+    });
+    app.shortcut(cx, "a");
+    app.input(cx, "A\tB");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    browser(cx, &app, |b| {
+        let report = &b.find.as_ref().unwrap().results.as_ref().unwrap().1;
+        assert_eq!(report.hits.len(), 2);
+        assert_eq!(report.hits[0].line, 2);
+    });
+    assert_eq!(app.text(cx), "draft");
+}
+
+#[gpui_kit::test]
+fn file_find_normalizes_carriage_returns_in_new_drafts(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("test.log");
+    let original = "step1\rstep2\r\nskip\nstep2\rstep3\n";
+    fs::write(&path, original).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), false, w, cx);
+            s.show_file_find(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "step2");
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-new", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "step1\nstep2\nstep2\nstep3");
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    app.key(cx, "ctrl-tab");
+    assert_eq!(app.text(cx), "draft");
+}
+
+#[gpui_kit::test]
+fn selected_log_rows_use_lf_in_drafts_without_changing_the_page(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("tail.log");
+    let original = "start\rprogress\r\nother\n";
+    fs::write(&path, original).unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view
+            .update(cx, |s, cx| s.open_read_only(path.clone(), true, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click(("page-line", 0usize), cx)
+    })
+    .unwrap();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        w.click("extract-page-selection", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(app.text(cx), "start\nprogress");
+    browser(cx, &app, |b| {
+        assert!(b.paused);
+        assert_eq!(b.page.as_ref().unwrap().text, original);
+    });
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[gpui_kit::test]
+fn placeholder_comparison_rejects_session_files_and_their_hard_links(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app
+        ._home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("session.json");
+    fs::write(&path, "synthetic reserved copy").unwrap();
+    let alias = path.with_file_name("alias.txt");
+    fs::hard_link(&path, &alias).unwrap();
+    for path in [path, alias] {
+        cx.update_window(app.window.into(), |_, w, cx| {
+            app.view.update(cx, |s, cx| {
+                assert!(s.store.is_internal(&path));
+                let doc = crate::Document {
+                    path: Some(path),
+                    ..Default::default()
+                };
+                s.append(doc, String::new(), false, None, w, cx);
+                let other = s.tabs.last().unwrap();
+                assert!(other.placeholder());
+                let id = other.id;
+                s.show_preview(Kind::Tabs, w, cx);
+                s.compare_tab(id, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = app.view.read(cx);
+            assert!(matches!(
+                &s.previewer.content,
+                Some(Content::Error(message)) if message.contains("Reserved session path")
+            ));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn file_find_only_copies_a_prepared_snapshot_on_click(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, "draft");
+    let path = app._home.path().join("test.log");
+    fs::write(&path, "step2\n").unwrap();
+    cx.update_window(app.window.into(), |_, w, cx| {
+        app.view.update(cx, |s, cx| {
+            s.open_read_only(path.clone(), false, w, cx);
+            s.show_file_find(w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    app.render(cx);
+    app.input(cx, "step2");
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("older".into())));
+    app.key(cx, "enter");
+    cx.run_until_parked();
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| {
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "older");
+        w.click("file-find-copy", cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "step2");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("newer".into()));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "newer"));
+    app.render(cx);
+    cx.update_window(app.window.into(), |_, w, cx| w.click("file-find-copy", cx))
+        .unwrap();
+    cx.update(|cx| assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "step2"));
+}

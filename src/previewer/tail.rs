@@ -19,8 +19,10 @@ fn terms(raw: &str) -> impl Iterator<Item = &str> {
     raw.split('|').map(str::trim).filter(|s| !s.is_empty())
 }
 
+const MAX_RULE_BYTES: usize = 512;
+
 fn valid(raw: &str) -> bool {
-    raw.len() <= 512 && !raw.contains(['\r', '\n']) && terms(raw).count() <= 6
+    raw.len() <= MAX_RULE_BYTES && !raw.contains(['\r', '\n']) && terms(raw).count() <= 6
 }
 
 struct Matcher {
