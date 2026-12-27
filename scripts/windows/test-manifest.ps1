@@ -115,8 +115,26 @@ edition = "2021"
 name = "runepad"
 path = "main.rs"
 '@ | Set-Content -Encoding ascii -LiteralPath "$temp/Cargo.toml"
+$extension = Join-Path $packaging 'shell-ext'
+[void][IO.Directory]::CreateDirectory($extension)
+$extensionManifest = @'
+[workspace]
+[package]
+name = "runepad_context_menu"
+version = "0.7.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+'@
+$extensionManifest | Set-Content -Encoding ascii -LiteralPath "$extension/Cargo.toml"
+$candidate.Package.Identity.Version = '0.7.0.0'
+$candidate.Save($old)
+Assert-UpgradeRejected 'Explorer extension version differs' -Development
+Assert-UpgradeRejected 'Explorer extension version differs'
 $candidate.Package.Identity.Version = '1.7.0.0'
 $candidate.Save($old)
+Assert-UpgradeRejected 'Explorer extension version differs' -Legacy
+$extensionManifest.Replace('0.7.0', '0.7.1') | Set-Content -Encoding ascii -LiteralPath "$extension/Cargo.toml"
 Assert-UpgradeRejected 'higher package version'
 & $scriptPath -Destination $new -Publisher $publisher -Store -PreviousManifest $old -LegacyStoreVersion
 [xml]$next = Get-Content -LiteralPath $new -Raw
@@ -130,4 +148,4 @@ Assert-UpgradeRejected 'higher package version' -Legacy
 $candidate.Package.Identity.Name = 'other'
 $candidate.Save($old)
 Assert-UpgradeRejected 'Name' -Legacy
-Write-Output 'MSIX capability, file association and upgrade checks passed.'
+Write-Output 'MSIX version, capability, file association and upgrade checks passed.'

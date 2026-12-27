@@ -41,6 +41,12 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "A numeric Runepad version is 
 if ($manifest.Package.Identity.Version -cne "$version.0") {
     throw 'Update the MSIX template to match the Cargo product version.'
 }
+# Compare product versions before applying any Store numbering offset.
+$extension = cargo metadata --locked --no-deps --format-version 1 --manifest-path "$root/packaging/windows/shell-ext/Cargo.toml" | ConvertFrom-Json
+if ($LASTEXITCODE) { throw "Cannot read Explorer extension version." }
+if (($extension.packages | Where-Object name -eq runepad_context_menu).version -cne $version) {
+    throw 'Explorer extension version differs from the Runepad product version.'
+}
 $product = [version]$version
 if ($product.Major -gt 65535 -or $product.Minor -gt 65535 -or $product.Build -gt 65535) {
     throw 'Product version exceeds the MSIX package version range.'
